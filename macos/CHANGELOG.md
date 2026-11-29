@@ -7,6 +7,14 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **The menu bar icon stays white on a dark menu bar** (and black on a light one) after a dictation or a meeting. It was set to a color and back to none, which left the template image black; BMeet no longer sets a tint on the button at all: the icon is a template, which macOS draws in the menu bar's own color, and while a dictation, a transcription or a meeting is on, the symbol itself is drawn in red or blue at the same size. A poll that changes nothing no longer replaces the image.
+
+### Tests
+- `--menu-check` prints the icon through idle, a dictation, idle, a transcription and idle on a button that is never shown (template or not, the color read from the pixels, the title, `contentTintColor`); `test_settings.py` checks that the plain states are templates, the colored ones are drawn in their color, and no tint is ever set, also after a colored state.
+
 ## [0.10.0] - 2026-11-28
 
 A Settings window, BMeet in Russian, and BMeet around the camera housing of a MacBook's screen. Features you don't use can be turned off, models leave memory when nothing uses them, and the speaker pass no longer crashes in Core ML.

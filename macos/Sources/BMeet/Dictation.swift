@@ -48,6 +48,12 @@ final class Dictation {
     /// The words so far: final, and the draft after them that may still change.
     private(set) var final = ""
     private(set) var draft = ""
+    /// This dictation's own language: what Settings said when it started, and for "auto" ("AUTO"
+    /// shows) the one the engine picked as soon as it said so. The panel and the island read this.
+    private(set) var language = Settings.language
+    /// The language of your last dictation that was sure (a language you chose, or one the engine was
+    /// sure of), for the engine to take when it is not sure (kept while BMeet.app runs).
+    private static var lastLanguage: String?
 
     init() { writeState() }
 
@@ -59,7 +65,7 @@ final class Dictation {
         if useIsland() {
             panel.hide()
         } else {
-            panel.show(final: final, draft: draft, listening: state == .recording, live: Settings.liveText)
+            panel.show(final: final, draft: draft, listening: state == .recording, live: Settings.liveText, language: language)
         }
         onWords()
     }
@@ -103,9 +109,17 @@ final class Dictation {
         clipboardOnly = clipboard
         final = ""
         draft = ""
-        let language = Settings.language
+        language = Settings.language
         if engine?.isRunning != true, !startEngine() { return }
-        send(["start": ["language": language]])   // (the engine switches models when the language changes)
+        var start: [String: Any] = ["language": language]   // (the engine switches models when the language changes)
+        if language == Settings.automatic {   // (it chooses among your languages; the last one's the way out when it is not sure)
+            let on = Settings.languages
+            start["languages"] = on
+            if let last = Dictation.lastLanguage, on.contains(last) { start["fallback"] = last }
+        } else {
+            Dictation.lastLanguage = language
+        }
+        send(["start": start])
         state = .recording
         display()
         idleTimer?.invalidate()
@@ -251,6 +265,10 @@ final class Dictation {
             let text = (ev["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             finish()
             if !text.isEmpty { deliver(text) }
+        } else if let picked = ev["language"] as? String, ev["detected"] != nil {
+            language = picked
+            if ev["sure"] as? Bool == true { Dictation.lastLanguage = picked }
+            if state != .idle { display() }
         } else if ev["cancelled"] != nil {
             finish()
         } else if let f = ev["final"] as? String {
@@ -445,13 +463,13 @@ final class DictationPanel {
     static var offScreen = false
     private(set) var shown = 0
 
-    func show(final: String, draft: String, listening: Bool, live: Bool) {
+    func show(final: String, draft: String, listening: Bool, live: Bool, language: String) {
         shown += 1
         if DictationPanel.offScreen { return }
         let panel = window ?? make()
         window = panel
         let text = listening ? L("Listening…") : L("Transcribing…")
-        status.stringValue = text.uppercased(with: Interface.locale) + "  ·  " + Settings.language.uppercased()
+        status.stringValue = text.uppercased(with: Interface.locale) + "  ·  " + Interface.shortLanguage(language)
         dot.layer?.backgroundColor = (listening ? NSColor.systemRed : NSColor.systemOrange).cgColor
         // (a slow pulse while it listens, as macOS's own recording indicators do)
         if listening, dot.layer?.animation(forKey: "pulse") == nil {

@@ -223,6 +223,21 @@ class Texts(Base):
             if not opened:
                 self.assertEqual(line["buttons"], [], state)   # (controls only when it is open)
 
+    def test_listening_before_the_language_is_decided_says_auto(self) -> None:
+        # Automatic, not decided yet: AUTO in the compact island (Russian: АВТО), "Automatic" in the
+        # open one; once the engine says (the language it picked) it is RU, as a fixed language is
+        for lang, short, detail in (("en", "AUTO", "Automatic"), ("ru", "АВТО", "Автоматически")):
+            closed, opened = self.f.island("listening-auto", lang=lang)[0], self.f.island("listening-auto", "--open", lang=lang)[0]
+            self.assertEqual((closed["open"], opened["open"]), (False, True))
+            self.assertEqual(closed["texts"], [short], lang)
+            self.assertIn(detail, opened["texts"], lang)
+            self.assertTrue(closed["ok"] and opened["ok"], (closed, opened))
+            self.assertEqual(closed["outside"], [])
+            self.assertEqual(opened["outside"], [])
+        closed, opened = self.f.island("listening", lang="ru")[0], self.f.island("listening", "--open", lang="ru")[0]   # (the language it picked)
+        self.assertEqual(closed["texts"], ["RU"])
+        self.assertIn("Русский", opened["texts"])
+
     def test_every_state_in_russian(self) -> None:
         for line in self.check("ru"):
             # every text but names, codes, times and a transcript's file name is in Russian

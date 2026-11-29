@@ -126,7 +126,7 @@ Programs here: Chrome, Telegram and the Claude app run on Wayland; Bitwarden is 
   - Compute Whisper's audio features once per dictation in numpy, and drive the NPU encoder and decoder directly instead of through OpenVINO GenAI's pipeline.
   - Port an English CTC model to the NPU the way GigaAM was (NVIDIA's Parakeet CTC), which would make English as cheap as Russian.
 - **English terms in Russian:** the live text doesn't run Whisper for them (`--no-english-terms` behaviour). That would load a second model (~3.8 GB).
-- **One language per dictation:** the one set with Meta+Shift+H, as with voxtype.
+- **One language per dictation:** the one set with Meta+Shift+H, as with voxtype. The engine can also choose it itself (`npu-transcribe --dictate` with `"language": "auto"`, which a Mac's BMeet.app sends with *Automatic*, [npu-transcribe.md](npu-transcribe.md#dictation-engine)), but nothing on Linux sends it: OpenVINO GenAI's Whisper gives no probabilities, and on the NPU its detection needs a ~3 s reload of the pipeline, so Linux keeps one fixed language and `bmeet-ctl lang auto` refuses.
 - **Typing while you dictate:** not tested. Keys go to the field as usual (the input method takes none).
 - **Switching windows mid-dictation:** final sentences stay where they went. KWin activates the input method for the newly focused field (or the panel takes over); not tested with real focus changes.
 - **Electron programs:** not tested. They can take the input method only when they run on Wayland, and older Chromium versions needed `--enable-wayland-ime` for it; otherwise they get the panel and the paste.

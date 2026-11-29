@@ -288,6 +288,44 @@ earlier one is final only when the later one ends (the words show in italics mea
 **CPU:** ~2-2.7 s to start (Whisper and GigaAM loaded, the language detected), then 0.2-0.3 s
 per minute of meeting in Russian (~15 s an hour) and ~1.3 s per minute with Whisper.
 
+## Dictation engine
+
+`--dictate` is the engine of text while you speak: BMeet.app on a Mac and `bmeet-dictate` on Linux run it as a child ([live-dictation.md](live-dictation.md), [macos.md](macos.md)). Commands come as JSON lines on stdin, events go out as JSON lines on stdout.
+
+| Command | |
+|---|---|
+| `{"start": {"language": "ru"}}` | starts a dictation from the microphone in that language (with `"file": PATH`, from that audio as if it were being said). Without `language`, `--language` |
+| `{"start": {"language": "auto", "languages": ["en", "ru"], "fallback": "ru"}}` | the language is chosen among `languages` (missing: `~/.config/bmeet/languages`, read at each start; with none, an `error`) and `fallback` is taken when the guess is not sure (missing, or not one of them: the first of `languages`) |
+| `{"stop": {}}`, `{"cancel": {}}` | ends it with its last words, or drops it |
+
+| Event | |
+|---|---|
+| `{"ready", "language", "model", "device"}` | once the model for `--language` is loaded (with no `--language`, all three are `null`) |
+| `{"started", "language", "model", "device"}` | recording began. With `auto`, `"language": "auto"` and no model yet |
+| `{"detected": true, "language", "sure", "model", "device"}` | `auto` only, once per dictation: the language chosen, and whether the guess was sure (`false`: the fallback was taken) |
+| `{"final", "draft", "at", "audio"}` | the text as it changes |
+| `{"done", "text", "language", "model", "device", ...}` | the end. `language` is the one used (with `auto`, the one chosen; with no sound at all, the fallback, and `model` and `device` are `null`) |
+| `{"cancelled"}`, `{"error"}` | |
+
+**Automatic language (`auto`).** Recording starts at once, as with a fixed language, and nothing is transcribed until the language is known. The language is detected **once per dictation**, on the audio from the first sound (at most 30 s), as soon as the dictation holds `DICTATE_DETECT` seconds of sound (1.5), or `DICTATE_DETECT_MAX` seconds (20) have gone since the first sound, or the dictation stops, whichever comes first. A dictation with no sound detects nothing. The winner is the candidate with the highest probability; below `DICTATE_SURE` (0.6) it is not trusted and the fallback is used. A detection that fails uses the fallback too, and logs a warning. The model for the language, GigaAM for Russian when installed and Whisper otherwise, then transcribes the dictation from its first sound, so what was said while the language was being decided is in the text. A second `auto` dictation detects again. Fixed-language dictations never detect.
+
+- **Mac:** Whisper is a client of `bmeet-whisper`, whose `detect` op takes `"languages"` and answers the winner among them with `"probabilities"`, a softmax over the logits of those languages' tokens ([macos.md](macos.md#how-it-works)). WhisperKit's own detection cannot be limited to candidates (it picks among all 99 and returns only the winner), so the server runs its public pieces itself: the encoder on the first 30 s, one decoder step after the start token, and a softmax over the candidates.
+- **Linux:** OpenVINO GenAI's Whisper gives no probabilities and cannot be limited to candidates, and on the NPU only the first `generate()` of a pipeline detects, so the engine reloads it first (~3 s, as for files). A language outside the candidates counts as not sure (the fallback). Nothing on Linux sends `auto` today (voxtype takes one fixed language, and `bmeet-ctl lang auto` refuses there); the engine code is shared and tested offline.
+- **Models:** `auto` keeps both GigaAM and Whisper (Whisper detects), where a fixed language keeps one. `unload-after` and memory pressure release both.
+- **Files:** `--dictate-file FILE --language auto` detects the same way, among `~/.config/bmeet/languages` (before, it dictated in English).
+
+**Measured** (`transcribe/tests/detect_eval.py`, M5 Pro, Whisper large-v3-turbo on the Neural Engine, candidates `en ru`): Mac voices, so not yours. Four English voices (Samantha, Daniel, Karen, Rishi) at two speaking rates and six sentences, and Milena for Russian (one voice, two rates, six sentences), each cut to the first 0.5 to 3 s of speech with 0.3 s of lead-in:
+
+| Speech | Clips | Right | Probability of the right language, lowest / mean | Detection, mean / max |
+|---|---|---|---|---|
+| 0.5 s | 60 | 100 % | 0.94 / 1.00 | 508 / 526 ms |
+| 1.0 s | 60 | 100 % | 0.99 / 1.00 | 524 / 1009 ms |
+| 1.5 s | 60 | 100 % | 1.00 / 1.00 | 526 / 1123 ms |
+| 2.0 s | 60 | 100 % | 1.00 / 1.00 | 507 / 527 ms |
+| 3.0 s | 47 | 100 % | 1.00 / 1.00 | 508 / 549 ms |
+
+No clip was wrong, at any length, so no threshold from 0.5 to 0.9 changed an answer. That is the limit of this test: clean synthetic speech, no background noise, one Russian voice, and no real accent. `DICTATE_DETECT` is 1.5 s, three times the shortest that was always right, to leave room for a real voice and a room, and `DICTATE_SURE` is 0.6: it only catches a close call. A detection costs ~0.5 s (the encoder on a 30 s window, whatever the speech's length), and runs while you keep talking. Run the script with your own recordings (`--wav me.wav:ru`) to see your voice.
+
 ## Memory
 
 Which runs hold a model, and when they let go of it:
@@ -296,7 +334,7 @@ Which runs hold a model, and when they let go of it:
 |---|---|---|
 | files, `--meeting` (the speaker pass) | what the file needs: Whisper or GigaAM, the speaker models | when it ends |
 | `--live` | GigaAM or Whisper, for the whole meeting | when the meeting ends (the process ends) |
-| `--dictate` (the dictation engine) | the model of the dictation language | `unload-after` minutes after the last dictation, and on a Mac at once when macOS says memory is short; the next dictation loads it again |
+| `--dictate` (the dictation engine) | the model of the dictation language; with `auto`, both GigaAM and Whisper (Whisper detects) | `unload-after` minutes after the last dictation, and on a Mac at once when macOS says memory is short; the next dictation loads it again |
 
 **`unload-after`:** `~/.config/bmeet/unload-after` holds the minutes, 0 to 60 (a number outside counts as the nearest end; a missing or unreadable file means 5; 0 lets go right after each dictation). It is read each time it is needed, so a change applies without a restart.
 

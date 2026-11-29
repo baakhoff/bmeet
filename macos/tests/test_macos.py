@@ -34,6 +34,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import math
 import os
 import shutil
 import socket
@@ -198,6 +199,29 @@ class WhisperProtocol(unittest.TestCase):
             w = self.nt.WhisperANE(self.nt.MODELS["turbo"], ["ANE", "CPU"])
             self.assertIsNone(w.generate(np.zeros(1600, np.float32)))
             self.assertEqual(sum(r["op"] == "transcribe" for r in server.requests), 2)   # (one retry)
+        finally:
+            server.close()
+
+    def test_detect_among_asks_for_the_candidates_and_reads_the_probabilities(self) -> None:
+        import numpy as np
+        def answer(req, payload):
+            if req["op"] == "load":
+                return {"ok": True, "device": "ANE"}
+            if req.get("languages") == ["en", "xx"]:
+                return {"ok": False, "error": "unknown language xx"}
+            return {"ok": True, "language": "ru", "probabilities": {"en": 0.1, "ru": 0.9}, "device": "ANE"}
+        server = StandIn(self.tmp / "bmeet/whisper.sock", answer)
+        server.start()
+        try:
+            w = self.nt.WhisperANE(self.nt.MODELS["turbo"], ["ANE", "CPU"], priority=2)
+            got = w.detect_among(np.zeros(32000, np.float32), ["en", "ru"])
+            self.assertEqual(got, {"language": "ru", "probabilities": {"en": 0.1, "ru": 0.9}})
+            req = server.requests[-1]
+            self.assertEqual((req["op"], req["languages"], req["samples"], req["priority"]), ("detect", ["en", "ru"], 32000, 2))
+            self.assertIsNone(w.detect_among(np.zeros(1600, np.float32), ["en", "xx"]))   # (an error: not sure, no exception)
+            # (the detection of meetings and files has no candidates, as before)
+            w.detect(np.zeros(1600, np.float32))
+            self.assertNotIn("languages", server.requests[-1])
         finally:
             server.close()
 
@@ -940,6 +964,26 @@ class WhisperServer(unittest.TestCase):
         self.assertEqual(self.loaded(), {})
         self.assertEqual(self.ask({"op": "unload"})["unloaded"], [])
 
+    def test_detect_among_candidates_only(self) -> None:
+        # the choice among the candidates is the server's own code (stand-in models: the logits come
+        # with the request): a softmax over just those, the winner among them, an unknown code
+        # refused; without candidates the answer is the one meetings and files use
+        self.stand_ins()
+        r = self.ask({"op": "detect", "model": "turbo", "languages": ["en", "ru"], "logits": {"en": 1.0, "ru": 3.0, "de": 9.0}})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["language"], "ru")      # (German is louder, but it is not a candidate)
+        self.assertEqual(sorted(r["probabilities"]), ["en", "ru"])
+        self.assertAlmostEqual(sum(r["probabilities"].values()), 1.0, places=9)
+        self.assertAlmostEqual(r["probabilities"]["ru"], 1 / (1 + math.exp(-2.0)), places=9)
+        r = self.ask({"op": "detect", "model": "turbo", "languages": ["en", "ru"], "logits": {"en": 4.0, "ru": 3.0}})
+        self.assertEqual(r["language"], "en")
+        r = self.ask({"op": "detect", "model": "turbo", "languages": ["RU", "ru"], "logits": {"ru": 1.0}})
+        self.assertEqual((r["language"], r["probabilities"]), ("ru", {"ru": 1.0}))   # (a repeat counts once)
+        r = self.ask({"op": "detect", "model": "turbo", "languages": ["en", "xx"]})
+        self.assertEqual((r["ok"], r["error"]), (False, "unknown language xx"))
+        self.assertFalse(self.ask({"op": "detect", "model": "turbo", "languages": []})["ok"])
+        self.assertEqual(self.ask({"op": "detect", "model": "turbo"}, samples=1600)["language"], "en")   # (as before)
+
     def test_the_setting_is_read_when_it_is_needed(self) -> None:
         # ~/.config/bmeet/unload-after: 60 minutes keeps the model after a transcription; changed to
         # 0 between two, it goes right after the second (no restart)
@@ -1171,12 +1215,29 @@ class CtlToApp(unittest.TestCase):
         self.assertEqual(self.ctl.main(["lang", "toggle"]), 0)
         self.assertEqual((self.tmp / "config/bmeet/language").read_text().strip(), "ru")
         self.assertEqual(self.ctl.main(["lang", "toggle"]), 0)
-        self.assertEqual((self.tmp / "config/bmeet/language").read_text().strip(), "en")
+        self.assertEqual((self.tmp / "config/bmeet/language").read_text().strip(), "auto")   # (the cycle: en, ru, auto)
         ops = [(r["op"], r.get("action"), r.get("clipboard"), r.get("in_person"), r.get("language"))
                for r in self.server.requests]
         self.assertEqual(ops, [("dictate", None, True, None, None), ("meeting", "start", None, True, None),
                                ("meeting", "pause", None, False, None), ("language", None, None, None, "ru"),
-                               ("language", None, None, None, "en")])
+                               ("language", None, None, None, "auto")])
+
+    def test_automatic_language_in_the_cycle_and_for_two_languages_only(self) -> None:
+        cfg = self.tmp / "config/bmeet"
+        self.assertEqual(self.ctl.main(["lang", "auto"]), 0)               # (two languages are on)
+        self.assertEqual((cfg / "language").read_text().strip(), "auto")
+        self.assertEqual(self.ctl.status()["language"], "auto")
+        for expect in ("en", "ru", "auto"):                                # (auto, en, ru, auto)
+            self.assertEqual(self.ctl.main(["lang", "toggle"]), 0)
+            self.assertEqual((cfg / "language").read_text().strip(), expect)
+        self.assertEqual([r["language"] for r in self.server.requests if r["op"] == "language"], ["auto", "en", "ru", "auto"])
+        (cfg / "languages").write_text("ru\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.ctl.main(["lang", "auto"]), 1)
+        self.assertIn("two or more languages", err.getvalue())
+        self.assertEqual(sum(r["op"] == "language" for r in self.server.requests), 4)   # (nothing was sent)
+        self.assertEqual(self.ctl.main(["lang", "xx1"]), 2)                # (still not a code)
 
     def test_status_reads_the_app(self) -> None:
         run = self.tmp / "bmeet"

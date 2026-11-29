@@ -501,7 +501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     /// The island shows what BMeet does now: a dictation, with its words, else what it made of the
     /// status, the notifications and the transcripts.
     func refreshIsland() {
-        let words = IslandState.Words(language: Settings.language, final: dictation.final, draft: dictation.draft,
+        let words = IslandState.Words(language: dictation.language, final: dictation.final, draft: dictation.draft,
                                       live: Settings.liveText, clipboard: dictation.clipboardOnly)
         switch dictation.state {
         case .recording: island.dictation = .listening(words)
@@ -534,7 +534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func build(_ menu: NSMenu) {
         menu.removeAllItems()
         let meeting = status["meeting"] as? String ?? "idle"
-        let language = (status["language"] as? String ?? Settings.language).uppercased()
+        let language = (status["language"] as? String ?? Settings.language).lowercased()
         let dictationOn = Feature.dictation.isOn, meetingsOn = Feature.meetings.isOn
         let inPersonOn = Feature.inPersonMeetings.isOn, filesOn = Feature.fileTranscription.isOn
         let line: String, dot: NSColor
@@ -552,7 +552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         header.attributedTitle = NSAttributedString(string: line, attributes: [.font: NSFont.menuFont(ofSize: 13)])
         header.isEnabled = false
         menu.addItem(header)
-        let engine = dictationOn ? L("%@ · on the Neural Engine", language) : L("On the Neural Engine")
+        let engine = dictationOn ? L("%@ · on the Neural Engine", Interface.shortLanguage(language)) : L("On the Neural Engine")
         let detail = NSMenuItem(title: engine, action: nil, keyEquivalent: "")
         detail.attributedTitle = NSAttributedString(string: engine, attributes: [
             .font: NSFont.menuFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])
@@ -595,10 +595,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             let langs = (status["languages"] as? [String]) ?? Settings.languages
             let langItem = add(menu, L("Dictation Language"), "globe", nil, nil)
             let sub = NSMenu()
-            for l in langs {
-                let i = NSMenuItem(title: "\(Interface.languageName(l)) (\(l))", action: #selector(menuLanguage(_:)), keyEquivalent: "")
+            // (Automatic first, with two or more languages on, as in the shortcut's cycle)
+            for l in (langs.count >= 2 ? [Settings.automatic] : []) + langs {
+                let i = NSMenuItem(title: l == Settings.automatic ? Interface.languageName(l) : "\(Interface.languageName(l)) (\(l))", action: #selector(menuLanguage(_:)), keyEquivalent: "")
                 i.target = self
-                i.state = l.uppercased() == language ? .on : .off
+                i.state = l == language ? .on : .off
                 i.representedObject = l
                 sub.addItem(i)
             }

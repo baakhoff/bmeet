@@ -41,7 +41,7 @@ window, in English or Russian: see [docs/macos.md](docs/macos.md).
   - In English or Russian (see [Configure](#configure)).
 - **Panel widget:** a microphone icon that shows what is happening (ready, listening, transcribing, recording). Click it for dictation, meeting and language controls and your recent transcripts.
 - **Several languages:** any language Whisper knows. **Meta+Shift+H** cycles through the ones you pick.
-- **On a Mac:** a menu bar app with ⌃⌥ shortcuts and a Settings window. On a MacBook whose screen has a camera housing, BMeet also shows what it is doing around the camera, the way an iPhone's Dynamic Island shows a call: listening with your words, a meeting and its time, the speaker pass, the transcript saved. A click opens it, with **Pause**, **Stop**, **Cancel** and **Open** ([docs/macos.md](docs/macos.md#around-the-camera)).
+- **On a Mac:** a menu bar app with ⌃⌥ shortcuts and a Settings window. On a MacBook whose screen has a camera housing, BMeet also shows what it is doing around the camera, the way an iPhone's Dynamic Island shows a call: listening with your words, a meeting and its time, the speaker pass, the transcript saved. A click opens it, with **Pause**, **Stop**, **Cancel** and **Open** ([docs/macos.md](docs/macos.md#around-the-camera)). With two or more dictation languages on, *Automatic* hears which one you speak (English or Russian, say) in the first seconds of each dictation and uses it for that dictation, with no switching by hand ([docs/macos.md](docs/macos.md#automatic-dictation-language)).
 
 It builds on [voxtype](https://github.com/peteonrails/voxtype) (dictation and meetings) and
 [OpenVINO GenAI](https://github.com/openvinotoolkit/openvino.genai) (Whisper on the NPU).
@@ -165,7 +165,7 @@ the meeting being recorded, in RAM, and nowhere else. Without the extension, not
 
 ## Configure
 
-- **Dictation languages:** `~/.config/bmeet/languages`, for example `en de fr`. They are also the languages the app's *Transcribe a file* offers, next to *Detect automatically*.
+- **Dictation languages:** `~/.config/bmeet/languages`, for example `en de fr`. They are also the languages the app's *Transcribe a file* offers, next to *Detect automatically*. On a Mac, `~/.config/bmeet/language` may say `auto` (*Automatic*, with two or more languages): BMeet picks one of them for each dictation; `bmeet-ctl lang auto` sets it, and Linux keeps one fixed language.
 - **Features you don't use:** `~/.config/bmeet/dictation`, `meetings`, `in-person-meetings` and `file-transcription` each say `on` (the default) or `off`. A feature that is off disappears from the app while it is open: its buttons, its *Transcribe a file* page, its shortcuts in the app. What it made stays listed under *Meetings* and *Transcribed files*. `bmeet-ctl dictate` and `bmeet-ctl lang` then refuse, and so does `bmeet-ctl meeting start`; a meeting that runs can still be stopped. A refusal says why and exits with status 3.
 - **Interface language:** `~/.config/bmeet/interface-language` says `system` (the default: the first of your system's languages that is English or Russian, else English; on Linux the locale, `LC_ALL`, `LC_MESSAGES` or `LANG`), `en` or `ru`. The app, and on a Mac the meeting notifications, speak it; command-line output and transcripts stay English. After a change, the open app offers **Restart**.
 - **Text while you speak:** `~/.config/bmeet/live-dictation` says `on`, `panel` or `off` (the default on Linux, see above; on a Mac the default is `on`, as BMeet.app and `bmeet-ctl` read it).

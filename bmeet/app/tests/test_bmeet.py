@@ -2559,6 +2559,60 @@ class G_FeatureTests(unittest.TestCase):
             set_config("language", "de")                                   # (turned off: the first)
             self.assertEqual(ctl.config()["openvino"]["language"], "ru")
 
+    def test_ctl_automatic_language(self):
+        """macOS: `auto` is the language BMeet picks for each dictation: offered with two or more
+        languages on, first in the cycle (auto, en, ru, auto), read as the first language with one
+        on. Linux keeps one fixed language: its cycle has no auto and `lang auto` is refused."""
+        ctl = vn.ctl
+        with mock.patch.object(ctl, "MAC", True):
+            set_config("languages", "en ru")
+            set_config("language", "auto")
+            self.assertEqual(ctl.config()["openvino"]["language"], "auto")
+            self.assertEqual(ctl.status()["next_language"], "en")
+            set_config("language", "en")
+            self.assertEqual(ctl.status()["next_language"], "ru")
+            set_config("language", "ru")
+            self.assertEqual(ctl.status()["next_language"], "auto")
+            self.assertEqual(ctl.status()["languages"], ["en", "ru"])      # (auto is not a language)
+            set_config("languages", "ru")
+            set_config("language", "auto")
+            self.assertEqual(ctl.config()["openvino"]["language"], "ru")   # (one language: that one)
+            self.assertIsNone(ctl.status()["next_language"])
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(ctl.main(["lang", "auto"]), 1)            # (refused: not two languages)
+            self.assertIn("two or more languages", err.getvalue())
+            self.assertEqual((BMEET_CONFIG / "language").read_text().strip(), "auto")   # (nothing written)
+        set_config("languages", "en de")
+        set_config("language", "en")
+        self.assertEqual(ctl.next_language("en"), "de")                    # (Linux: as before)
+        self.assertEqual(ctl.next_language("de"), "en")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(ctl.main(["lang", "auto"]), 1)
+        self.assertIn("automatic language is for macOS", err.getvalue())
+
+    def test_the_language_button_says_automatic(self):
+        set_config("languages", "en ru")
+        set_config("language", "auto")
+        with mock.patch.object(vn.ctl, "MAC", True), mock.patch.object(vn, "MAC", True):
+            self.win.poll()
+            w = self.win
+            self.assertEqual(w.act_lang.text(), "AUTO")
+            self.assertIn("Dictation language: automatic. Click to switch to English", w.act_lang.toolTip())
+            set_config("language", "ru")
+            self.win.poll()
+            self.assertEqual(w.act_lang.text(), "RU")
+            self.assertIn("switch to automatic", w.act_lang.toolTip())
+            vn.texts.use("ru")
+            try:
+                set_config("language", "auto")
+                self.win.poll()
+                self.assertEqual(w.act_lang.text(), "АВТО")
+                self.assertIn("автоматический выбор", w.act_lang.toolTip())
+            finally:
+                vn.texts.use("en")
+
     def test_ctl_refusals(self):
         """dictate, lang and starting a meeting refuse while their feature is off (status 3, why on
         stderr); stopping, pausing and resuming a meeting still work. BMeet.app is a stand-in."""

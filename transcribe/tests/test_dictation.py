@@ -8,8 +8,10 @@ Run: python3 -I transcribe/tests/test_dictation.py -v      (needs numpy; the ser
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import select
@@ -104,10 +106,19 @@ class FakeGigaAM(nt.GigaAM):
 
 
 class FakeWhisper:
-    """Whisper's generate() (without timestamps, as dictation asks for it), from the same tones."""
+    """Whisper's generate() (without timestamps, as dictation asks for it), from the same tones, and
+    its detect_among(): `answer` (a dict, as bmeet-whisper's detect op gives it, or None for a
+    detection that failed) is what it says whatever it hears; each call is kept in `detections`."""
 
-    def __init__(self) -> None:
+    def __init__(self, answer="ru") -> None:
         self.giga, self.device, self.model_dir, self.word_timestamps = FakeGigaAM(), "NPU", Path("fake-whisper"), False
+        self.answer, self.detections = answer, []
+
+    def detect_among(self, samples, languages):
+        self.detections.append((samples.size / RATE, list(languages)))
+        if isinstance(self.answer, str):   # (a language it is sure of)
+            return {"language": self.answer, "probabilities": {self.answer: 0.97}}
+        return self.answer
 
     def generate(self, block, **kwargs):
         from types import SimpleNamespace as NS
@@ -133,6 +144,15 @@ def dictate(speech: Speech, engine, partial: float | None = None, stop_at: float
         if over:
             return events, d
         clock.sleep(nt.DICTATE_TICK - clock.now() % nt.DICTATE_TICK)
+
+
+def write_wav(path: Path, x: np.ndarray) -> Path:
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
+    return path
 
 
 def first_shown(events, word: str) -> float:
@@ -313,14 +333,29 @@ nt = t.nt
 t.VOCAB.words = json.loads(sys.argv[2])
 class Engines:
     _whisper = _gigaam = None
+    def whisper(self, words=False):
+        if self._whisper is None:
+            print("harness: load whisper", file=sys.stderr, flush=True)
+            self._whisper = t.FakeWhisper(json.loads(os.environ.get("HARNESS_DETECT", '"ru"')))
+            self._whisper.detect_among_ = self._whisper.detect_among
+            def detect(samples, languages, w=self._whisper):
+                print(f"harness: detect {' '.join(languages)}", file=sys.stderr, flush=True)
+                return w.detect_among_(samples, languages)
+            self._whisper.detect_among = detect
+        return self._whisper
     def for_language(self, language, words=False):
         print(f"harness: load {language}", file=sys.stderr, flush=True)
-        return (t.FakeGigaAM() if language == "ru" else t.FakeWhisper()), language
+        if language == "ru":
+            self._gigaam = self._gigaam or t.FakeGigaAM()
+            return self._gigaam, language
+        return self.whisper(), language
     def release(self):
-        print("harness: release", file=sys.stderr, flush=True)
+        held = [n for n, m in (("whisper", self._whisper), ("gigaam", self._gigaam)) if m is not None]
+        self._whisper = self._gigaam = None
+        print("harness: release " + "+".join(held), file=sys.stderr, flush=True)
 nt.memory_pressure = lambda: "warning" if os.path.exists(os.environ.get("HARNESS_PRESSURE", "/nonexistent")) else ""
 nt.IDLE_TICK = float(os.environ.get("HARNESS_TICK", nt.IDLE_TICK))
-args = nt.parse_args(["--dictate", "--language", "ru"])
+args = nt.parse_args(["--dictate"] + (["--language", "ru"] if os.environ.get("HARNESS_FIXED", "1") == "1" else []))
 sys.exit(nt.dictate_serve(args, Engines()))
 """
 
@@ -360,6 +395,10 @@ sys.exit(nt.dictate_serve(args, Engines()))
         return [line.strip() for line in (self.tmp / "stderr").read_text().splitlines()
                 if line.startswith("harness:") or "released" in line]
 
+    def released(self) -> list[str]:
+        """What the engine let go of, once per release ("gigaam", "whisper+gigaam", ...)."""
+        return [x.split(" ", 2)[2] for x in self.said() if x.startswith("harness: release")]
+
     def wait_said(self, line: str, count: int, timeout: float = 5.0) -> None:
         end = time.monotonic() + timeout
         while sum(line in x for x in self.said()) < count:
@@ -377,13 +416,7 @@ sys.exit(nt.dictate_serve(args, Engines()))
         return self.read_until(proc, "done")[-1]
 
     def wav(self, speech: Speech) -> Path:
-        path = self.tmp / "said.wav"
-        with wave.open(str(path), "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(RATE)
-            w.writeframes((np.clip(speech.x, -1, 1) * 32767).astype("<i2").tobytes())
-        return path
+        return write_wav(self.tmp / "said.wav", speech.x)
 
     def read_until(self, proc, key: str, timeout: float = 15.0) -> list[dict]:
         out, end = [], time.monotonic() + timeout
@@ -448,7 +481,8 @@ sys.exit(nt.dictate_serve(args, Engines()))
         self.assertEqual(self.dictation(proc, wav)["text"], "Alpha bravo charlie.")
         self.wait_said("harness: release", 2)
         harness = [x for x in self.said() if x.startswith("harness:")]
-        self.assertEqual(harness, ["harness: load ru", "harness: release", "harness: load ru", "harness: release"])
+        self.assertEqual(harness, ["harness: load ru", "harness: release gigaam", "harness: load ru",
+                                   "harness: release gigaam"])
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
     def test_the_setting_is_read_when_it_is_needed(self):
@@ -463,13 +497,90 @@ sys.exit(nt.dictate_serve(args, Engines()))
         self.read_until(proc, "ready")
         self.assertEqual(self.dictation(proc, wav)["text"], "Delta echo.")
         time.sleep(1.0)
-        self.assertNotIn("harness: release", self.said())
+        self.assertEqual(self.released(), [])
         setting.write_text("0\n")
         self.wait_said("harness: release", 1, timeout=2.0)
         self.assertEqual(self.dictation(proc, wav)["text"], "Delta echo.")
         self.wait_said("harness: release", 2, timeout=2.0)
         self.assertEqual(sum("(unload-after is 0)" in x for x in self.said()), 2, self.said())
         self.assertEqual(sum(x == "harness: load ru" for x in self.said()), 2)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_auto_events_candidates_and_the_fallback(self):
+        # {"start": {"language": "auto", "languages": [...], "fallback": ...}}: started (auto) ->
+        # detected -> text -> done, each with its language; the candidates are the ones given; a
+        # second auto dictation detects again, and a fixed one never does
+        s = Speech().say("Alpha bravo charlie delta echo foxtrot golf hotel india.", pause=0.8)
+        wav = self.wav(s)
+        proc = self.engine(HARNESS_FIXED="0", HARNESS_DETECT=json.dumps(
+            {"language": "ru", "probabilities": {"en": 0.1, "ru": 0.9}}))
+        send = lambda cmd: (proc.stdin.write(json.dumps(cmd) + "\n"), proc.stdin.flush())
+        ready = self.read_until(proc, "ready")[-1]
+        self.assertEqual((ready["language"], ready["model"]), (None, None))   # (nothing is loaded for auto)
+        for _ in range(2):
+            send({"start": {"language": "auto", "languages": ["ru", "en"], "fallback": "en", "file": str(wav), "speed": 4}})
+            started = self.read_until(proc, "started")[-1]
+            self.assertEqual((started["language"], started["model"]), ("auto", None))
+            events = self.read_until(proc, "detected")
+            detected = events[-1]
+            self.assertEqual((detected["language"], detected["sure"], detected["model"]), ("ru", True, "gigaam-v3-ctc"))
+            time.sleep(s.x.size / RATE / 4 + 0.5)
+            send({"stop": {}})
+            done = self.read_until(proc, "done")[-1]
+            self.assertEqual((done["language"], done["text"]), ("ru", "Alpha bravo charlie delta echo foxtrot golf hotel india."))
+        self.assertEqual([x for x in self.said() if x.startswith("harness: detect")], ["harness: detect ru en"] * 2)
+        send({"start": {"language": "en", "file": str(wav), "speed": 4}})
+        self.assertEqual(self.read_until(proc, "started")[-1]["language"], "en")
+        send({"stop": {}})
+        self.read_until(proc, "done")
+        self.assertEqual(len([x for x in self.said() if x.startswith("harness: detect")]), 2)   # (no third)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_auto_without_sound_ends_empty_with_the_fallback(self):
+        s = Speech()
+        s.x = np.concatenate([s.x, quiet(3, 4)])
+        wav = self.wav(s)
+        proc = self.engine(HARNESS_FIXED="0")
+        send = lambda cmd: (proc.stdin.write(json.dumps(cmd) + "\n"), proc.stdin.flush())
+        self.read_until(proc, "ready")
+        send({"start": {"language": "auto", "languages": ["en", "ru"], "fallback": "ru", "file": str(wav), "speed": 4}})
+        self.read_until(proc, "started")
+        time.sleep(1.0)
+        send({"stop": {}})
+        done = self.read_until(proc, "done")[-1]
+        self.assertEqual((done["text"], done["language"], done["model"]), ("", "ru", None))
+        self.assertEqual([x for x in self.said() if x.startswith("harness: detect")], [])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_auto_without_candidates_is_an_error(self):
+        wav = self.wav(Speech().say("Alpha."))
+        proc = self.engine(HARNESS_FIXED="0")
+        send = lambda cmd: (proc.stdin.write(json.dumps(cmd) + "\n"), proc.stdin.flush())
+        self.read_until(proc, "ready")
+        send({"start": {"language": "auto", "file": str(wav)}})    # (no languages file either)
+        self.assertIn("no languages", self.read_until(proc, "error")[-1]["error"])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_auto_keeps_both_models_and_unload_after_releases_both(self):
+        # Whisper detects, GigaAM hears Russian: both are held after the dictation, and the idle
+        # release lets go of both; a fixed Russian dictation after that holds only GigaAM
+        s = Speech().say("Alpha bravo charlie delta echo foxtrot golf hotel india.", pause=0.8)
+        wav = self.wav(s)
+        proc = self.engine(HARNESS_FIXED="0", BMEET_UNLOAD_AFTER_SECONDS="0.5", HARNESS_TICK="0.1")
+        send = lambda cmd: (proc.stdin.write(json.dumps(cmd) + "\n"), proc.stdin.flush())
+        self.read_until(proc, "ready")
+        send({"start": {"language": "auto", "languages": ["en", "ru"], "file": str(wav), "speed": 4}})
+        self.read_until(proc, "detected")
+        send({"stop": {}})
+        self.read_until(proc, "done")
+        self.wait_said("harness: release", 1, timeout=5.0)
+        self.assertEqual(self.released(), ["whisper+gigaam"])
+        send({"start": {"language": "ru", "file": str(wav), "speed": 4}})
+        self.read_until(proc, "started")
+        send({"stop": {}})
+        self.read_until(proc, "done")
+        self.wait_said("harness: release", 2, timeout=5.0)
+        self.assertEqual(self.released(), ["whisper+gigaam", "gigaam"])
 
     def test_memory_pressure_lets_go_of_the_model(self):
         # macOS says memory is short while the engine waits with a model: it goes at the next look,
@@ -479,10 +590,172 @@ sys.exit(nt.dictate_serve(args, Engines()))
         proc = self.engine(HARNESS_PRESSURE=str(pressure), HARNESS_TICK="0.1")
         self.read_until(proc, "ready")
         time.sleep(0.5)
-        self.assertNotIn("harness: release", self.said())
+        self.assertEqual(self.released(), [])
         pressure.touch()
         self.wait_said("harness: release", 1, timeout=2.0)
         self.assertTrue(any("(memory pressure: warning)" in x for x in self.said()), self.said())
+
+
+class FakeEngines:
+    """Engines for --dictate-file: the fake models, both kept as loaded (dictation_model drops
+    what it does not keep)."""
+
+    def __init__(self, answer="ru") -> None:
+        self.whisper_model, self.giga = FakeWhisper(answer), FakeGigaAM()
+        self._whisper = self._gigaam = None
+
+    def whisper(self, words=False):
+        self._whisper = self.whisper_model
+        return self._whisper
+
+    def for_language(self, language, words=False):
+        if language == "ru":
+            self._gigaam = self.giga
+            return self.giga, "ru"
+        return self.whisper(), language
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+class AutoLanguage(unittest.TestCase):
+    """--language auto: the language is chosen once per dictation among your languages, from the
+    first seconds of sound; the model for it hears the dictation from its first word. A fake detector
+    (FakeWhisper.detect_among) says what it says and keeps what it was asked."""
+    SENTENCE = "Alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima."
+
+    def setUp(self):
+        self.tmp = HERE / ".work-auto"
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        (self.tmp / "bmeet").mkdir(parents=True)
+        (self.tmp / "bmeet/languages").write_text("en ru\n")
+        self.old = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = str(self.tmp)   # (a folder of this test's own, never ~/.config/bmeet)
+
+    def tearDown(self):
+        if self.old is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self.old
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_file(self, x: np.ndarray, engines: FakeEngines | None = None, *flags: str):
+        engines = engines or FakeEngines()
+        wav = write_wav(self.tmp / "said.wav", x)
+        args = nt.parse_args(["--dictate-file", str(wav), "--language", "auto", "--simulate", *flags])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(nt.dictate_file(args, engines), 0)
+        return [json.loads(line) for line in out.getvalue().splitlines()], engines
+
+    def test_one_detection_when_the_sound_is_there_and_never_again(self):
+        events, engines = self.run_file(Speech().say(self.SENTENCE).x)
+        detections = engines.whisper_model.detections
+        self.assertEqual(len(detections), 1)                  # once in the whole dictation
+        seconds, languages = detections[0]
+        self.assertEqual(languages, ["en", "ru"])             # the candidates are passed
+        # (sound is 3 of every 4 tenths of a second here, the first half second is quiet)
+        self.assertGreaterEqual(seconds, nt.DICTATE_DETECT)   # not before the sound is there ...
+        self.assertLess(seconds, nt.DICTATE_DETECT / 0.75 + 0.5 + 3 * nt.DICTATE_TICK)   # ... but when it is
+        kinds = ["detected" if "detected" in e else "done" if "done" in e else "text" for e in events]
+        self.assertEqual(kinds.count("detected"), 1)
+        self.assertLess(kinds.index("detected"), kinds.index("text"))   # nothing is shown before it
+
+    def test_stopped_before_it_is_there_detects_at_the_stop(self):
+        s = Speech().say("Alpha bravo charlie")        # 0.9 s of sound: DICTATE_DETECT never comes
+        events, engines = self.run_file(s.x)
+        self.assertEqual(len(engines.whisper_model.detections), 1)
+        self.assertLess(nt.DICTATE_DETECT, 3)
+        self.assertEqual(events[-1]["text"], "Alpha bravo charlie")      # (and it is heard from its first word)
+        self.assertEqual([k for e in events for k in e if k in ("detected", "done")], ["detected", "done"])
+
+    def test_silence_never_detects_and_ends_empty_with_the_fallback(self):
+        s = Speech()
+        s.x = np.concatenate([s.x, quiet(12, 3)])
+        events, engines = self.run_file(s.x)
+        self.assertEqual(engines.whisper_model.detections, [])
+        self.assertEqual(len(events), 1)
+        done = events[0]
+        self.assertEqual((done["text"], done["language"], done["passes"]), ("", "en", 0))   # en: the first candidate
+        self.assertIsNone(done["model"])
+
+    def test_the_detected_model_hears_everything_from_the_first_word(self):
+        # a long wait before the first word (it is not kept, nor does it make the audio too long to
+        # hear), and a language chosen seconds into the dictation: not a word is lost
+        s = Speech()
+        s.x = np.concatenate([quiet(25, 9), s.x])
+        s.say(self.SENTENCE, pause=1.0)
+        for answer, model in (("en", "fake-whisper"), ("ru", "gigaam-v3-ctc")):
+            events, engines = self.run_file(s.x, FakeEngines(answer))
+            self.assertLess(engines.whisper_model.detections[0][0], 6)   # (the 25 s of quiet were not part of it)
+            done = events[-1]
+            self.assertEqual(done["text"], self.SENTENCE, answer)
+            self.assertEqual((done["language"], done["model"]), (answer, model))
+            detected = next(e for e in events if "detected" in e)
+            self.assertEqual((detected["language"], detected["sure"], detected["model"]), (answer, True, model))
+
+    def test_a_language_that_is_not_a_candidate_is_never_used(self):
+        events, engines = self.run_file(Speech().say(self.SENTENCE).x,
+                                        FakeEngines({"language": "de", "probabilities": None}))
+        detected = next(e for e in events if "detected" in e)
+        self.assertEqual((detected["language"], detected["sure"]), ("en", False))   # the fallback, not sure
+        self.assertEqual(events[-1]["language"], "en")
+
+    def test_below_the_threshold_the_fallback_is_used(self):
+        x = Speech().say(self.SENTENCE).x
+        low = {"language": "ru", "probabilities": {"en": 1 - nt.DICTATE_SURE + 0.01, "ru": nt.DICTATE_SURE - 0.01}}
+        high = {"language": "ru", "probabilities": {"en": 1 - nt.DICTATE_SURE - 0.01, "ru": nt.DICTATE_SURE + 0.01}}
+        detected = next(e for e in self.run_file(x, FakeEngines(low))[0] if "detected" in e)
+        self.assertEqual((detected["language"], detected["sure"]), ("en", False))
+        detected = next(e for e in self.run_file(x, FakeEngines(high))[0] if "detected" in e)
+        self.assertEqual((detected["language"], detected["sure"]), ("ru", True))
+
+    def test_a_detection_that_fails_uses_the_fallback_and_the_dictation_goes_on(self):
+        events, engines = self.run_file(Speech().say(self.SENTENCE).x, FakeEngines(None))
+        detected = next(e for e in events if "detected" in e)
+        self.assertEqual((detected["language"], detected["sure"]), ("en", False))
+        self.assertEqual(events[-1]["text"], self.SENTENCE)
+
+    def test_the_candidates_are_your_languages_in_their_order(self):
+        (self.tmp / "bmeet/languages").write_text("ru en de\n")
+        events, engines = self.run_file(Speech().say("Alpha bravo.").x, FakeEngines(None))
+        self.assertEqual(engines.whisper_model.detections[0][1], ["ru", "en", "de"])
+        self.assertEqual(next(e for e in events if "detected" in e)["language"], "ru")   # the first: the fallback
+
+    def test_auto_keeps_both_models_and_a_fixed_language_one(self):
+        engines = FakeEngines("ru")
+        nt.dictation_model(engines, "ru", keep_both=True)
+        engines._whisper = engines.whisper_model
+        self.assertEqual(nt.dictation_model(engines, "ru", keep_both=True)[2], "ru")
+        self.assertIsNotNone(engines._whisper)       # (Whisper detected: it stays)
+        self.assertIsNotNone(engines._gigaam)
+        nt.dictation_model(engines, "ru")
+        self.assertIsNone(engines._whisper)          # a fixed language keeps its one
+        engines._whisper = engines.whisper_model
+        nt.dictation_model(engines, "en")
+        self.assertIsNone(engines._gigaam)
+
+    def test_a_fixed_language_never_detects(self):
+        engines = FakeEngines("en")
+        wav = write_wav(self.tmp / "said.wav", Speech().say("Alpha bravo.").x)
+        args = nt.parse_args(["--dictate-file", str(wav), "--language", "ru", "--simulate"])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            nt.dictate_file(args, engines)
+        self.assertEqual(engines.whisper_model.detections, [])
+        self.assertNotIn("detected", out.getvalue())
+
+    def test_without_languages_there_is_nothing_to_choose_from(self):
+        (self.tmp / "bmeet/languages").unlink()
+        wav = write_wav(self.tmp / "said.wav", Speech().say("Alpha.").x)
+        args = nt.parse_args(["--dictate-file", str(wav), "--language", "auto", "--simulate"])
+        with self.assertRaises(SystemExit):
+            nt.dictate_file(args, FakeEngines())
+
+    def test_candidates_and_fallback_of_the_engine_itself(self):
+        (self.tmp / "bmeet/languages").write_text("en ru en xx1 \n")
+        self.assertEqual(nt.user_language_list(), ["en", "ru"])
+        a = nt.AutoLanguage(FakeEngines(), ["en", "ru"], "ru")
+        self.assertEqual(a.fallback, "ru")
+        self.assertEqual(nt.AutoLanguage(FakeEngines(), ["en", "ru"], "de").fallback, "en")   # (not a candidate)
+        self.assertEqual(nt.AutoLanguage(FakeEngines(), ["en", "ru"], None).fallback, "en")
 
 
 class FileQueue(unittest.TestCase):

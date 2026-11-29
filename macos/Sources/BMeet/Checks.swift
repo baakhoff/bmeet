@@ -467,6 +467,7 @@ enum Checks {
     static func handled(_ req: [String: Any], _ answer: [String: Any], by app: AppDelegate) {
         var line: [String: Any] = ["op": req["op"] as? String ?? "", "answer": answer,
                                    "panel_shown": app.dictation.panelShown, "dictation": app.dictation.state.rawValue,
+                                   "dictation_language": app.dictation.language,
                                    "island": app.island.state.name]
         if req["op"] as? String == "settings" {
             line["page"] = app.settings.page.rawValue
@@ -495,6 +496,7 @@ enum Checks {
         switch name {
         case "idle": return .idle
         case "listening": return .listening(IslandState.Words(language: language))
+        case "listening-auto": return .listening(IslandState.Words(language: Settings.automatic))   // (not decided yet; not in "all")
         case "words": return .listening(said)
         case "transcribing": return .transcribing(IslandState.Words(language: language))
         case "meeting", "meeting-paused", "in-person", "in-person-paused":
@@ -512,7 +514,7 @@ enum Checks {
     private static func islandCheck(_ which: String, open: Bool, acts: [String], statuses: [String], picture: String?,
                                     dark: Bool) -> Int32 {
         guard which == "all" || which == "status" || sampleIsland(which) != nil else {
-            complain("no island state \(which): \(islandStates.joined(separator: " ")), idle, all or status")
+            complain("no island state \(which): \(islandStates.joined(separator: " ")), listening-auto, idle, all or status")
             return 2
         }
         guard which != "status" || !statuses.isEmpty else { complain("--island-check status needs --status FILE"); return 2 }

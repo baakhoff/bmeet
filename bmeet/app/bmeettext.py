@@ -521,6 +521,9 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "Speakers told apart: the meeting transcript was updated": "Собеседники различены: расшифровка встречи обновлена",
     "Stop the meeting to switch the language": "Остановите встречу, чтобы сменить язык",
     "Wait for the dictation to finish to switch the language": "Дождитесь конца диктовки, чтобы сменить язык",
+    "AUTO": "АВТО",            # (the language chip, with Automatic chosen)
+    "Automatic": "Автоматически",
+    "automatic": "автоматический выбор",   # (in a sentence: "Dictation language: automatic.")
     "Dictation language: {language}. To switch here, turn on more dictation languages in BMeet's settings.":
         "Язык диктовки: {language}. Чтобы переключать его здесь, включите больше языков диктовки в настройках "
         "BMeet.",

@@ -76,9 +76,17 @@ enum Interface {
 
     /// A language's name in the interface language, as a list shows it ("ru" → "Русский").
     static func languageName(_ code: String) -> String {
+        if code == Settings.automatic { return L("Automatic") }
         // (Whisper says "jw" for Javanese, which is "jv" elsewhere)
         let name = locale.localizedString(forLanguageCode: code == "jw" ? "jv" : code) ?? code
         return name.prefix(1).uppercased() + name.dropFirst()
+    }
+}
+
+extension Interface {
+    /// A dictation language as the panel, the island and the menu's status show it: "RU", "AUTO".
+    static func shortLanguage(_ code: String) -> String {
+        code == Settings.automatic ? L("Auto").uppercased(with: locale) : code.uppercased()
     }
 }
 

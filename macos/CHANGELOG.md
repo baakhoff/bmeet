@@ -7,6 +7,22 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Automatic dictation language:** with two or more dictation languages on, *Automatic* (`~/.config/bmeet/language` saying `auto`) hears which of them you speak and uses it for the dictation, so there is no ⌃⌥⇧H before each one. One language per dictation: BMeet records at once, listens to the first 1.5 s of sound (or until you stop, if that comes first), picks among your languages only, and the model for it (GigaAM for Russian, Whisper otherwise) then hears the dictation from its first word, so nothing said before the decision is lost. When the guess is not sure (a cough, one short word) it takes the language of your last dictation. Nothing changes until you choose *Automatic*; it is first in Settings → Languages, in the menu's *Dictation Language*, and in the ⌃⌥⇧H cycle (*Automatic*, then your languages, then *Automatic* again), and the panel and the island show *AUTO* until it has picked, then the language (*RU*). Measured with the Mac's voices: every clip from 0.5 s of speech up was right ([docs/macos.md](https://github.com/baakhoff/bmeet/blob/main/docs/macos.md#automatic-dictation-language)).
+- **`bmeet-ctl lang auto`** sets it (refused with fewer than two languages on), and `bmeet-ctl status` reports `"language": "auto"`. The BMeet window's language button says *AUTO*.
+- **bmeet-whisper's `detect` op takes `"languages"`** and answers the winner among them with `"probabilities"`: WhisperKit's own detection cannot be limited to candidates, so the server runs its public pieces itself (the encoder, one decoder step, a softmax over the candidates' tokens). Without `"languages"` it answers as before, so meetings and files detect as they did.
+- **`transcribe/tests/detect_eval.py`** repeats the measurement with the Mac's voices or your own recordings.
+
+### Changed
+- ⌃⌥⇧H and *Next Language* cycle *Automatic* first when two or more languages are on.
+- While *Automatic* is chosen, the dictation engine keeps both GigaAM and Whisper loaded, also when you then dictate Russian (Whisper does the detecting). `unload-after` and memory pressure release both.
+- `npu-transcribe --dictate-file FILE --language auto` detects the language (it dictated in English before).
+
+### Tests
+- The engine's detection with a fake detector: when it runs (once, after 1.5 s of sound, or at the stop), the candidates it is given, a language outside them, the threshold, a failed detection, silence, nothing lost before the decision, both models kept and released; the choice among candidates in bmeet-whisper (a softmax over just those, an unknown code refused); *Automatic* on the Languages page and in the menu, the cycle, and the island's *AUTO*, in both languages.
+
 ## [0.10.0] - 2026-11-28
 
 A Settings window, BMeet in Russian, and BMeet around the camera housing of a MacBook's screen. Features you don't use can be turned off, models leave memory when nothing uses them, and the speaker pass no longer crashes in Core ML.

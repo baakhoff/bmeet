@@ -8,7 +8,9 @@ panel widget and app. Stdlib only, runs on the system python3.
                                        ~/.config/bmeet/live-dictation "on" or "panel": BMeet's own,
                                        the text while you speak (bmeet-dictate), else voxtype's
   bmeet-ctl cancel                     cancel the current dictation
-  bmeet-ctl lang [toggle|en|de|...]    switch dictation language (restarts the daemon)
+  bmeet-ctl lang [toggle|auto|en|de|...]  switch dictation language (restarts the daemon);
+                                       `auto` (macOS only, with two or more languages on): BMeet picks
+                                       one of them for each dictation; `toggle` goes auto, en, de, ..., auto
   bmeet-ctl meeting start|stop|toggle|pause|resume [--in-person]
                                        (--in-person: microphone only, split by voice)
   bmeet-ctl open [meetings|files|transcribe] [--id ID] [--file PATH]   open the app
@@ -29,7 +31,7 @@ A refusal says so on stderr and exits with status 3. Other statuses: 0 done, 1 f
 Data sources (read-only): $XDG_RUNTIME_DIR/voxtype/{state,meeting_state,pid,meeting-toggle.started},
 $XDG_RUNTIME_DIR/bmeet/meeting-audio/*/{speaker-pass,live.md},
 ~/.config/voxtype/config.toml, ~/.config/bmeet/languages (the languages
-`lang toggle` cycles through, e.g. "en de"), the feature switches and interface-language in
+`lang toggle` cycles through, e.g. "en de"; on a Mac with two or more, "auto" comes first), the feature switches and interface-language in
 ~/.config/bmeet, ~/.local/share/voxtype/meetings/index.db,
 ~/Documents/Meetings/*.md, ~/.local/share/npu-transcribe/history.jsonl.
 Actions that can take long (meeting stop waits for the last chunk) run detached.
@@ -231,11 +233,17 @@ def pid_running() -> bool:
         return False
 
 
+AUTO = "auto"   # macOS: the language BMeet picks for each dictation (npu-transcribe --dictate, language "auto")
+
+
 def mac_language() -> str:
-    """macOS: the dictation language, always one of `languages` (the first while the file names
-    none of them, or a language that was turned off)."""
+    """macOS: the dictation language: "auto" while the file says so and two or more languages are
+    on, else one of `languages` (the first while the file names none of them, or a language that
+    was turned off)."""
     langs = languages()
     language = read_first_line(MAC_LANGUAGE, langs[0]).lower()
+    if language == AUTO and len(langs) >= 2:
+        return AUTO
     return language if language in langs else langs[0]
 
 
@@ -260,8 +268,9 @@ def languages() -> list[str]:
 
 
 def next_language(current: str) -> str | None:
-    """The language `lang toggle` switches to, or None with only one configured."""
-    langs = languages()
+    """The language `lang toggle` switches to, or None with only one configured. On a Mac with two
+    or more it is a cycle that starts with Automatic: auto, en, ru, auto, ..."""
+    langs = ([AUTO] if MAC and len(languages()) >= 2 else []) + languages()
     if current not in langs:
         return langs[0] if langs[0] != current else None
     nxt = langs[(langs.index(current) + 1) % len(langs)]
@@ -470,6 +479,9 @@ def to_app(command: dict, start: bool = True) -> dict | None:
 
 def set_mac_language(target: str) -> int:
     """macOS `lang`: the dictation language BMeet.app uses from the next dictation on."""
+    if target == AUTO and len(languages()) < 2:
+        print("bmeet-ctl: automatic needs two or more languages on (Settings, Languages)", file=sys.stderr)
+        return 1
     language = next_language(mac_language()) if target == "toggle" else target
     if not language:
         return 0
@@ -539,7 +551,7 @@ def mac_main(cmd: str, args: list[str]) -> int | None:
         return 0
     if cmd == "lang":
         target = (args[:1] or ["toggle"])[0].lower()
-        if target != "toggle" and not LANG_CODE.match(target):
+        if target != "toggle" and target != AUTO and not LANG_CODE.match(target):
             print(f"bmeet-ctl: not a language code: {target!r}", file=sys.stderr)
             return 2
         if (code := refused("dictation")) is not None:
@@ -807,6 +819,10 @@ def main(argv: list[str]) -> int:
         return subprocess.call(["voxtype", "record", "cancel"])
     elif cmd == "lang":
         target = (args[:1] or ["toggle"])[0].lower()
+        if target == AUTO:   # (voxtype's engine takes one fixed language)
+            print("bmeet-ctl: automatic language is for macOS; on Linux the dictation language is fixed "
+                  "(en, de, ...: bmeet-ctl lang CODE)", file=sys.stderr)
+            return 1
         if target != "toggle" and not LANG_CODE.match(target):
             print(f"bmeet-ctl: not a language code: {target!r}", file=sys.stderr)
             return 2

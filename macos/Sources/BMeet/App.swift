@@ -487,7 +487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var painted: String?
 
     /// The icon on the button. It never sets `contentTintColor`: after a colour, resetting it to nil
-    /// left the template image black on a dark menu bar. Without a colour the image is a template,
+    /// probably left the template image black on a dark menu bar (not seen on a screen). Without a colour the image is a template,
     /// which macOS draws in the menu bar's own colour; with one, the symbol is drawn in it.
     func paint(_ button: NSButton, name: String, tint: NSColor?, title: String) {
         let key = "\(name)|\(tint?.description ?? "")"

@@ -252,7 +252,7 @@ class Menu(Base):
 
     def test_the_icon_is_never_tinted_and_goes_back_to_a_template(self) -> None:
         # (a color is the symbol drawn in it; contentTintColor stays nil, also after one: setting it
-        # back to nil left the template black on a dark menu bar)
+        # back to nil probably left the template black on a dark menu bar)
         idle, rec, after_rec, transcribing, after_transcribing = self.icon_steps()
         self.assertTemplate(idle)
         self.assertEqual((rec["name"], rec["dictation"]), ("mic.fill", "recording"))

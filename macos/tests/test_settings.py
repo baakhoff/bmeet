@@ -229,6 +229,76 @@ class Menu(Base):
             with self.subTest(on=on):
                 self.assertEqual(self.f.menu("--lang", "en")["icon"], icon)
 
+    def icon_steps(self, status: dict | None = None, **features: str) -> list[dict]:
+        """The menu bar icon through idle, a dictation, idle, a transcription, idle (off screen)."""
+        for feature, value in features.items():
+            self.f.set(feature, value)
+        args = ["--lang", "en"]
+        if status is not None:
+            path = self.f.root / "status.json"
+            path.write_text(json.dumps(status))
+            args += ["--status", str(path)]
+        return self.f.menu(*args)["icons"]
+
+    def assertTemplate(self, step: dict) -> None:
+        self.assertIs(step["template"], True, step)
+        self.assertNotIn("drawn", step)
+        self.assertIs(step["tinted"], False, step)
+
+    def assertDrawn(self, step: dict, color: str) -> None:
+        self.assertIs(step["template"], False, step)
+        self.assertEqual(step["drawn"], color, step)
+        self.assertIs(step["tinted"], False, step)
+
+    def test_the_icon_is_never_tinted_and_goes_back_to_a_template(self) -> None:
+        # (a color is the symbol drawn in it; contentTintColor stays nil, also after one: setting it
+        # back to nil probably left the template black on a dark menu bar)
+        idle, rec, after_rec, transcribing, after_transcribing = self.icon_steps()
+        self.assertTemplate(idle)
+        self.assertEqual((rec["name"], rec["dictation"]), ("mic.fill", "recording"))
+        self.assertDrawn(rec, "red")
+        self.assertTemplate(after_rec)
+        self.assertEqual(after_rec["name"], "mic")
+        self.assertEqual(transcribing["name"], "waveform")
+        self.assertDrawn(transcribing, "blue")
+        self.assertTemplate(after_transcribing)
+        self.assertEqual(after_transcribing["name"], "mic")
+        # the same height in every state (symbols differ in width), so that the icon does not jump
+        self.assertEqual(len({s["size"][1] for s in (idle, rec, transcribing)}), 1, [idle, rec, transcribing])
+        self.assertLessEqual(abs(rec["size"][0] - idle["size"][0]), 1)
+
+    def test_the_icon_while_a_meeting_records_and_after_it(self) -> None:
+        started = time.time() - 65
+        steps = self.icon_steps({"meeting": "recording", "meeting_started": started})
+        idle_dictation, rec, after, *_ = steps
+        self.assertDrawn(idle_dictation, "red")
+        self.assertEqual(idle_dictation["name"], "record.circle.fill")
+        self.assertRegex(idle_dictation["title"], r"^ \d+:\d\d$")
+        self.assertEqual(rec["name"], "mic.fill")   # (a dictation during a meeting)
+        self.assertDrawn(rec, "red")
+        self.assertDrawn(after, "red")
+        # the meeting ends: the same button goes back to a template without a title
+        ended = self.icon_steps({"meeting": "idle"})
+        for step in (ended[0], ended[2], ended[4]):
+            self.assertTemplate(step)
+            self.assertEqual(step["title"], "")
+
+    def test_the_icon_of_the_other_states_is_a_template(self) -> None:
+        for status, name in (({"meeting": "paused", "meeting_started": time.time() - 5}, "pause.circle"),
+                             ({"meeting": "idle", "speakers_pending": [{"id": "x"}]}, "person.2.wave.2")):
+            with self.subTest(name=name):
+                step = self.icon_steps(status)[0]
+                self.assertEqual(step["name"], name)
+                self.assertTemplate(step)
+        paused = self.icon_steps({"meeting": "paused", "meeting_started": time.time() - 65})[0]
+        self.assertRegex(paused["title"], r"^ \d+:\d\d$")
+
+    def test_the_icon_with_file_transcription_alone(self) -> None:
+        steps = self.icon_steps(None, dictation="off", meetings="off", **{"in-person-meetings": "off"})
+        self.assertEqual(steps[0]["name"], "waveform")
+        self.assertTemplate(steps[0])
+        self.assertTemplate(steps[2])
+
     def test_a_running_meeting_can_be_stopped_with_meetings_off(self) -> None:
         self.f.set("meetings", "off")
         self.f.set("in-person-meetings", "off")

@@ -20,8 +20,12 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 - While *Automatic* is chosen, the dictation engine keeps both GigaAM and Whisper loaded, also when you then dictate Russian (Whisper does the detecting). `unload-after` and memory pressure release both.
 - `npu-transcribe --dictate-file FILE --language auto` detects the language (it dictated in English before).
 
+### Fixed
+- **The menu bar icon should stay white on a dark menu bar** (and black on a light one) after a dictation or a meeting, where it turned black. The likely cause, not yet seen on a screen, is that the tint was set to a color and back to none, which probably left the template image black; BMeet no longer sets a tint on the button at all: the icon is a template, which macOS draws in the menu bar's own color, and while a dictation, a transcription or a meeting is on, the symbol itself is drawn in red or blue at the same size. A poll that changes nothing no longer replaces the image.
+
 ### Tests
 - The engine's detection with a fake detector: when it runs (once, after 1.5 s of sound, or at the stop), the candidates it is given, a language outside them, the threshold, a failed detection, silence, nothing lost before the decision, both models kept and released; the choice among candidates in bmeet-whisper (a softmax over just those, an unknown code refused); *Automatic* on the Languages page and in the menu, the cycle, and the island's *AUTO*, in both languages.
+- `--menu-check` prints the icon through idle, a dictation, idle, a transcription and idle on a button that is never shown (template or not, the color read from the pixels, the title, `contentTintColor`); `test_settings.py` checks that the plain states are templates, the colored ones are drawn in their color, and no tint is ever set, also after a colored state.
 
 ## [0.10.0] - 2026-11-28
 

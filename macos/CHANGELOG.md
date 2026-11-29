@@ -7,6 +7,18 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Hold to talk:** hold ⌃⌥H (or ⌃⌥⌘H for the clipboard) while you speak and let go to stop: the text is pasted. A short press works as before: it starts a dictation and the next press stops it. It works with whatever keys the two dictation shortcuts are set to, and it is a switch, *Hold the dictation shortcut to talk*, in Settings → Shortcuts (`~/.config/bmeet/push-to-talk`, on by default) ([docs/macos.md](https://github.com/baakhoff/bmeet/blob/main/docs/macos.md#hold-to-talk)).
+  - A key that repeats does nothing. Letting go before the microphone question is answered ends the start, so no dictation runs that nobody holds.
+
+### Changed
+- **The paste waits for ⌃, ⌥ and ⇧ to be up** (one second at most) before it presses ⌘V, so a ⌃⌥ that is still down after a hold does not turn the paste into ⌃⌥⌘V.
+
+### Tests
+- **`macos/tests/test_settings.py`:** hold to talk through the new `BMeet --talk-check` (scripted presses and releases on a set clock, no keys), the paste's wait for the modifiers, and the switch on the Shortcuts page in English and Russian.
+
 ## [0.10.0] - 2026-11-28
 
 A Settings window, BMeet in Russian, and BMeet around the camera housing of a MacBook's screen. Features you don't use can be turned off, models leave memory when nothing uses them, and the speaker pass no longer crashes in Core ML.

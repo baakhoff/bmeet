@@ -22,8 +22,15 @@ enum Checks {
                BMeet --settings-act ACT... [--lang en|ru]
                      works the Settings window's controls, then prints the settings files and the
                      shortcuts (JSON). ACT: page:P feature:F live speakers voices answer:yes|no
-                     language:CODE dictation-language:CODE search:TEXT shortcut:ACTION=KEYS|delete|esc
+                     language:CODE dictation-language:CODE hold search:TEXT shortcut:ACTION=KEYS|delete|esc
                      restore-shortcuts interface:system|en|ru unload:MINUTES login update-check
+               BMeet --talk-check EVENT...
+                     push to talk without keys: presses and releases of the dictation shortcuts
+                     as BMeet handles them, then one JSON line per event (needs BMEET_PYTHON, a
+                     stand-in speech engine). EVENT: at:SECONDS press:ACTION release:ACTION
+                     up:ACTION (a release that never comes) mic:yes|no (answers the question)
+                     settle switch:on|off dictation:on|off modifiers:FLAGS,FLAGS,... (what the
+                     paste sees at each look: ctrl+option, option, none)
                BMeet --control-check
                      the control socket in $BMEET_RUNTIME_ROOT/bmeet, headless: one JSON line per op
                BMeet --hotkey-check
@@ -69,11 +76,11 @@ enum Checks {
             case "--help", "-h":
                 print(usage)
                 return .exit(0)
-            case "--settings-check", "--menu-check", "--settings-act", "--control-check", "--hotkey-check", "--island-check":
+            case "--settings-check", "--menu-check", "--settings-act", "--control-check", "--hotkey-check", "--island-check", "--talk-check":
                 guard mode == nil else { complain("one check at a time"); return .exit(2) }
                 mode = arg
                 if arg == "--settings-check" || arg == "--island-check" { guard let v = value(arg) else { return .exit(2) }; page = v }
-                if arg == "--settings-act" { while let a = args.first, !a.hasPrefix("--") { acts.append(a); args.removeFirst() } }
+                if arg == "--settings-act" || arg == "--talk-check" { while let a = args.first, !a.hasPrefix("--") { acts.append(a); args.removeFirst() } }
             case "--act":
                 while let a = args.first, !a.hasPrefix("--") { islandActs.append(a); args.removeFirst() }
                 guard !islandActs.isEmpty else { complain("--act needs an act"); return .exit(2) }
@@ -134,13 +141,13 @@ enum Checks {
             complain("--housing goes with --screen W,H")
             return .exit(2)
         }
-        if mode == "--control-check", (env["BMEET_PYTHON"] ?? "").isEmpty {
-            complain("--control-check needs BMEET_PYTHON: a stand-in, so that no dictation or meeting records")
+        if mode == "--control-check" || mode == "--talk-check", (env["BMEET_PYTHON"] ?? "").isEmpty {
+            complain("\(mode) needs BMEET_PYTHON: a stand-in, so that no dictation or meeting records")
             return .exit(2)
         }
         active = true
         logToFile = false
-        if mode != "--control-check" { Paths.pythonForCheck = URL(fileURLWithPath: "/usr/bin/false") }
+        if mode != "--control-check" && mode != "--talk-check" { Paths.pythonForCheck = URL(fileURLWithPath: "/usr/bin/false") }
         DictationPanel.offScreen = true
         SettingsWindow.offScreen = true
         Interface.forced = lang
@@ -153,6 +160,7 @@ enum Checks {
         case "--menu-check": return .exit(menuCheck(status: statuses.last))
         case "--settings-act": return .exit(settingsAct(acts))
         case "--hotkey-check": return .exit(hotkeyCheck())
+        case "--talk-check": return .exit(talkCheck(acts))
         case "--island-check":
             return .exit(islandCheck(page ?? "all", open: open, acts: islandActs, statuses: statuses, picture: picture,
                                      dark: appearance == "dark"))
@@ -363,6 +371,9 @@ enum Checks {
                 window.select(.features)
                 (name == "live" ? window.liveBox : name == "speakers" ? window.speakersBox : name == "voices" ? window.voicesBox
                     : window.islandBox).performClick(nil)
+            case "hold":
+                window.select(.shortcuts)
+                window.holdBox.performClick(nil)
             case "answer":
                 SettingsWindow.answers.append(arg == "yes")
             case "login", "update-check":
@@ -428,6 +439,7 @@ enum Checks {
              "toolbar": (window.window.toolbar?.items ?? []).map(\.label), "message": window.shortcutMessage.stringValue,
              "rows": Array(window.rows.prefix(6)), "lang": Interface.language, "recording": window.recorders.values.contains(where: \.isRecording),
              "unload": window.unloadPopup.titleOfSelectedItem ?? "", "dictation_language": Settings.language,
+             "hold": window.holdBox.state == .on,
              "texts": texts(in: window.window.contentView ?? NSView()),
              "disabled": disabledButtons(in: window.window.contentView ?? NSView())])
         return 0
@@ -728,6 +740,95 @@ enum Checks {
         }
         NSGraphicsContext.restoreGraphicsState()
         return sheet
+    }
+
+    // MARK: push to talk
+
+    /// Works BMeet's handlers of the dictation shortcuts with scripted presses and releases, on a
+    /// clock the script sets, with a stand-in speech engine and the microphone question answered
+    /// by the script. No key is pressed or posted and nothing is pasted (a check never pastes).
+    private static func talkCheck(_ events: [String]) -> Int32 {
+        let app = AppDelegate(checking: true)
+        app.drivenByCheck = true
+        let base = Date(timeIntervalSince1970: 1_000_000)
+        var down = Set<String>()
+        var question: ((Bool) -> Void)?
+        var asked = 0
+        app.talk.clock = { base }
+        app.talk.isDown = { down.contains($0) }
+        Microphone.askForCheck = { done in question = done; asked += 1 }
+        func phase() -> String {
+            switch app.dictation.phase { case .idle: "idle"; case .starting: "starting"; case .recording: "recording"
+            case .transcribing: "transcribing" }
+        }
+        func report(_ event: String, _ extra: [String: Any] = [:]) {
+            out(["event": event, "phase": phase(), "asked": asked, "state": app.dictation.state.rawValue,
+                 "clipboard": app.dictation.clipboardOnly, "engine": app.dictation.hasEngine].merging(extra) { $1 })
+        }
+        func settle() {   // (the stand-in engine answers a stop with its end)
+            let end = Date().addingTimeInterval(5)
+            repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+                while app.dictation.state == .transcribing && Date() < end
+        }
+        for event in events {
+            let (name, arg) = event.firstIndex(of: ":").map { (String(event[..<$0]), String(event[event.index(after: $0)...])) } ?? (event, "")
+            switch name {
+            case "at":
+                guard let seconds = Double(arg) else { complain("at:SECONDS"); return 2 }
+                app.talk.clock = { base.addingTimeInterval(seconds) }
+                continue
+            case "press":
+                guard HotKeys.defaults.contains(where: { $0.0 == arg }) else { complain("no shortcut \(arg)"); return 2 }
+                down.insert(arg)
+                app.hotKey(arg)
+            case "release":
+                down.remove(arg)
+                app.hotKeyReleased(arg)
+            case "up":
+                down.remove(arg)
+                continue
+            case "mic":
+                guard let answer = question else { complain("no microphone question is pending"); return 2 }
+                question = nil
+                answer(arg == "yes")
+            case "settle": settle()
+            case "switch":
+                Settings.set("push-to-talk", arg == "off" ? "off" : "on")
+                continue
+            case "dictation": Feature.dictation.set(arg != "off"); app.settingsChanged()
+            case "modifiers":
+                let looks = arg.split(separator: ",").map { part -> CGEventFlags in
+                    var flags: CGEventFlags = []
+                    for m in part.split(separator: "+") {
+                        switch m {
+                        case "ctrl": flags.insert(.maskControl)
+                        case "option": flags.insert(.maskAlternate)
+                        case "shift": flags.insert(.maskShift)
+                        case "cmd": flags.insert(.maskCommand)
+                        default: break
+                        }
+                    }
+                    return flags
+                }
+                guard !looks.isEmpty else { complain("modifiers:FLAGS,..."); return 2 }
+                var looked = 0
+                var result: [String: Any] = [:]
+                ModifierWait.run(flags: { defer { looked += 1 }; return looks[min(looked, looks.count - 1)] },
+                                 schedule: { _, work in work() }) { waited, timedOut in
+                    result = ["waited": waited, "timed_out": timedOut, "looks": looked]
+                }
+                report(event, result)
+                continue
+            default:
+                complain("unknown event \(event)")
+                return 2
+            }
+            report(event)
+        }
+        Microphone.askForCheck = nil
+        app.dictation.cancel()
+        app.dictation.stopEngine()
+        return 0
     }
 
     // MARK: registering shortcuts

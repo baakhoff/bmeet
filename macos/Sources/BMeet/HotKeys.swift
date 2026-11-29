@@ -29,6 +29,8 @@ final class HotKeys {
     private var handler: EventHandlerRef?
     private var nextID: UInt32 = 0
     private let onPress: (String) -> Void
+    /// The key of a shortcut let go (push to talk: PushToTalk.swift). Not for Esc.
+    private let onRelease: (String) -> Void
     /// A check: the shortcuts are worked out but not registered (the running BMeet has them).
     var dryRun = false
     private(set) var labels: [String: String] = [:]     // action -> "⌃⌥H", for the ones registered
@@ -36,7 +38,15 @@ final class HotKeys {
     /// action -> its label, for the ones another app has taken.
     private(set) var taken: [String: String] = [:]
 
-    init(onPress: @escaping (String) -> Void) { self.onPress = onPress }
+    init(onPress: @escaping (String) -> Void, onRelease: @escaping (String) -> Void = { _ in }) {
+        self.onPress = onPress
+        self.onRelease = onRelease
+    }
+
+    /// The key code of `action`'s shortcut as configured now, for asking whether it is down.
+    static func keyCode(of action: String) -> UInt32? {
+        configured().first { $0.0 == action }.flatMap { parse($0.1)?.0 }
+    }
 
     static var file: URL { Settings.file("hotkeys") }
 
@@ -70,17 +80,22 @@ final class HotKeys {
 
     private func installHandler() {
         guard handler == nil, !dryRun else { return }
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        var specs = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+                     EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))]
         let me = Unmanaged.passUnretained(self).toOpaque()
         InstallEventHandler(GetApplicationEventTarget(), { _, event, user in
             var id = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
                               MemoryLayout<EventHotKeyID>.size, nil, &id)
             let me = Unmanaged<HotKeys>.fromOpaque(user!).takeUnretainedValue()
-            let action: String? = id.id == HotKeys.escapeID ? "escape" : me.actions[id.id]
-            if let action { DispatchQueue.main.async { me.onPress(action) } }
+            let released = GetEventKind(event) == UInt32(kEventHotKeyReleased)
+            if id.id == HotKeys.escapeID {
+                if !released { DispatchQueue.main.async { me.onPress("escape") } }   // (Esc is a press only)
+            } else if let action = me.actions[id.id] {
+                DispatchQueue.main.async { released ? me.onRelease(action) : me.onPress(action) }
+            }
             return noErr
-        }, 1, &spec, me, &handler)
+        }, specs.count, &specs, me, &handler)
     }
 
     /// Registers the plan, letting go of what was registered before.

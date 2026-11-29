@@ -174,7 +174,7 @@ the meeting being recorded, in RAM, and nowhere else. Without the extension, not
 - **Remembered voices:** off until you tick *Recognise them by voice in later meetings* in the app's *Name speakers…* dialog (stored in `~/.config/bmeet/remember-voices`). With them on, BMeet also learns your own voice from your microphone in online meetings, for in-person meetings.
 - **voxtype:** `~/.config/voxtype/config.toml`. Change single values with `voxtype config set KEY VALUE`, then run `systemctl --user restart voxtype`. The defaults and the reasons for them are in [docs/voxtype.md](docs/voxtype.md).
 - **Shortcuts:** System Settings → Keyboard → Shortcuts → *Voxtype: …*.
-- **On a Mac:** BMeet's Settings window (*Settings… ⌘,* in its menu) writes these files and a few more: it turns dictation, meetings, in-person meetings and file transcription off (each then leaves the menu and frees its shortcuts), turns dictation languages on and off, changes the shortcuts, sets how long a model stays in memory and the interface language (English or Russian), and turns the island around the camera on and off (`island`). See [docs/macos.md](docs/macos.md#settings).
+- **On a Mac:** BMeet's Settings window (*Settings… ⌘,* in its menu) writes these files and a few more: it turns dictation, meetings, in-person meetings and file transcription off (each then leaves the menu and frees its shortcuts), turns dictation languages on and off, changes the shortcuts (and turns holding the dictation shortcut to talk on and off, `push-to-talk`), sets how long a model stays in memory and the interface language (English or Russian), and turns the island around the camera on and off (`island`). See [docs/macos.md](docs/macos.md#settings).
 
 ## Privacy
 

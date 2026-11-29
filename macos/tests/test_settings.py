@@ -449,6 +449,214 @@ class Registration(Base):
         self.assertEqual(p.stdout, "")
 
 
+# A speech engine that hears nothing and writes down every command it is sent (a line each): a
+# stop ends the dictation with no text (so nothing is pasted), a cancel ends it too.
+TALK_ENGINE = """#!{python} -I
+import json, sys
+log = open({log!r}, "a", buffering=1)
+if "--dictate" in sys.argv:
+    log.write("engine started\\n")
+    try:
+        for line in sys.stdin:
+            command = next(iter(json.loads(line)))
+            log.write(command + "\\n")
+            if command in ("stop", "cancel"):
+                print(json.dumps({{"done": True, "text": ""}} if command == "stop" else {{"cancelled": True}}), flush=True)
+    except BrokenPipeError:   # (the check has ended: its stdout is gone)
+        pass
+    log.write("engine ended\\n")
+"""
+
+
+class PushToTalk(Base):
+    """Holding a dictation shortcut, worked without keys: BMeet --talk-check presses and releases
+    the handlers of the shortcuts on a clock the test sets, with the microphone question answered
+    by the test. The key press itself (Carbon's release event) and the paste are the owner's to try."""
+
+    # (any tap is shorter than a hold, whatever HOLD is: 0.1 s against 1 s, HOLD being about 0.35)
+    TAP, HELD = "0.1", "1"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.log = self.f.root / "engine.log"
+        python = self.f.root / "python"
+        python.write_text(TALK_ENGINE.format(python=sys.executable, log=str(self.log)))
+        python.chmod(0o755)
+        self.f.env["BMEET_PYTHON"] = str(python)
+
+    def talk(self, *events: str) -> list[dict]:
+        p = self.f.run("--talk-check", *events)
+        lines = [json.loads(line) for line in p.stdout.splitlines()]
+        self.engine_seen = any(line["engine"] for line in lines)
+        return lines
+
+    def commands(self) -> list[str]:
+        """What the engine was sent, once it has ended (the check ends it: its stdin closes)."""
+        deadline = time.monotonic() + (8 if self.engine_seen else 0)
+        while True:
+            lines = self.log.read_text().splitlines() if self.log.exists() else []
+            if lines and lines[-1] == "engine ended" or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        return [l for l in lines if not l.startswith("engine")]
+
+    engine_seen = False
+
+    def phases(self, *events: str) -> list[str]:
+        return [line["phase"] for line in self.talk(*events)]
+
+    def test_a_tap_starts_and_the_next_press_stops(self) -> None:
+        lines = self.talk("at:0", "press:dictate", "mic:yes", f"at:{self.TAP}", "release:dictate",
+                          "at:5", "press:dictate", "at:5.1", "release:dictate", "settle")
+        self.assertEqual([l["phase"] for l in lines], ["starting", "recording", "recording", "transcribing",
+                                                       "transcribing", "idle"])
+        self.assertEqual(self.commands(), ["start", "stop"])
+
+    def test_a_hold_records_until_it_is_let_go(self) -> None:
+        self.assertEqual(self.phases("at:0", "press:dictate", "mic:yes", f"at:{self.HELD}", "release:dictate", "settle"),
+                         ["starting", "recording", "transcribing", "idle"])
+        self.assertEqual(self.commands(), ["start", "stop"])
+
+    def test_key_repeats_do_nothing(self) -> None:
+        # (the key stays down: a press that arrives again is a repeat, however often)
+        lines = self.talk("at:0", "press:dictate", "mic:yes", "at:0.5", "press:dictate", "at:0.9", "press:dictate",
+                          "at:1.5", "press:dictate", f"at:2", "release:dictate")
+        self.assertEqual([l["phase"] for l in lines], ["starting", "recording", "recording", "recording", "recording",
+                                                       "transcribing"])
+        self.assertEqual(self.commands().count("start"), 1)
+        self.assertEqual(self.commands().count("stop"), 1)
+
+    def test_a_repeat_before_the_microphone_answers_does_not_start_again(self) -> None:
+        lines = self.talk("at:0", "press:dictate", "at:0.2", "press:dictate", "mic:yes")
+        self.assertEqual([l["phase"] for l in lines], ["starting", "starting", "recording"])
+        self.assertEqual(lines[-1]["asked"], 1)
+
+    def test_a_hold_let_go_before_the_microphone_answers_starts_nothing(self) -> None:
+        lines = self.talk("at:0", "press:dictate", f"at:{self.HELD}", "release:dictate", "mic:yes", "settle")
+        self.assertEqual([l["phase"] for l in lines], ["starting", "idle", "idle", "idle"])
+        self.assertEqual(self.commands(), [])
+        self.assertFalse(lines[-1]["engine"])   # (no engine was even started: nobody holds the key)
+
+    def test_a_tap_before_the_microphone_answers_still_starts(self) -> None:
+        lines = self.talk("at:0", "press:dictate", f"at:{self.TAP}", "release:dictate", "mic:yes")
+        self.assertEqual([l["phase"] for l in lines], ["starting", "starting", "recording"])
+
+    def test_a_second_press_before_the_microphone_answers_ends_the_start(self) -> None:
+        lines = self.talk("at:0", "press:dictate", f"at:{self.TAP}", "release:dictate", "at:3", "press:dictate", "mic:yes")
+        self.assertEqual([l["phase"] for l in lines], ["starting", "starting", "idle", "idle"])
+        self.assertEqual(self.commands(), [])
+
+    def test_the_microphone_denied_ends_the_hold(self) -> None:
+        lines = self.talk("at:0", "press:dictate", "mic:no", f"at:{self.HELD}", "release:dictate")
+        self.assertEqual([l["phase"] for l in lines], ["starting", "idle", "idle"])
+        self.assertEqual(self.commands(), [])
+
+    def test_with_the_switch_off_a_release_does_nothing(self) -> None:
+        lines = self.talk("switch:off", "at:0", "press:dictate", "mic:yes", f"at:{self.HELD}", "release:dictate")
+        self.assertEqual(lines[-1]["phase"], "recording")   # (as before: it runs until the next press)
+        self.assertEqual(self.commands(), ["start", "cancel"])   # (the check's own end; no stop)
+
+    def test_the_switch_is_read_when_the_key_is_let_go(self) -> None:
+        lines = self.talk("at:0", "press:dictate", "mic:yes", "switch:off", f"at:{self.HELD}", "release:dictate")
+        self.assertEqual(lines[-1]["phase"], "recording")
+        lines = self.talk("switch:off", "at:0", "press:dictate", "mic:yes", "switch:on", f"at:{self.HELD}", "release:dictate")
+        self.assertEqual(lines[-1]["phase"], "transcribing")
+
+    def test_the_clipboard_shortcut_holds_the_same_way(self) -> None:
+        lines = self.talk("at:0", "press:dictate-clipboard", "mic:yes", f"at:{self.HELD}", "release:dictate-clipboard")
+        self.assertEqual([l["phase"] for l in lines], ["starting", "recording", "transcribing"])
+        self.assertTrue(lines[1]["clipboard"])
+        lines = self.talk("at:0", "press:dictate-clipboard", "mic:yes", f"at:{self.TAP}", "release:dictate-clipboard")
+        self.assertEqual(lines[-1]["phase"], "recording")
+
+    def test_a_press_while_it_transcribes_does_nothing(self) -> None:
+        lines = self.talk("at:0", "press:dictate", "mic:yes", f"at:{self.HELD}", "release:dictate",
+                          "at:1.2", "press:dictate", "at:3", "release:dictate")
+        self.assertEqual([l["phase"] for l in lines][-3:], ["transcribing", "transcribing", "transcribing"])
+        self.assertEqual(self.commands().count("start"), 1)
+
+    def test_only_the_press_that_started_it_is_ended_by_a_release(self) -> None:
+        # a tap starts; the next press stops and is itself held: its release has nothing to stop
+        lines = self.talk("at:0", "press:dictate", "mic:yes", f"at:{self.TAP}", "release:dictate",
+                          "at:5", "press:dictate", "at:7", "release:dictate")
+        self.assertEqual(self.commands().count("stop"), 1)
+        self.assertEqual(lines[-1]["phase"], "transcribing")
+
+    def test_a_release_that_never_came_does_not_lock_the_shortcut(self) -> None:
+        # the key is up again but BMeet was told nothing (the shortcuts were let go while it was held)
+        lines = self.talk("at:0", "press:dictate", "mic:yes", f"at:{self.TAP}", "release:dictate",
+                          "at:5", "up:dictate", "press:dictate")
+        self.assertEqual(lines[-1]["phase"], "transcribing")   # (a press that is no repeat: it stops)
+        lines = self.talk("at:0", "press:dictate", "mic:yes", "at:2", "up:dictate", "at:9", "press:dictate", "at:20", "release:dictate")
+        self.assertEqual(lines[-1]["phase"], "transcribing")
+
+    def test_a_hold_ended_by_something_else_is_not_stopped_twice(self) -> None:
+        lines = self.talk("at:0", "press:dictate", "mic:yes", "dictation:off", f"at:{self.HELD}", "release:dictate")
+        self.assertEqual(lines[-1]["phase"], "idle")
+        self.assertEqual(self.commands().count("stop"), 0)
+
+    def test_the_paste_waits_for_the_modifiers(self) -> None:
+        def wait(flags: str) -> dict:
+            return self.talk(f"modifiers:{flags}")[0]
+        up = wait("none")
+        self.assertEqual((up["looks"], up["waited"], up["timed_out"]), (1, 0, False))
+        self.assertEqual(wait("cmd")["looks"], 1)   # (⌘ is the one modifier the paste needs)
+        held = wait("ctrl+option,ctrl+option,option,none")
+        self.assertEqual((held["looks"], held["timed_out"]), (4, False))
+        self.assertEqual(wait("shift,none")["looks"], 2)
+        self.assertEqual(wait("cmd+ctrl,cmd")["looks"], 2)
+
+    def test_the_paste_goes_after_the_limit_if_they_never_come_up(self) -> None:
+        never = self.talk("modifiers:ctrl+option")[0]
+        self.assertTrue(never["timed_out"])
+        self.assertGreaterEqual(never["waited"], 0.9)
+        self.assertLessEqual(never["waited"], 1.2)   # (about a second, not forever)
+
+    def test_nothing_is_pasted_or_pressed(self) -> None:
+        self.talk("at:0", "press:dictate", "mic:yes", f"at:{self.HELD}", "release:dictate", "settle")
+        self.assertEqual(self.commands(), ["start", "stop"])   # (a check pastes and touches the clipboard never: Checks.active)
+
+    def test_a_pending_question_is_needed_for_mic(self) -> None:
+        self.assertEqual(self.f.run("--talk-check", "mic:yes", check=False).returncode, 2)
+        self.assertEqual(self.f.run("--talk-check", "press:nope", check=False).returncode, 2)
+
+    def test_it_needs_a_stand_in_for_python(self) -> None:
+        self.f.env.pop("BMEET_PYTHON")
+        self.assertEqual(self.f.run("--talk-check", "at:0", check=False).returncode, 2)
+
+
+class HoldSwitch(Base):
+    def test_the_switch_writes_its_file(self) -> None:
+        self.assertTrue(self.f.act("page:shortcuts")["hold"])   # (on without a file)
+        self.assertIsNone(self.f.get("push-to-talk"))
+        self.assertFalse(self.f.act("hold")["hold"])
+        self.assertEqual(self.f.get("push-to-talk"), "off")
+        self.assertTrue(self.f.act("hold")["hold"])
+        self.assertEqual(self.f.get("push-to-talk"), "on")
+
+    def test_the_page_follows_the_file(self) -> None:
+        self.f.set("push-to-talk", "off")
+        self.assertFalse(self.f.act("page:shortcuts")["hold"])
+        self.f.set("push-to-talk", "on")
+        self.assertTrue(self.f.act("page:shortcuts")["hold"])
+        self.f.set("push-to-talk", "nonsense")   # (anything but off is on)
+        self.assertTrue(self.f.act("page:shortcuts")["hold"])
+
+    def test_the_texts_in_both_languages(self) -> None:
+        en = self.f.act("page:shortcuts")["texts"]
+        self.assertIn("Hold the dictation shortcut to talk", en)
+        self.assertTrue(any(t.startswith("Hold it while you speak") for t in en))
+        ru = self.f.act("page:shortcuts", "--lang", "ru")["texts"]
+        self.assertIn("Удерживать сочетание диктовки, пока говорите", ru)
+        self.assertTrue(any(t.startswith("Удерживайте его") for t in ru))
+
+    def test_it_goes_with_dictation(self) -> None:
+        self.f.set("dictation", "off")
+        self.assertIn("Hold the dictation shortcut to talk", self.f.act("page:shortcuts")["disabled"])
+        self.f.set("dictation", "on")
+        self.assertNotIn("Hold the dictation shortcut to talk", self.f.act("page:shortcuts")["disabled"])
+
+
 class Options(Base):
     def test_unknown_options_end_with_2(self) -> None:
         for args in (["--nope"], ["--lang", "ru"], ["--settings-check"], ["--menu-check", "--lang", "de"],

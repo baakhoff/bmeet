@@ -77,6 +77,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     private var notes: [String: NSTextField] = [:]
     private(set) var shortcutMessage = NSTextField()
     private(set) var restoreButton = NSButton()
+    private(set) var holdBox = NSButton()
     /// A check: every shortcut's note shows this text (the longest a row can get).
     var notesForCheck: String?
     // About
@@ -732,15 +733,21 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         shortcutMessage.translatesAutoresizingMaskIntoConstraints = false
         shortcutMessage.widthAnchor.constraint(equalToConstant: SettingsWindow.width).isActive = true
         restoreButton = button(L("Restore Defaults"), #selector(restoreShortcuts))
+        holdBox = checkbox(L("Hold the dictation shortcut to talk"), #selector(holdChanged))
+        let holdNote = indent(caption(L("Hold it while you speak and let go to stop and paste. A short press still starts a dictation, and the next press stops it."), width: SettingsWindow.width - 20))
         let footnote = caption(L("A feature's shortcuts are off while the feature is off on the Features page. ⌃⌥ with a letter is rarely taken by other apps."), width: SettingsWindow.width)
-        let s = stack([intro, grid, shortcutMessage, restoreButton, footnote])
+        let s = stack([intro, grid, shortcutMessage, holdBox, holdNote, restoreButton, footnote])
         s.setCustomSpacing(16, after: intro)
         s.setCustomSpacing(10, after: grid)
+        s.setCustomSpacing(2, after: holdBox)
+        s.setCustomSpacing(14, after: holdNote)
         s.setCustomSpacing(14, after: restoreButton)
         return s
     }
 
     private func fillShortcuts() {
+        holdBox.state = Settings.pushToTalk ? .on : .off
+        holdBox.isEnabled = Feature.dictation.isOn
         let combos = Dictionary(uniqueKeysWithValues: HotKeys.configured())
         for (action, recorder) in recorders {
             recorder.combo = combos[action] ?? "none"
@@ -777,6 +784,12 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         combos[action] = combo
         HotKeys.write(combos)
         shortcutMessage.stringValue = ""
+        app.settingsChanged()
+        fillShortcuts()
+    }
+
+    @objc private func holdChanged() {
+        Settings.set("push-to-talk", holdBox.state == .on ? "on" : "off")
         app.settingsChanged()
         fillShortcuts()
     }

@@ -99,6 +99,8 @@ enum Settings {
     static var updateCheck: Bool { word("update-check", default: "on") != "off" }
     /// Voice fingerprints of the people you named (off unless you turn them on; README, Privacy).
     static var rememberVoices: Bool { word("remember-voices", default: "off") == "on" }
+    /// Hold a dictation shortcut to talk, let go to stop (PushToTalk.swift): "on" (the default) or "off".
+    static var pushToTalk: Bool { word("push-to-talk", default: "on") != "off" }
     /// BMeet around the camera housing (Island.swift): "on" (the default) or "off".
     static var island: Bool { word("island", default: "on") != "off" }
     /// "system" (the default), "en" or "ru"; anything else counts as "system".
@@ -137,6 +139,7 @@ enum Settings {
         var language = ""
         var liveText = true, speakers = true, rememberVoices = false, startAtLogin = true, updateCheck = true
         var island = true
+        var pushToTalk = true
         var unloadAfter = 5
 
         static func read() -> Snapshot {
@@ -152,6 +155,7 @@ enum Settings {
             s.startAtLogin = Settings.startAtLogin
             s.updateCheck = Settings.updateCheck
             s.island = Settings.island
+            s.pushToTalk = Settings.pushToTalk
             s.unloadAfter = Settings.unloadAfter
             return s
         }

@@ -60,6 +60,9 @@ final class Dictation {
     /// How often the panel was shown (or would have been, in a check).
     var panelShown: Int { panel.shown }
 
+    /// The engine runs (a check).
+    var hasEngine: Bool { engine?.isRunning == true }
+
     /// The words where they go now: the island, or the panel at the bottom of the screen.
     private func display() {
         if useIsland() {
@@ -84,16 +87,25 @@ final class Dictation {
 
     func toggle(clipboard: Bool) {
         switch state {
-        case .idle: start(clipboard: clipboard)
+        case .idle: if starting { stop() } else { start(clipboard: clipboard) }
         case .recording: stop()
         case .transcribing: break
         }
     }
 
+    /// BMeet asked for the microphone and has not been answered: a stop (a release of the held
+    /// shortcut, a second press) ends the start, so no dictation begins that nobody wants.
+    private(set) var starting = false
+    private var startToken = 0
+
     func start(clipboard: Bool) {
-        guard state == .idle else { return }
+        guard state == .idle, !starting else { return }
+        starting = true
+        startToken += 1
+        let token = startToken
         Microphone.ask { [weak self] allowed in
-            guard let self else { return }
+            guard let self, self.starting, self.startToken == token else { return }
+            self.starting = false
             guard allowed else {
                 self.notify(L("Dictation needs the microphone"),
                             L("Allow BMeet in System Settings → Privacy & Security → Microphone."))
@@ -128,6 +140,7 @@ final class Dictation {
     }
 
     func stop() {
+        if starting { starting = false }
         guard state == .recording else { return }
         maxTimer?.invalidate()
         send(["stop": [:]])
@@ -136,6 +149,7 @@ final class Dictation {
     }
 
     func cancel() {
+        starting = false
         guard state != .idle else { return }
         send(["cancel": [:]])
         if engine != nil { stale += 1 }
@@ -319,8 +333,12 @@ enum Microphone {
         return status == .denied || status == .restricted
     }
 
+    /// A check answers the question itself, when it likes (never a question to the person).
+    static var askForCheck: ((@escaping (Bool) -> Void) -> Void)?
+
     /// done(allowed) on the main thread, asking you first if you were never asked.
     static func ask(_ done: @escaping (Bool) -> Void) {
+        if let askForCheck { return askForCheck(done) }
         guard askable, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else {
             done(!denied)
             return
@@ -338,7 +356,8 @@ enum Paste {
     /// The text of the last paste, until the next one (the pasteboard asks it for the text).
     private static var current: PasteText?
 
-    /// Put `text` on the clipboard, press ⌘V in the front app, then give the clipboard back.
+    /// Put `text` on the clipboard, press ⌘V in the front app (once ⌃, ⌥ and ⇧ are up, for 1 s at
+    /// most), then give the clipboard back.
     static func paste(_ text: String) {
         let board = NSPasteboard.general
         let saved: [NSPasteboardItem] = (board.pasteboardItems ?? []).map { item in
@@ -356,15 +375,18 @@ enum Paste {
         _ = board.prepareForNewContents(with: .currentHostOnly)
         board.writeObjects([item])
         let ours = board.changeCount
-        let source = CGEventSource(stateID: .combinedSessionState)
-        let v: CGKeyCode = 0x09
-        let down = CGEvent(keyboardEventSource: source, virtualKey: v, keyDown: true)
-        let up = CGEvent(keyboardEventSource: source, virtualKey: v, keyDown: false)
-        down?.flags = .maskCommand
-        up?.flags = .maskCommand
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
-        restore(saved, unless: ours, read: provider, since: Date())
+        // After a hold, ⌃ and ⌥ may still be down: ⌘V goes once they are up (PushToTalk.swift).
+        ModifierWait.run(flags: { CGEventSource.flagsState(.combinedSessionState) }) { _, _ in
+            let source = CGEventSource(stateID: .combinedSessionState)
+            let v: CGKeyCode = 0x09
+            let down = CGEvent(keyboardEventSource: source, virtualKey: v, keyDown: true)
+            let up = CGEvent(keyboardEventSource: source, virtualKey: v, keyDown: false)
+            down?.flags = .maskCommand
+            up?.flags = .maskCommand
+            down?.post(tap: .cghidEventTap)
+            up?.post(tap: .cghidEventTap)
+            restore(saved, unless: ours, read: provider, since: Date())
+        }
     }
 
     /// The clipboard is yours again 0.5 s after the app has read the text (1 s after ⌘V at the

@@ -28,6 +28,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     /// The settings as BMeet last followed them (settingsChanged).
     private var seen = Settings.Snapshot()
     private var hotKeysPaused = false
+    let talk = HoldToTalk()
+    /// --talk-check presses and releases the shortcuts' handlers itself (no key is pressed).
+    var drivenByCheck = false
     /// A look for updates that runs now, and why the last one asked for failed (the About page).
     private(set) var updateChecking = false
     private(set) var updateError: String?
@@ -40,7 +43,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     init(checking: Bool = false) {
         self.checking = checking
         super.init()
-        hotKeys = HotKeys { [weak self] action in self?.hotKey(action) }
+        hotKeys = HotKeys(onPress: { [weak self] action in self?.hotKey(action) },
+                          onRelease: { [weak self] action in self?.hotKeyReleased(action) })
+        talk.isDown = { action in
+            guard let code = HotKeys.keyCode(of: action) else { return false }
+            return CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(code))
+        }
         hotKeys.dryRun = checking
         seen = Settings.Snapshot.read()
         island.holdEscape = { [weak self] hold in self?.hotKeys.holdEscape(hold) }
@@ -213,17 +221,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     // MARK: actions
 
-    private func hotKey(_ action: String) {
+    func hotKey(_ action: String) {
         guard Feature.of(hotKey: action)?.isOn != false else { return }   // (turned off in the last 2 s)
-        guard !checking else { return }   // (--hotkey-check's shortcuts only test the registering)
+        guard !checking || drivenByCheck else { return }   // (--hotkey-check's shortcuts only test the registering)
         switch action {
         case "escape": island.escape()
-        case "dictate": dictation.toggle(clipboard: false)
-        case "dictate-clipboard": dictation.toggle(clipboard: true)
+        case "dictate", "dictate-clipboard": perform(talk.press(action, phase: dictation.phase, now: talk.clock()))
         case "language": switchLanguage(nil)
         case "meeting": meeting("toggle", inPerson: false)
         case "meeting-in-person": meeting("toggle", inPerson: true)
         default: break
+        }
+    }
+
+    /// A dictation shortcut's key let go: after a hold, that ends the dictation (PushToTalk.swift).
+    func hotKeyReleased(_ action: String) {
+        guard Feature.dictation.isOn, !checking || drivenByCheck else { return }
+        perform(talk.release(action, phase: dictation.phase, enabled: Settings.pushToTalk, now: talk.clock()))
+    }
+
+    private func perform(_ command: HoldToTalk.Command) {
+        switch command {
+        case .none: break
+        case .start(let clipboard): dictation.start(clipboard: clipboard)
+        case .stop: dictation.stop()
         }
     }
 

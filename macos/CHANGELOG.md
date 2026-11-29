@@ -10,13 +10,25 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 ## [Unreleased]
 
 ### Added
+- **Automatic dictation language:** with two or more dictation languages on, *Automatic* (`~/.config/bmeet/language` saying `auto`) hears which of them you speak and uses it for the dictation, so there is no ⌃⌥⇧H before each one. One language per dictation: BMeet records at once, listens to the first 1.5 s of sound (or until you stop, if that comes first), picks among your languages only, and the model for it (GigaAM for Russian, Whisper otherwise) then hears the dictation from its first word, so nothing said before the decision is lost. When the guess is not sure (a cough, one short word) it takes the language of your last dictation. Nothing changes until you choose *Automatic*; it is first in Settings → Languages, in the menu's *Dictation Language*, and in the ⌃⌥⇧H cycle (*Automatic*, then your languages, then *Automatic* again), and the panel and the island show *AUTO* until it has picked, then the language (*RU*). Measured with the Mac's voices: every clip from 0.5 s of speech up was right ([docs/macos.md](https://github.com/baakhoff/bmeet/blob/main/docs/macos.md#automatic-dictation-language)).
+- **`bmeet-ctl lang auto`** sets it (refused with fewer than two languages on), and `bmeet-ctl status` reports `"language": "auto"`. The BMeet window's language button says *AUTO*.
+- **bmeet-whisper's `detect` op takes `"languages"`** and answers the winner among them with `"probabilities"`: WhisperKit's own detection cannot be limited to candidates, so the server runs its public pieces itself (the encoder, one decoder step, a softmax over the candidates' tokens). Without `"languages"` it answers as before, so meetings and files detect as they did.
+- **`transcribe/tests/detect_eval.py`** repeats the measurement with the Mac's voices or your own recordings.
 - **Hold to talk:** hold ⌃⌥H (or ⌃⌥⌘H for the clipboard) while you speak and let go to stop: the text is pasted. A short press works as before: it starts a dictation and the next press stops it. It works with whatever keys the two dictation shortcuts are set to, and it is a switch, *Hold the dictation shortcut to talk*, in Settings → Shortcuts (`~/.config/bmeet/push-to-talk`, on by default) ([docs/macos.md](https://github.com/baakhoff/bmeet/blob/main/docs/macos.md#hold-to-talk)).
   - A key that repeats does nothing. Letting go before the microphone question is answered ends the start, so no dictation runs that nobody holds.
 
 ### Changed
+- ⌃⌥⇧H and *Next Language* cycle *Automatic* first when two or more languages are on.
+- While *Automatic* is chosen, the dictation engine keeps both GigaAM and Whisper loaded, also when you then dictate Russian (Whisper does the detecting). `unload-after` and memory pressure release both.
+- `npu-transcribe --dictate-file FILE --language auto` detects the language (it dictated in English before).
 - **The paste waits for ⌃, ⌥ and ⇧ to be up** (one second at most) before it presses ⌘V, so a ⌃⌥ that is still down after a hold does not turn the paste into ⌃⌥⌘V.
 
+### Fixed
+- **The menu bar icon should stay white on a dark menu bar** (and black on a light one) after a dictation or a meeting, where it turned black. The likely cause, not yet seen on a screen, is that the tint was set to a color and back to none, which probably left the template image black; BMeet no longer sets a tint on the button at all: the icon is a template, which macOS draws in the menu bar's own color, and while a dictation, a transcription or a meeting is on, the symbol itself is drawn in red or blue at the same size. A poll that changes nothing no longer replaces the image.
+
 ### Tests
+- The engine's detection with a fake detector: when it runs (once, after 1.5 s of sound, or at the stop), the candidates it is given, a language outside them, the threshold, a failed detection, silence, nothing lost before the decision, both models kept and released; the choice among candidates in bmeet-whisper (a softmax over just those, an unknown code refused); *Automatic* on the Languages page and in the menu, the cycle, and the island's *AUTO*, in both languages.
+- `--menu-check` prints the icon through idle, a dictation, idle, a transcription and idle on a button that is never shown (template or not, the color read from the pixels, the title, `contentTintColor`); `test_settings.py` checks that the plain states are templates, the colored ones are drawn in their color, and no tint is ever set, also after a colored state.
 - **`macos/tests/test_settings.py`:** hold to talk through the new `BMeet --talk-check` (scripted presses and releases on a set clock, no keys), the paste's wait for the modifiers, and the switch on the Shortcuts page in English and Russian.
 
 ## [0.10.0] - 2026-11-28

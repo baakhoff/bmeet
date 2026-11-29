@@ -71,6 +71,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     private(set) var table = NSTableView()
     private(set) var rows: [String] = []
     private var languageNote = NSTextField()
+    private var automaticNote = NSTextField()
     // Shortcuts
     private(set) var recorders: [String: ShortcutRecorder] = [:]
     private var notes: [String: NSTextField] = [:]
@@ -556,6 +557,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         let row = NSStackView(views: [label, dictationPopup])
         row.spacing = 8
         let rowNote = caption(L("The language you dictate in now. The language shortcut goes to the next language that is on."), width: SettingsWindow.width)
+        automaticNote = caption(L("Automatic: BMeet listens to the first seconds of each dictation and picks one of the languages that are on."), width: SettingsWindow.width)
         search = NSSearchField()
         search.placeholderString = L("Search languages")
         search.delegate = self
@@ -587,9 +589,10 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
             : L("Russian is transcribed with Whisper here: GigaAM v3 is not installed (the installer's --no-gigaam)."),
             width: SettingsWindow.width)
         let onNote = caption(L("At least one language stays on."), width: SettingsWindow.width)
-        let s = stack([row, rowNote, search, scroll, languageNote, onNote])
+        let s = stack([row, rowNote, automaticNote, search, scroll, languageNote, onNote])
         s.setCustomSpacing(2, after: row)
-        s.setCustomSpacing(12, after: rowNote)
+        s.setCustomSpacing(4, after: rowNote)
+        s.setCustomSpacing(12, after: automaticNote)
         s.setCustomSpacing(4, after: languageNote)
         return s
     }
@@ -597,7 +600,9 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     private func fillLanguages() {
         let on = Settings.languages
         dictationPopup.removeAllItems()
-        for code in on {
+        // (Automatic first, with two or more languages on, as in the shortcut's cycle)
+        automaticNote.isHidden = on.count < 2
+        for code in (on.count >= 2 ? [Settings.automatic] : []) + on {
             dictationPopup.addItem(withTitle: Interface.languageName(code))
             dictationPopup.lastItem?.representedObject = code
         }

@@ -95,7 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = symbol("mic")
+        if let button = item.button { paint(button, name: "mic", tint: nil, title: "") }
         item.button?.imagePosition = .imageLeading
         menu.delegate = self
         item.menu = menu
@@ -463,13 +463,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     /// The menu bar icon's symbol, color and text (the meeting's time).
-    func icon() -> (name: String, tint: NSColor?, title: String) {
+    func icon(dictation state: Dictation.State? = nil) -> (name: String, tint: NSColor?, title: String) {
         let meeting = status["meeting"] as? String ?? "idle"
         let pending = (status["speakers_pending"] as? [Any])?.isEmpty == false
         // (the microphone while anything that records is on; with file transcription alone, a waveform)
         let records = Feature.dictation.isOn || Feature.meetings.isOn || Feature.inPersonMeetings.isOn
         var name = records ? "mic" : "waveform", tint: NSColor? = nil, title = ""
-        switch dictation.state {
+        switch state ?? dictation.state {
         case .recording: name = "mic.fill"; tint = .systemRed
         case .transcribing: name = "waveform"; tint = .systemBlue
         case .idle:
@@ -501,15 +501,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         refreshIsland()
         guard let button = item?.button else { return }
         let (name, tint, title) = icon()
-        button.image = symbol(name)
-        button.contentTintColor = tint
-        button.title = title
+        paint(button, name: name, tint: tint, title: title)
+    }
+
+    /// What the icon shows now (symbol, colour), so that a poll that changes nothing leaves the image alone.
+    private var painted: String?
+
+    /// The icon on the button. It never sets `contentTintColor`: after a colour, resetting it to nil
+    /// probably left the template image black on a dark menu bar (not seen on a screen). Without a colour the image is a template,
+    /// which macOS draws in the menu bar's own colour; with one, the symbol is drawn in it.
+    func paint(_ button: NSButton, name: String, tint: NSColor?, title: String) {
+        let key = "\(name)|\(tint?.description ?? "")"
+        if key != painted || button.image == nil {
+            button.image = symbol(name, tint: tint)
+            painted = key
+        }
+        if button.title != title { button.title = title }
     }
 
     /// The island shows what BMeet does now: a dictation, with its words, else what it made of the
     /// status, the notifications and the transcripts.
     func refreshIsland() {
-        let words = IslandState.Words(language: Settings.language, final: dictation.final, draft: dictation.draft,
+        let words = IslandState.Words(language: dictation.language, final: dictation.final, draft: dictation.draft,
                                       live: Settings.liveText, clipboard: dictation.clipboardOnly)
         switch dictation.state {
         case .recording: island.dictation = .listening(words)
@@ -519,10 +532,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         island.refresh()
     }
 
-    private func symbol(_ name: String) -> NSImage? {
+    func symbol(_ name: String, tint: NSColor? = nil) -> NSImage? {
         let img = NSImage(systemSymbolName: name, accessibilityDescription: "BMeet")
-        img?.isTemplate = true
-        return img
+        guard let tint else {
+            img?.isTemplate = true
+            return img
+        }
+        // the same size and weight as the template symbols: only the colours are given
+        let colored = img?.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [tint]))
+        colored?.isTemplate = false
+        return colored
     }
 
     // MARK: the menu
@@ -536,7 +555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func build(_ menu: NSMenu) {
         menu.removeAllItems()
         let meeting = status["meeting"] as? String ?? "idle"
-        let language = (status["language"] as? String ?? Settings.language).uppercased()
+        let language = (status["language"] as? String ?? Settings.language).lowercased()
         let dictationOn = Feature.dictation.isOn, meetingsOn = Feature.meetings.isOn
         let inPersonOn = Feature.inPersonMeetings.isOn, filesOn = Feature.fileTranscription.isOn
         let line: String, dot: NSColor
@@ -554,7 +573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         header.attributedTitle = NSAttributedString(string: line, attributes: [.font: NSFont.menuFont(ofSize: 13)])
         header.isEnabled = false
         menu.addItem(header)
-        let engine = dictationOn ? L("%@ · on the Neural Engine", language) : L("On the Neural Engine")
+        let engine = dictationOn ? L("%@ · on the Neural Engine", Interface.shortLanguage(language)) : L("On the Neural Engine")
         let detail = NSMenuItem(title: engine, action: nil, keyEquivalent: "")
         detail.attributedTitle = NSAttributedString(string: engine, attributes: [
             .font: NSFont.menuFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])
@@ -597,10 +616,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             let langs = (status["languages"] as? [String]) ?? Settings.languages
             let langItem = add(menu, L("Dictation Language"), "globe", nil, nil)
             let sub = NSMenu()
-            for l in langs {
-                let i = NSMenuItem(title: "\(Interface.languageName(l)) (\(l))", action: #selector(menuLanguage(_:)), keyEquivalent: "")
+            // (Automatic first, with two or more languages on, as in the shortcut's cycle)
+            for l in (langs.count >= 2 ? [Settings.automatic] : []) + langs {
+                let i = NSMenuItem(title: l == Settings.automatic ? Interface.languageName(l) : "\(Interface.languageName(l)) (\(l))", action: #selector(menuLanguage(_:)), keyEquivalent: "")
                 i.target = self
-                i.state = l.uppercased() == language ? .on : .off
+                i.state = l == language ? .on : .off
                 i.representedObject = l
                 sub.addItem(i)
             }

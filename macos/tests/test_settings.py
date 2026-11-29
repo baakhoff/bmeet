@@ -229,6 +229,76 @@ class Menu(Base):
             with self.subTest(on=on):
                 self.assertEqual(self.f.menu("--lang", "en")["icon"], icon)
 
+    def icon_steps(self, status: dict | None = None, **features: str) -> list[dict]:
+        """The menu bar icon through idle, a dictation, idle, a transcription, idle (off screen)."""
+        for feature, value in features.items():
+            self.f.set(feature, value)
+        args = ["--lang", "en"]
+        if status is not None:
+            path = self.f.root / "status.json"
+            path.write_text(json.dumps(status))
+            args += ["--status", str(path)]
+        return self.f.menu(*args)["icons"]
+
+    def assertTemplate(self, step: dict) -> None:
+        self.assertIs(step["template"], True, step)
+        self.assertNotIn("drawn", step)
+        self.assertIs(step["tinted"], False, step)
+
+    def assertDrawn(self, step: dict, color: str) -> None:
+        self.assertIs(step["template"], False, step)
+        self.assertEqual(step["drawn"], color, step)
+        self.assertIs(step["tinted"], False, step)
+
+    def test_the_icon_is_never_tinted_and_goes_back_to_a_template(self) -> None:
+        # (a color is the symbol drawn in it; contentTintColor stays nil, also after one: setting it
+        # back to nil probably left the template black on a dark menu bar)
+        idle, rec, after_rec, transcribing, after_transcribing = self.icon_steps()
+        self.assertTemplate(idle)
+        self.assertEqual((rec["name"], rec["dictation"]), ("mic.fill", "recording"))
+        self.assertDrawn(rec, "red")
+        self.assertTemplate(after_rec)
+        self.assertEqual(after_rec["name"], "mic")
+        self.assertEqual(transcribing["name"], "waveform")
+        self.assertDrawn(transcribing, "blue")
+        self.assertTemplate(after_transcribing)
+        self.assertEqual(after_transcribing["name"], "mic")
+        # the same height in every state (symbols differ in width), so that the icon does not jump
+        self.assertEqual(len({s["size"][1] for s in (idle, rec, transcribing)}), 1, [idle, rec, transcribing])
+        self.assertLessEqual(abs(rec["size"][0] - idle["size"][0]), 1)
+
+    def test_the_icon_while_a_meeting_records_and_after_it(self) -> None:
+        started = time.time() - 65
+        steps = self.icon_steps({"meeting": "recording", "meeting_started": started})
+        idle_dictation, rec, after, *_ = steps
+        self.assertDrawn(idle_dictation, "red")
+        self.assertEqual(idle_dictation["name"], "record.circle.fill")
+        self.assertRegex(idle_dictation["title"], r"^ \d+:\d\d$")
+        self.assertEqual(rec["name"], "mic.fill")   # (a dictation during a meeting)
+        self.assertDrawn(rec, "red")
+        self.assertDrawn(after, "red")
+        # the meeting ends: the same button goes back to a template without a title
+        ended = self.icon_steps({"meeting": "idle"})
+        for step in (ended[0], ended[2], ended[4]):
+            self.assertTemplate(step)
+            self.assertEqual(step["title"], "")
+
+    def test_the_icon_of_the_other_states_is_a_template(self) -> None:
+        for status, name in (({"meeting": "paused", "meeting_started": time.time() - 5}, "pause.circle"),
+                             ({"meeting": "idle", "speakers_pending": [{"id": "x"}]}, "person.2.wave.2")):
+            with self.subTest(name=name):
+                step = self.icon_steps(status)[0]
+                self.assertEqual(step["name"], name)
+                self.assertTemplate(step)
+        paused = self.icon_steps({"meeting": "paused", "meeting_started": time.time() - 65})[0]
+        self.assertRegex(paused["title"], r"^ \d+:\d\d$")
+
+    def test_the_icon_with_file_transcription_alone(self) -> None:
+        steps = self.icon_steps(None, dictation="off", meetings="off", **{"in-person-meetings": "off"})
+        self.assertEqual(steps[0]["name"], "waveform")
+        self.assertTemplate(steps[0])
+        self.assertTemplate(steps[2])
+
     def test_a_running_meeting_can_be_stopped_with_meetings_off(self) -> None:
         self.f.set("meetings", "off")
         self.f.set("in-person-meetings", "off")
@@ -365,6 +435,42 @@ class Languages(Base):
         self.assertEqual(self.f.get("language"), "de")
         self.assertEqual(self.f.act("page:languages")["rows"][:3], ["en", "ru", "de"])   # (the ones on first)
 
+    NOTE = "Automatic: BMeet listens to the first seconds of each dictation and picks one of the languages that are on."
+
+    def test_automatic_is_offered_first_with_two_languages_and_not_with_one(self) -> None:
+        self.f.set("languages", "en ru")
+        self.f.set("language", "auto")
+        out = self.f.act("page:languages")
+        self.assertEqual(out["dictation_language"], "auto")
+        self.assertEqual(out["texts"][out["texts"].index("Automatic") + 1:][:2], ["English", "Russian"])   # (first, in the pop-up)
+        self.assertIn(self.NOTE, out["texts"])
+        ru = self.f.json("--settings-act", "page:languages", "--lang", "ru")
+        self.assertIn("Автоматически", ru["texts"])
+        self.assertIn("Автоматически: BMeet слушает первые секунды каждой диктовки и выбирает один из включенных языков.", ru["texts"])
+        # one language on: no Automatic, no note, and a stored "auto" reads as that language
+        self.f.set("languages", "ru")
+        out = self.f.act("page:languages")
+        self.assertEqual(out["dictation_language"], "ru")
+        self.assertNotIn("Automatic", out["texts"])
+        self.assertNotIn(self.NOTE, out["texts"])
+
+    def test_choosing_automatic_writes_auto(self) -> None:
+        self.f.set("languages", "en ru")
+        self.f.set("language", "ru")
+        self.f.act("dictation-language:auto")
+        self.assertEqual(self.f.get("language"), "auto")
+        self.assertEqual(self.f.run("--settings-act", "dictation-language:auto", check=False).returncode, 0)
+        self.f.set("languages", "en")
+        self.assertEqual(self.f.run("--settings-act", "dictation-language:auto", check=False).returncode, 2)   # (not offered with one)
+
+    def test_automatic_stays_while_two_languages_are_on(self) -> None:
+        self.f.set("languages", "en ru de")
+        self.f.set("language", "auto")
+        self.f.act("language:de")
+        self.assertEqual((self.f.get("languages"), self.f.get("language")), ("en ru", "auto"))
+        self.f.act("language:ru")
+        self.assertEqual((self.f.get("languages"), self.f.get("language")), ("en", "en"))   # (one is left: that one)
+
     def test_the_list_is_whispers_with_names_in_the_interface_language(self) -> None:
         self.f.set("languages", "en ru")
         out = self.f.act("page:languages")
@@ -401,6 +507,21 @@ class Shortcuts(Base):
         self.assertNotIn("language", menu["shortcuts"])
         languages = next(i for i in menu["menu"] if i["title"] == "Dictation Language")
         self.assertEqual(languages["submenu"][-1]["key"], "")   # (Next Language, without its shortcut)
+
+    def test_the_menu_offers_automatic_first_and_says_so(self) -> None:
+        def languages(menu: dict) -> list[dict]:
+            return next(i for i in menu["menu"] if i["title"] == "Dictation Language")["submenu"]
+        self.f.set("languages", "en ru")
+        menu = self.f.menu("--lang", "en")
+        self.assertEqual([i["title"] for i in languages(menu)][:3], ["Automatic", "English (en)", "Russian (ru)"])
+        self.f.set("language", "auto")
+        self.assertEqual(self.f.menu("--lang", "en")["menu"][1]["title"], "AUTO · on the Neural Engine")
+        self.assertEqual(self.f.menu("--lang", "ru")["menu"][1]["title"].split(" ")[0], "АВТО")
+        self.assertEqual(self.f.menu("--lang", "en")["menu"][1]["title"].split(" ")[0], "AUTO")
+        self.f.set("languages", "en")   # (with one language on, no Automatic: "auto" reads as English)
+        menu = self.f.menu("--lang", "en")
+        self.assertEqual([i["title"] for i in languages(menu)][0], "English (en)")
+        self.assertEqual(menu["menu"][1]["title"], "EN · on the Neural Engine")
 
     def test_keys_that_cannot_be_a_shortcut(self) -> None:
         out = self.f.act("shortcut:dictate=h")
@@ -685,6 +806,10 @@ log = open({log!r}, "a", buffering=1)
 log.write(" ".join(sys.argv[1:]) + "\\n")
 if "--dictate" in sys.argv:
     for line in sys.stdin:
+        if '"start"' in line:   # (what BMeet asked for; with the language "auto" it says it picked Russian, as soon as it can)
+            log.write("start " + line.strip() + "\\n")
+            if '"auto"' in line:
+                print(json.dumps({{"detected": True, "language": "ru", "sure": True}}), flush=True)
         if '"stop"' in line or '"cancel"' in line:
             print(json.dumps({{"done": True, "text": ""}} if '"stop"' in line else {{"cancelled": True}}), flush=True)
     log.write("engine ended\\n")
@@ -761,6 +886,33 @@ class ControlSocket(Base):
         self.assertTrue(self.wait_for(lambda: "--dictate" in self.ran()))
         self.assertEqual(line["dictation"], "recording")
         self.assertEqual(line["panel_shown"], 1)   # (counted, never shown)
+        self.send({"op": "cancel"})
+
+    def starts(self) -> list[dict]:
+        return [json.loads(line[len("start "):])["start"] for line in self.ran().splitlines() if line.startswith("start ")]
+
+    def test_an_automatic_dictation_asks_for_your_languages_and_shows_the_language_it_picked(self) -> None:
+        self.f.set("languages", "en ru")
+        self.f.set("language", "auto")
+        self.assertEqual(self.send({"op": "dictate"})[0], {"ok": True})
+        self.assertTrue(self.wait_for(lambda: len(self.starts()) == 1))
+        self.assertEqual(self.starts()[0], {"language": "auto", "languages": ["en", "ru"]})   # (no last dictation yet)
+        # the panel and the island read the language the engine picked
+        self.assertTrue(self.wait_for(lambda: self.send({"op": "status"})[1]["dictation_language"] == "ru"))
+        self.send({"op": "dictate"})    # (stop)
+        self.assertTrue(self.wait_for(lambda: self.send({"op": "status"})[1]["dictation"] == "idle"))
+        # the next one has that language to fall back on, and starts as "auto" again
+        self.send({"op": "dictate"})
+        self.assertTrue(self.wait_for(lambda: len(self.starts()) == 2))
+        self.assertEqual(self.starts()[1], {"language": "auto", "languages": ["en", "ru"], "fallback": "ru"})
+        self.send({"op": "cancel"})
+        # a fixed language is passed as it was, and never detected
+        self.f.set("language", "en")
+        self.assertTrue(self.wait_for(lambda: self.send({"op": "status"})[1]["dictation"] == "idle"))
+        self.send({"op": "dictate"})
+        self.assertTrue(self.wait_for(lambda: len(self.starts()) == 3))
+        self.assertEqual(self.starts()[2], {"language": "en"})
+        self.assertEqual(self.send({"op": "status"})[1]["dictation_language"], "en")
         self.send({"op": "cancel"})
 
     def test_turning_dictation_off_ends_one_that_runs(self) -> None:

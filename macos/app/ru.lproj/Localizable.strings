@@ -211,5 +211,10 @@
 "TitaNet-small by NVIDIA (voice fingerprints)" = "TitaNet-small от NVIDIA (отпечатки голосов)";
 "WhisperKit by Argmax (Whisper on the Neural Engine)" = "WhisperKit от Argmax (Whisper на Neural Engine)";
 "Open Log Folder" = "Открыть папку журналов";
+
+/* Dictation language: Automatic */
+"Automatic" = "Автоматически";
+"Auto" = "Авто";
+"Automatic: BMeet listens to the first seconds of each dictation and picks one of the languages that are on." = "Автоматически: BMeet слушает первые секунды каждой диктовки и выбирает один из включенных языков.";
 "Hold the dictation shortcut to talk" = "Удерживать сочетание диктовки, пока говорите";
 "Hold it while you speak and let go to stop and paste. A short press still starts a dictation, and the next press stops it." = "Удерживайте его, пока говорите, и отпустите, чтобы остановить диктовку и вставить текст. Короткое нажатие, как и раньше, начинает диктовку, а следующее заканчивает диктовку.";

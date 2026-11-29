@@ -78,7 +78,7 @@ BMeet lives in the menu bar: a microphone. It turns red while you dictate or a m
 | **⌃⌥⌘H** | the same, but only copied to the clipboard |
 | **⌃⌥M** | start or stop a meeting transcript (microphone + system audio) |
 | **⌃⌥⇧M** | start or stop an in-person meeting (microphone only, split by voice) |
-| **⌃⌥⇧H** | next dictation language |
+| **⌃⌥⇧H** | next dictation language: *Automatic*, then the languages that are on in their order (with two or more on), then *Automatic* again. The notification says which, *Dictation language: Automatic* too |
 | Menu bar icon | the same, plus pause and resume, languages, recent transcripts, *Open BMeet…*, *Settings… ⌘,* (the [Settings window](#settings)) |
 | Finder | right-click audio or video → *Quick Actions* or *Services* → *Transcribe with BMeet*, *… with Speakers*, *Translate Speech to English*, *Open in BMeet* |
 | Terminal | `npu-transcribe talk.m4a`, `bmeet-ctl status`, `bmeet` (the window), as on Linux |
@@ -109,7 +109,7 @@ On a Mac whose screen has a camera housing at the top, BMeet shows what it is do
 | What BMeet does | Closed: beside the housing | Open: a click on it |
 |---|---|---|
 | nothing | nothing: the housing stays as it is | – |
-| you dictate | a pulsing red dot and the language (*EN*). With *Show the words while you speak* on, it opens downward with the words as you say them, underlined while they may still change | *Listening…*, the language, the words, **Stop** and **Cancel** |
+| you dictate | a pulsing red dot and the language (*EN*; *AUTO*, *АВТО* in Russian, until *Automatic* has picked one, then *RU*). With *Show the words while you speak* on, it opens downward with the words as you say them, underlined while they may still change | *Listening…*, the language, the words, **Stop** and **Cancel** |
 | it transcribes your last words | a spinner and the language | *Transcribing…*, **Cancel** |
 | an online meeting records | a red dot and the meeting's time | what is recorded, **Pause** and **Stop** |
 | an in-person meeting records | a sign of two people and the time | the same |
@@ -138,7 +138,7 @@ On a Mac whose screen has a camera housing at the top, BMeet shows what it is do
   - A feature turned off in the settings (dictation, online or in-person meetings, file transcription) leaves the window while it is open, with its menu items and shortcuts (⌘3, ⌘O). The Meetings and Transcribed Files pages keep listing what was made.
   - *Transcribe a File* offers the engine: *Automatic* (GigaAM v3 for Russian), *GigaAM v3*, *Whisper turbo*, *Whisper small* ([npu-transcribe.md](npu-transcribe.md)).
 - **The menu bar:** each item has an SF Symbol, and the shortcuts show the Mac way, from the same `hotkeys` file. The first line shows the state with a colored dot.
-- **The dictation panel:** a red dot pulses while BMeet listens, next to the language.
+- **The dictation panel:** a red dot pulses while BMeet listens, next to the language (*AUTO* with *Automatic* until it has picked one, then that language).
 - **The island:** black like the housing and joined to it, with SF Symbols and the system's red, green and yellow for the states ([Around the camera](#around-the-camera)).
 - **The Settings window:** a toolbar with five pages, as in Apple's own apps (below).
 
@@ -154,7 +154,7 @@ On a Mac whose screen has a camera housing at the top, BMeet shows what it is do
 |---|---|
 | **General** | *Language*: BMeet's interface language, *System*, *English* or *Русский* (`interface-language`). *Start BMeet at login* (`start-at-login`). *Check for updates automatically* (`update-check`). *Free memory after*: right after use, 1, 5 (the default), 15, 30 or 60 minutes (`unload-after`): how long a speech model stays in memory after its last use; loading Whisper turbo again takes a few seconds, and a few minutes the first time after an update, while macOS compiles it. *Pasting*: whether macOS lets BMeet paste (Accessibility), with *Allow Pasting…* (shown while dictation is on). *Open in Finder* for the settings folder |
 | **Features** | Switches for **dictation** (`dictation`, with *Show the words while you speak*, `live-dictation`, under it while dictation is on), **online meetings** (`meetings`), **in-person meetings** (`in-person-meetings`), *Tell speakers apart* (`speakers`), *Remember voices* (`remember-voices`), **file transcription** (`file-transcription`) and *Show BMeet around the camera* (`island`, [the island](#around-the-camera)), each with a line on what it does. On a Mac whose screen has no camera housing, the last one is greyed and its line says so. Dictation's line says where BMeet shows that it listens: around the camera, or in the panel at the bottom of the screen |
-| **Languages** | The dictation language, chosen among the ones that are on (`language`), and every language Whisper knows with a switch (`languages`), searchable by name or code, names in the interface language, the ones on first. At least one stays on; when the current one is turned off, the first one left takes its place. A note says that Russian goes to GigaAM v3 (or to Whisper, without it) |
+| **Languages** | The dictation language, chosen among the ones that are on (`language`), with *Automatic* first once two or more are on, and every language Whisper knows with a switch (`languages`), searchable by name or code, names in the interface language, the ones on first. At least one stays on; when the current one is turned off, the first one left takes its place. A note says that Russian goes to GigaAM v3 (or to Whisper, without it), and, with two or more languages on, what *Automatic* does (below) |
 | **Shortcuts** | *Hold the dictation shortcut to talk* (`push-to-talk`, [hold to talk](#hold-to-talk)), with a line on what it does. Each of the five shortcuts, changed by clicking it and pressing the new keys (⌃, ⌥ or ⌘ with a letter, a digit or Space, or an F key alone); ⌫ turns one off, Esc keeps it, *Restore Defaults* (`hotkeys`). Keys that another of BMeet's shortcuts has are refused; a shortcut another app holds says *Taken by another app*. The shortcuts of a feature that is off are greyed: *Off on the Features page* |
 | **About** | The version, whether a newer release is out with **Check Now** or **Update…** (as the menu's update items), *What's New* (the new release's notes, else this changelog), the models installed and their licences (Whisper and WhisperKit: MIT; GigaAM v3: MIT; Nemotron 3 Diarization: OpenMDW-1.1; TitaNet-small: CC-BY-4.0; BMeet: MIT), github.com/baakhoff/bmeet and *Open Log Folder* |
 
@@ -177,7 +177,7 @@ The meetings and files transcribed before stay in the BMeet window and in *Recen
 |---|---|
 | `dictation`, `meetings`, `in-person-meetings`, `file-transcription` | `on` (default) / `off`: the features above |
 | `languages` | the dictation languages ⌃⌥⇧H cycles through, in this order, e.g. `en ru` (the installer's default: English + your Mac's languages); never empty |
-| `language` | the current dictation language, one of `languages` (on Linux it is in voxtype's config) |
+| `language` | the current dictation language: one of `languages`, or `auto` (default: the first of `languages`, so nothing changes until you choose *Automatic*). `auto` is offered while two or more languages are on; with one on, a stored `auto` reads as that language, and turning a language off keeps it while two or more remain (on Linux it is in voxtype's config, and has no `auto`) |
 | `interface-language` | `system` (default), `en` or `ru` |
 | `unload-after` | minutes, 0–60 (default 5): how long a process that waits for work keeps a model after its last use; `0`: right after each use. BMeet.app ends its speech engine after that long without a dictation ([Memory](#memory)) |
 | `live-dictation` | `on` (default on a Mac) or `off`: the words while you speak |
@@ -240,6 +240,15 @@ Measured on an M1 with 8 GB (macOS 27):
 
 Whisper is the slow part. A 30 s window takes about 1 s in the encoder and ~30 tokens per second in the decoder. That is slower than the GPU would be, and that is the point: like the NPU on Linux, it leaves the CPU and the GPU to your calls and apps. Russian goes to GigaAM, which is ~35× faster than Whisper.
 
+### Automatic dictation language
+
+With *Automatic* (`language` says `auto`, offered with two or more languages on) BMeet picks the language for each dictation by itself, one language for the whole dictation. It records at once and transcribes nothing until the language is known. Once the dictation holds 1.5 s of sound (or when you stop, if that comes first) it asks Whisper which of your languages is spoken, among those only, and from then on the model for that language (GigaAM for Russian, Whisper otherwise) hears the dictation from its first word: nothing said before the decision is lost. The panel and the island show *AUTO* until then, and the language it picked after (*RU*).
+
+- **Not sure:** when the winner has less than 60 % among your languages (a cough, one short word), or the detection fails, BMeet takes the language of your last dictation that was sure (kept while BMeet.app runs, else the first of your languages). A dictation with no sound at all ends empty.
+- **What it costs:** one detection per dictation, ~0.5 s on the Neural Engine, run while you keep talking. Both models stay loaded while you dictate and after, until `unload-after` or memory pressure releases them ([Memory](#memory)).
+- **Measured** with the Mac's own voices (not yours, so a guide to the lengths and not to your accent), candidates English and Russian: [npu-transcribe.md](npu-transcribe.md#dictation-engine). `transcribe/tests/detect_eval.py` repeats it, and takes your own recordings with `--wav FILE:LANG`.
+- **Not yet:** a change of language in the middle of a dictation.
+
 ### Memory
 
 BMeet keeps a model loaded only while it may be needed soon. One setting says how long: `~/.config/bmeet/unload-after`, in minutes. It goes from 0 to 60, the default is 5, and `0` releases a model right after each use. Every process reads it when it decides, so a change applies at once.
@@ -247,7 +256,7 @@ BMeet keeps a model loaded only while it may be needed soon. One setting says ho
 | Process | Holds | Lets go |
 |---|---|---|
 | **bmeet-whisper** | Whisper turbo, and small when something translates, for every process | each model `unload-after` after its last use; small, and a copy on the CPU, after at most 3 minutes; every model when macOS says memory is short. The process exits once it has held no model and had no work for 10 minutes |
-| **the dictation engine** (`npu-transcribe --dictate`, run by BMeet.app) | GigaAM for Russian (for other languages it is only a client of bmeet-whisper) | `unload-after` after the last dictation, or when macOS says memory is short. BMeet.app ends the engine after the same time without a dictation |
+| **the dictation engine** (`npu-transcribe --dictate`, run by BMeet.app) | GigaAM for Russian (for other languages it is only a client of bmeet-whisper); with *Automatic*, a client of bmeet-whisper too, which holds Whisper for the detection, also when you then dictate Russian | `unload-after` after the last dictation, or when macOS says memory is short. BMeet.app ends the engine after the same time without a dictation |
 | **the live transcript** (`bmeet-live`) | GigaAM, or a client of bmeet-whisper | when the meeting ends |
 | **the speaker pass, file transcriptions** | GigaAM, Nemotron, TitaNet (Whisper through bmeet-whisper) | when they end |
 | BMeet.app, the window | no model | – |

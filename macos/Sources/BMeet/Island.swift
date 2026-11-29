@@ -136,7 +136,7 @@ struct IslandContent: Equatable {
             let listening: Bool
             if case .listening = state { listening = true } else { listening = false }
             sign = listening ? .dot(pulse: true) : .spinner
-            short = w.language.uppercased()
+            short = Interface.shortLanguage(w.language)
             title = listening ? L("Listening…") : L("Transcribing…")
             detail = Interface.languageName(w.language) + (w.clipboard ? " · " + L("to the clipboard") : "")
             if w.live, !(w.final + w.draft).isEmpty { words = Words(final: w.final, draft: w.draft) }

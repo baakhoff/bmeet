@@ -485,6 +485,16 @@ class Whisper:
             del self.pipe
             self._load()
 
+    def detect_among(self, samples: np.ndarray, languages: list[str]) -> dict | None:
+        """The language Whisper hears in `samples`: {"language", "probabilities": None} (GenAI gives
+        no probabilities, and cannot be limited to `languages`: the caller checks the answer against
+        them), or None when it could not transcribe."""
+        self.ready_for_detection()
+        result = self.generate(samples, return_timestamps=False, task="transcribe")
+        if result is None:
+            return None
+        return {"language": (result.language or "").strip("<|>") or None, "probabilities": None}
+
     def _fall_back(self, reason: str) -> None:
         reason = " ".join(reason.split())  # OpenVINO errors span several lines
         if len(self.devices) < 2:
@@ -568,6 +578,16 @@ class WhisperANE:
         except (RuntimeError, OSError) as exc:
             log(f"WARNING: language detection failed: {exc}")
             return None
+
+    def detect_among(self, samples: np.ndarray, languages: list[str]) -> dict | None:
+        """The language of `samples` among `languages` only: {"language", "probabilities"} (the
+        server's softmax over just those), or None when the server could not tell."""
+        try:
+            answer = bmeetmac.whisper(self._request({"op": "detect", "languages": languages}), samples)
+        except (RuntimeError, OSError) as exc:
+            log(f"WARNING: language detection failed: {exc}")
+            return None
+        return {"language": answer.get("language") or None, "probabilities": answer.get("probabilities")}
 
     def generate(self, samples: np.ndarray, **kwargs):
         """Like Whisper.generate(): a WhisperResult, or None when this block cannot be
@@ -2611,14 +2631,20 @@ def memory_pressure() -> str:
     return bmeetmac.memory_pressure() if MAC else ""
 
 
-def user_languages() -> set[str]:
-    """The languages you speak, from BMeet's dictation languages (~/.config/bmeet/languages,
-    e.g. "en ru"); empty if unknown."""
+def user_language_list() -> list[str]:
+    """The languages you speak, in their order, from BMeet's dictation languages
+    (~/.config/bmeet/languages, e.g. "en ru"); empty if unknown. Read each time."""
     path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "bmeet/languages"
     try:
-        return {w.lower() for w in path.read_text(encoding="utf-8").split() if re.fullmatch(r"[a-z]{2,3}", w.lower())}
-    except OSError:
-        return set()
+        words = [w.lower() for w in path.read_text(encoding="utf-8").split() if re.fullmatch(r"[a-z]{2,3}", w.lower())]
+    except (OSError, UnicodeDecodeError):
+        return []
+    return list(dict.fromkeys(words))
+
+
+def user_languages() -> set[str]:
+    """user_language_list() as a set."""
+    return set(user_language_list())
 
 
 def engine_label(engine: Whisper | GigaAM) -> str:
@@ -3277,6 +3303,12 @@ DICTATE_SETTLE = 0.3          # you stopped talking this long ago: the draft is 
 DICTATE_PAUSE = 0.8           # a sentence followed by this much quiet is final
 DICTATE_LONGEST = 20.0        # words not final for this long are made final up to their quietest moment
 DICTATE_CUT_SEARCH = 8.0      # ... in their last this many seconds
+# Language "auto": the language is chosen once per dictation among the candidates (your languages),
+# on the audio from the first sound, and the model for it then hears the dictation from its first word.
+DICTATE_DETECT = 1.5          # ... when the dictation holds this much sound: every clip of 0.5 s and up was right (docs/npu-transcribe.md)
+DICTATE_DETECT_MAX = 20.0     # ... or this much audio since the first sound (a long stretch of pauses; Whisper looks at 30 s)
+DICTATE_SURE = 0.6            # the winner needs this probability among the candidates, else the fallback: no clip was ever wrong
+                              # and sure at any threshold, the lowest right one was 0.94, so this only catches doubt (a cough, a name)
 SENTENCE_END = (".", "!", "?", "…")
 
 
@@ -3300,9 +3332,11 @@ class Clock:
 class Dictation:
     """One dictation: the audio so far, its final text and the draft of the rest."""
 
-    def __init__(self, engine: Whisper | GigaAM, kwargs: dict, partial: float | None = None) -> None:
-        self.engine, self.kwargs = engine, kwargs
-        self.partial = partial or (DICTATE_PARTIAL if isinstance(engine, GigaAM) else DICTATE_PARTIAL_WHISPER)
+    def __init__(self, engine: Whisper | GigaAM | None, kwargs: dict, partial: float | None = None) -> None:
+        """engine None: the language is not known yet (auto): the audio is kept, nothing transcribed,
+        until use() gives the model."""
+        self.engine, self.kwargs, self.given_partial = engine, kwargs, partial
+        self.partial = 0.0
         self.buf = np.zeros(30 * SAMPLE_RATE, np.float32)
         self.length = 0               # samples recorded
         self.rms = np.zeros(0)        # loudness per LIVE_FRAME
@@ -3312,6 +3346,13 @@ class Dictation:
         self.drafted = 0
         self.sound = 0                # end of the last LIVE_FRAME with sound
         self.passes = 0               # transcriptions run
+        if engine is not None:
+            self.use(engine, kwargs)
+
+    def use(self, engine: Whisper | GigaAM, kwargs: dict) -> None:
+        """The model that hears this dictation (from its first sound on, whatever was recorded before)."""
+        self.engine, self.kwargs = engine, kwargs
+        self.partial = self.given_partial or (DICTATE_PARTIAL if isinstance(engine, GigaAM) else DICTATE_PARTIAL_WHISPER)
 
     def append(self, x: np.ndarray) -> None:
         if self.length + x.size > self.buf.size:
@@ -3345,11 +3386,28 @@ class Dictation:
             self.rms = np.concatenate([self.rms, frame_rms(self.buf[first * LIVE_FRAME:n * LIVE_FRAME], LIVE_FRAME)])
         if n == 0:
             return
-        level = 20 * np.log10(np.maximum(self.rms, 1e-10))
-        threshold = live_threshold(float(np.percentile(level[-LIVE_NOISE:], 10)))
+        level, threshold = self.levels()
         start = self.frozen // LIVE_FRAME
         loud = np.flatnonzero(level[start:] >= threshold)
         self.sound = max(self.frozen, (start + int(loud[-1]) + 1) * LIVE_FRAME) if loud.size else self.frozen
+
+    def levels(self) -> tuple[np.ndarray, float]:
+        """Each LIVE_FRAME's level (dBFS) and the level from which a frame is sound."""
+        level = 20 * np.log10(np.maximum(self.rms, 1e-10))
+        return level, live_threshold(float(np.percentile(level[-LIVE_NOISE:], 10)))
+
+    def sound_frames(self) -> np.ndarray:
+        """The indexes of the frames with sound, from the start of the dictation."""
+        if self.rms.size == 0:
+            return np.zeros(0, int)
+        level, threshold = self.levels()
+        return np.flatnonzero(level >= threshold)
+
+    def skip_silence(self, loud: np.ndarray) -> None:
+        """Not yet decided (no model): what came before the first sound is not worth keeping
+        (and is never given to a model), so it counts as done."""
+        if loud.size and self.engine is None:
+            self.frozen = self.drafted = max(self.frozen, (int(loud[0]) * LIVE_FRAME) - int(LIVE_PAD * SAMPLE_RATE))
 
     def freeze(self, at: int, text: str) -> None:
         if text:
@@ -3360,6 +3418,8 @@ class Dictation:
     def step(self, over: bool = False) -> bool:
         """Transcribe what is due (over: the dictation ended, so everything); True if the text changed."""
         self.listen()
+        if self.engine is None:   # (the language is not known: nothing to transcribe with)
+            return False
         n = self.length
         if over:
             text = self.hear(self.frozen, n) if self.sound > self.frozen else ""
@@ -3482,15 +3542,75 @@ class MicSource:
         return np.zeros(0, np.float32)
 
 
-def dictation_model(engines: Engines, language: str) -> tuple[Whisper | GigaAM, dict, str]:
-    """The model for dictating in `language` (given, never detected) and Whisper's arguments.
-    Only one is kept loaded: GigaAM for Russian (~0.6 GB), Whisper for the rest."""
+def dictation_model(engines: Engines, language: str, keep_both: bool = False) -> tuple[Whisper | GigaAM, dict, str]:
+    """The model for dictating in `language` (given, or chosen by AutoLanguage) and Whisper's
+    arguments. Only one is kept loaded: GigaAM for Russian (~0.6 GB), Whisper for the rest. With
+    keep_both (language "auto": Whisper is what detects) the other stays too."""
     engine, language = engines.for_language(language)
     if isinstance(engine, GigaAM):
-        engines._whisper = None
+        if not keep_both:
+            engines._whisper = None
         return engine, {}, language
-    engines._gigaam = None
+    if not keep_both:
+        engines._gigaam = None
     return engine, {"return_timestamps": False, "task": "transcribe", "language": f"<|{language}|>"}, language
+
+
+class AutoLanguage:
+    """Language "auto" for one dictation: which of `candidates` is spoken, decided once, from the
+    audio since the first sound (Whisper's detection; on a Mac among the candidates only). A guess
+    that is not sure, a detection that fails and a dictation with no sound use `fallback`."""
+
+    def __init__(self, engines: Engines, candidates: list[str], fallback: str | None = None) -> None:
+        self.engines, self.candidates = engines, candidates
+        self.fallback = fallback if fallback in candidates else candidates[0]
+        self.probabilities: dict | None = None
+
+    def due(self, d: Dictation, over: bool) -> bool:
+        """Is it time to decide? When the dictation holds DICTATE_DETECT s of sound, or has gone
+        DICTATE_DETECT_MAX s since its first sound, or is over, and there was any sound at all."""
+        d.listen()
+        loud = d.sound_frames()
+        d.skip_silence(loud)
+        if not loud.size:
+            return False
+        return over or loud.size * LIVE_FRAME >= DICTATE_DETECT * SAMPLE_RATE \
+            or d.length - d.frozen >= DICTATE_DETECT_MAX * SAMPLE_RATE
+
+    def decide(self, d: Dictation) -> tuple[str, bool]:
+        """(the language, whether the guess was sure) from the dictation so far (at most 30 s)."""
+        if len(self.candidates) == 1:
+            return self.candidates[0], True
+        audio = d.buf[d.frozen:min(d.length, d.frozen + 30 * SAMPLE_RATE)]
+        t0 = time.monotonic()
+        try:
+            answer = self.engines.whisper().detect_among(audio, self.candidates)
+        except Exception as exc:   # (the model would not load, ...)
+            log(f"WARNING: language detection failed: {' '.join(str(exc).split())}")
+            answer = None
+        language = (answer or {}).get("language")
+        self.probabilities = (answer or {}).get("probabilities")
+        if answer is None or not language:
+            log(f"WARNING: no language detected: using {self.fallback}")
+            return self.fallback, False
+        probability = (self.probabilities or {}).get(language)
+        if language not in self.candidates:
+            log(f"language detected: {language}, not one of {' '.join(self.candidates)}: using {self.fallback}")
+            return self.fallback, False
+        if probability is not None and probability < DICTATE_SURE:
+            log(f"language detected: {language} ({probability:.2f}) is not sure: using {self.fallback}")
+            return self.fallback, False
+        log(f"language detected: {language}" + (f" ({probability:.2f})" if probability is not None else "")
+            + f" in {time.monotonic() - t0:.2f} s")
+        return language, True
+
+    def start(self, d: Dictation) -> dict:
+        """Decide, give the dictation its model and say so (the "detected" event)."""
+        language, sure = self.decide(d)
+        engine, kwargs, language = dictation_model(self.engines, language, keep_both=True)
+        d.use(engine, kwargs)
+        return {"detected": True, "language": language, "sure": sure, "model": engine_label(engine),
+                "device": engine.device}
 
 
 def emit(event: dict) -> None:
@@ -3503,16 +3623,26 @@ def text_event(d: Dictation, clock: Clock) -> dict:
             "draft": join_text(d.final + [d.draft])[len(final):].strip()}
 
 
-def done_event(d: Dictation, clock: Clock, engine: Whisper | GigaAM, language: str, cpu: float) -> dict:
+def done_event(d: Dictation, clock: Clock, engine: Whisper | GigaAM | None, language: str, cpu: float) -> dict:
+    """(engine None: an auto dictation that had no sound to decide on.)"""
     return {"done": True, "at": round(clock.now(), 3), "audio": round(d.length / SAMPLE_RATE, 3),
-            "text": join_text(d.final), "language": language, "model": engine_label(engine),
-            "device": engine.device, "passes": d.passes, "cpu": round(cpu, 3)}
+            "text": join_text(d.final), "language": language,
+            "model": engine_label(engine) if engine else None, "device": engine.device if engine else None,
+            "passes": d.passes, "cpu": round(cpu, 3)}
 
 
 def dictate_file(args: argparse.Namespace, engines: Engines) -> int:
     """--dictate-file FILE: a dictation of FILE as if it were said into the microphone (tests):
     the text as it changes, then the final text, as JSON lines on stdout."""
-    engine, kwargs, language = dictation_model(engines, args.language if args.language != "auto" else "en")
+    auto = None
+    if args.language == "auto":   # (the language is chosen as in --dictate, among your languages)
+        candidates = user_language_list()
+        if not candidates:
+            raise SystemExit(f"{PROG}: --language auto needs your languages in ~/.config/bmeet/languages")
+        auto = AutoLanguage(engines, candidates)
+        engine, kwargs, language = None, {}, auto.fallback
+    else:
+        engine, kwargs, language = dictation_model(engines, args.language)
     clock = Clock(simulated=args.simulate)
     source = FileSource(args.dictate_file.expanduser(), clock, args.speed)
     d = Dictation(engine, kwargs, args.partial)
@@ -3520,6 +3650,10 @@ def dictate_file(args: argparse.Namespace, engines: Engines) -> int:
     while True:
         d.append(source.read())
         over = source.ended()
+        if auto is not None and d.engine is None and auto.due(d, over):
+            detected = auto.start(d)
+            emit(detected)
+            engine, language = d.engine, detected["language"]
         if d.step(over):
             emit(text_event(d, clock))
         if over:
@@ -3532,8 +3666,12 @@ def dictate_file(args: argparse.Namespace, engines: Engines) -> int:
 def dictate_serve(args: argparse.Namespace, engines: Engines) -> int:
     """--dictate: the dictation engine of bmeet-dictate. Commands come as JSON lines on stdin:
     {"start": {"language": "ru"}} starts a dictation from the microphone (with "file": PATH, that
-    audio as if it were being said), {"stop": {}} ends it, {"cancel": {}} drops it. Events go to
-    stdout as JSON lines: {"ready"} once the model for --language is loaded, {"started"}, the text
+    audio as if it were being said), {"stop": {}} ends it, {"cancel": {}} drops it. With
+    "language": "auto" (and "languages": [...], "fallback": "ru") the language is chosen among your
+    languages once the dictation holds DICTATE_DETECT s of sound, or when it stops: see AutoLanguage;
+    the model for it then hears everything since the first sound. Events go to
+    stdout as JSON lines: {"ready"} once the model for --language is loaded, {"started"}, for auto
+    {"detected", "language", "sure"}, the text
     as it changes ({"final", "draft"}), {"done", "text"}, {"cancelled"}, {"error"}. Between
     dictations the model stays loaded for `unload-after` (unload_after(); 0: it goes right after
     each dictation), and on a Mac until memory is short; the next dictation loads it again (it
@@ -3545,6 +3683,9 @@ def dictate_serve(args: argparse.Namespace, engines: Engines) -> int:
           "model": engine_label(model[0]) if model else None, "device": model[0].device if model else None})
     d: Dictation | None = None
     source: FileSource | MicSource | None = None
+    auto: AutoLanguage | None = None    # while a dictation's language is chosen by itself
+    chosen = ""                         # ... and what it chose (the fallback until then)
+    both = False                        # the last dictation kept both models (auto)
     clock = Clock()
     pending, c0 = b"", 0.0
     last_use = time.monotonic()   # the model was loaded or last used then
@@ -3585,37 +3726,57 @@ def dictate_serve(args: argparse.Namespace, engines: Engines) -> int:
                         # (recording starts first: what you say while a model loads is kept)
                         source = FileSource(Path(opts["file"]), clock, float(opts.get("speed", 1.0))) \
                             if opts.get("file") else MicSource()
-                        if model is None or model[2] != language:
-                            model = dictation_model(engines, language)
-                        d = Dictation(model[0], model[1])
-                        emit({"started": True, "language": model[2], "model": engine_label(model[0]),
-                              "device": model[0].device})
+                        if language == "auto":
+                            candidates = [c for c in dict.fromkeys(str(x).lower() for x in opts.get("languages") or [])
+                                          if re.fullmatch(r"[a-z]{2,3}", c)] or user_language_list()
+                            if not candidates:
+                                raise RuntimeError("the language is automatic, but no languages are set "
+                                                   "(~/.config/bmeet/languages)")
+                            auto = AutoLanguage(engines, candidates, str(opts.get("fallback") or "").lower())
+                            chosen = auto.fallback
+                            d = Dictation(None, {})
+                            emit({"started": True, "language": "auto", "model": None, "device": None})
+                        else:
+                            if model is None or model[2] != language or both:
+                                model = dictation_model(engines, language)
+                                both = False
+                            d = Dictation(model[0], model[1])
+                            emit({"started": True, "language": model[2], "model": engine_label(model[0]),
+                                  "device": model[0].device})
                     elif ("stop" in cmd or "cancel" in cmd) and d is not None and source is not None:
                         if "cancel" in cmd:
                             source.kill()
                             emit({"cancelled": True})
                         else:
                             d.append(source.close())
+                            if auto is not None and d.engine is None and auto.due(d, True):
+                                emit(detected := auto.start(d))
+                                chosen = detected["language"]
+                                model, both = (d.engine, d.kwargs, chosen), True
                             d.step(over=True)
-                            emit(done_event(d, clock, model[0], model[2], cpu_seconds() - c0))
-                        d = source = None
+                            emit(done_event(d, clock, d.engine, chosen if auto else model[2], cpu_seconds() - c0))
+                        d = source = auto = None
                 except Exception as exc:  # (no microphone, the NPU failed, ...)
                     if source is not None:
                         source.kill()
-                    d = source = None
+                    d = source = auto = None
                     emit({"error": " ".join(str(exc).split())})
             continue
         if d is None or source is None:
             continue
         try:
             d.append(source.read())
+            if auto is not None and d.engine is None and auto.due(d, False):
+                emit(detected := auto.start(d))
+                chosen = detected["language"]
+                model, both = (d.engine, d.kwargs, chosen), True
             if d.step():
                 emit(text_event(d, clock))
             if isinstance(source, MicSource) and source.ended():
                 raise RuntimeError("the microphone stopped (the recorder ended)")
         except Exception as exc:
             source.kill()
-            d = source = None
+            d = source = auto = None
             emit({"error": " ".join(str(exc).split())})
 
 

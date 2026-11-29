@@ -7,6 +7,18 @@ All notable changes to BMeet for Linux are documented here: its releases are the
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **The dictation engine can choose the language itself** (`npu-transcribe --dictate`, `{"start": {"language": "auto", "languages": [...], "fallback": "ru"}}`): it records at once, detects the language once, from the first seconds of sound or when the dictation stops, among the candidates, and the model for it then hears the dictation from its first word. A `detected` event says which. Nothing on Linux sends `auto` yet: voxtype takes one fixed language, OpenVINO GenAI's Whisper gives no probabilities and its NPU detection needs a ~3 s reload, and `bmeet-ctl lang auto` refuses on Linux. A Mac's BMeet.app uses it ([macos/CHANGELOG.md](macos/CHANGELOG.md)).
+- The BMeet window's language button says *Automatic* (*AUTO*) when the Mac's dictation language is automatic.
+
+### Changed
+- `npu-transcribe --dictate-file FILE --language auto` detects the language among `~/.config/bmeet/languages` (it dictated in English before).
+
+### Tests
+- The engine's automatic language with a fake detector (`transcribe/tests/test_dictation.py`), and `bmeet-ctl lang auto` on both platforms.
+
 ## [0.9.0] - 2026-11-28
 
 The BMeet app in Russian, a choice of engine for files with GigaAM v3 among them, and switches for the features you don't use. Text while you speak lets go of its model when you stop dictating.

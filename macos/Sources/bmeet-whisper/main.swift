@@ -28,6 +28,13 @@
 //     -> {"ok": true, "language": "ru", "text": ..., "segments": [{"start", "end", "text",
 //        "words": [{"word", "start", "end", "probability"}]}], "device": "ANE", "seconds": 0.4}
 //   {"op": "detect", "model": "turbo", "samples": N}  -> {"ok": true, "language": "en"}
+//     (the language among all of Whisper's, as WhisperKit detects it: meetings and files)
+//   {"op": "detect", "model": "turbo", "samples": N, "languages": ["en", "ru"]}
+//     -> {"ok": true, "language": "ru", "probabilities": {"en": 0.03, "ru": 0.97}}
+//     (the language among those only, for a dictation that picks its language by itself: the
+//     first 30 s of the audio go through the encoder and one step of the decoder, and the
+//     probabilities are a softmax over the logits of just these languages' tokens, which
+//     WhisperKit's own detection cannot be limited to. An unknown code is refused.)
 //   {"op": "load", "model": "turbo"}                    -> {"ok": true, "device": "ANE", "seconds": 2.1}
 //   {"op": "unload", "model": "turbo"|null, "compute": "ane"|null}
 //                                                       -> {"ok": true, "unloaded": ["turbo/ane"]}
@@ -361,6 +368,69 @@ final class Engine: @unchecked Sendable {
     }
 }
 
+/// An error that reads as its text in the answer's "error".
+struct Refused: Error, CustomStringConvertible { let description: String }
+
+/// The winner among `languages` and each one's probability: a softmax over `logit(code)` of just
+/// these languages, in the order given and without repeats. nil from `logit` (a code that is not
+/// one of Whisper's languages) and an empty list are refused.
+func chooseAmong(_ languages: [String], logit: (String) -> Float?) throws -> (language: String, probabilities: [String: Double]) {
+    var codes: [String] = []
+    for code in languages.map({ languageCode($0).lowercased() }) where !codes.contains(code) { codes.append(code) }
+    guard !codes.isEmpty else { throw Refused(description: "no languages to choose from") }
+    var logits: [Double] = []
+    for code in codes {
+        guard let value = logit(code), value.isFinite else {
+            throw Refused(description: "unknown language \(code)")
+        }
+        logits.append(Double(value))
+    }
+    let top = logits.max() ?? 0
+    let weights = logits.map { exp($0 - top) }
+    let total = weights.reduce(0, +)
+    var probabilities: [String: Double] = [:]
+    for (code, weight) in zip(codes, weights) { probabilities[code] = weight / total }
+    let winner = codes.enumerated().max { logits[$0.offset] < logits[$1.offset] }!.element   // (the first of equals)
+    return (winner, probabilities)
+}
+
+/// WhisperKit's detection step with only `languages` to choose from: the first 30 s, padded or
+/// trimmed, through the log-mel and the encoder, then one decoder step after the start-of-transcript
+/// token; the logits of the languages' tokens are what chooseAmong() compares. Only WhisperKit's
+/// public pieces are used.
+func detectAmong(_ pipe: WhisperKit, audio: [Float], languages: [String]) async throws -> (language: String, probabilities: [String: Double]) {
+    func failed(_ why: String) -> Error { Refused(description: why) }
+    guard let tokenizer = pipe.tokenizer else { throw failed("the tokenizer is not loaded") }
+    guard pipe.textDecoder.isModelMultilingual else { throw failed("this model cannot tell languages apart") }
+    // (resolved first: an unknown code is refused before anything runs)
+    var tokens: [String: Int] = [:]
+    _ = try chooseAmong(languages) { code in
+        guard let id = tokenizer.convertTokenToId("<|\(code)|>"), tokenizer.allLanguageTokens.contains(id) else { return nil }
+        tokens[code] = id
+        return 0
+    }
+    guard let window = pipe.audioProcessor.padOrTrim(fromArray: audio, startAt: 0,
+                                                     toLength: pipe.featureExtractor.windowSamples ?? Constants.defaultWindowSamples) else {
+        throw failed("no audio")
+    }
+    guard let mel = try await pipe.featureExtractor.logMelSpectrogram(fromAudio: window),
+          let encoded = try await pipe.audioEncoder.encodeFeatures(mel) as? MLMultiArray else { throw failed("the encoder gave nothing") }
+    let start = tokenizer.specialTokens.startOfTranscriptToken
+    guard let inputs = try pipe.textDecoder.prepareDecoderInputs(withPrompt: [start]) as? DecodingInputs else {
+        throw failed("the decoder's inputs are not the ones expected")
+    }
+    inputs.inputIds[0] = NSNumber(value: start)
+    inputs.cacheLength[0] = NSNumber(value: 0)
+    let output = try await pipe.textDecoder.predictLogits(TextDecoderMLMultiArrayInputType(
+        inputIds: inputs.inputIds, cacheLength: inputs.cacheLength, keyCache: inputs.keyCache, valueCache: inputs.valueCache,
+        kvCacheUpdateMask: inputs.kvCacheUpdateMask, encoderOutputEmbeds: encoded,
+        decoderKeyPaddingMask: inputs.decoderKeyPaddingMask)) as? TextDecoderMLMultiArrayOutputType
+    guard let logits = output?.logits else { throw failed("the decoder gave no logits") }
+    return try chooseAmong(languages) { code in
+        tokens[code].map { logits[[0, 0, NSNumber(value: $0)]].floatValue }
+    }
+}
+
 func languageCode(_ s: String) -> String {
     // WhisperKit reports codes ("en"); keep the code if it ever gives "<|en|>" or a name
     s.trimmingCharacters(in: CharacterSet(charactersIn: "<|>"))
@@ -399,6 +469,15 @@ func handle(_ req: [String: Any], audio: [Float], engine: Engine) async -> [Stri
         let loaded = try await engine.pipe(model, compute: req["compute"] as? String ?? "")
         let device = loaded.device
         guard let pipe = loaded.kit else {   // (a stand-in: BMEET_WHISPER_TEST)
+            if op == "detect", let languages = req["languages"] as? [String] {
+                // (the choice itself runs for real, on the logits the test gives, else on equal ones)
+                let given = req["logits"] as? [String: Double] ?? [:]
+                let (language, probabilities) = try chooseAmong(languages) { code in
+                    Constants.languageCodes.contains(code) ? Float(given[code] ?? 0) : nil
+                }
+                return ["ok": true, "language": language, "probabilities": probabilities, "device": device,
+                        "seconds": Date().timeIntervalSince(t0)]
+            }
             let language = (req["language"] as? String).map(languageCode) ?? "en"
             return ["ok": true, "language": language, "text": "", "segments": [] as [Any], "device": device,
                     "seconds": Date().timeIntervalSince(t0)]
@@ -407,6 +486,11 @@ func handle(_ req: [String: Any], audio: [Float], engine: Engine) async -> [Stri
         case "load":
             return ["ok": true, "device": device, "seconds": Date().timeIntervalSince(t0)]
         case "detect":
+            if let languages = req["languages"] as? [String] {
+                let (language, probabilities) = try await detectAmong(pipe, audio: audio, languages: languages)
+                return ["ok": true, "language": language, "probabilities": probabilities, "device": device,
+                        "seconds": Date().timeIntervalSince(t0)]
+            }
             let (language, _) = try await pipe.detectLangauge(audioArray: audio)
             return ["ok": true, "language": languageCode(language), "device": device,
                     "seconds": Date().timeIntervalSince(t0)]

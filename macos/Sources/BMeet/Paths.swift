@@ -71,12 +71,17 @@ enum Settings {
     static func file(_ name: String) -> URL { Paths.config.appendingPathComponent(name) }
     static func word(_ name: String, default value: String) -> String { Paths.read(file(name), default: value) }
 
-    /// The current dictation language, always one of `languages`: the first of them while the file
-    /// names none of them (missing, written by hand, or a `bmeet-ctl lang` to one that is off), as
-    /// bmeet-ctl reads it too.
+    /// What the dictation language file may say besides a language: BMeet picks one of the languages
+    /// that are on by itself, for each dictation (offered with two or more on).
+    static let automatic = "auto"
+
+    /// The current dictation language: "auto" while the file says so and two or more languages are
+    /// on, else one of `languages`: the first of them while the file names none of them (missing,
+    /// written by hand, or a `bmeet-ctl lang` to one that is off), as bmeet-ctl reads it too.
     static var language: String {
         let on = languages
         let chosen = word("language", default: on[0]).lowercased()
+        if chosen == automatic && on.count >= 2 { return automatic }
         return on.contains(chosen) ? chosen : on[0]
     }
     static var languages: [String] {
@@ -114,13 +119,14 @@ enum Settings {
     static func set(_ name: String, _ value: String) { Paths.write(value, to: file(name)) }
 
     /// The dictation languages that are on (never none), and the current one among them: it
-    /// stays if it is still on, else the first one takes its place.
+    /// stays if it is still on (Automatic: while two or more are), else the first one takes its place.
     static func setLanguages(_ codes: [String]) {
         var seen = Set<String>()
         let on = codes.filter { seen.insert($0).inserted }
         guard !on.isEmpty else { return }
         set("languages", on.joined(separator: " "))
-        if !on.contains(word("language", default: "").lowercased()) { set("language", on[0]) }
+        let current = word("language", default: "").lowercased()
+        if !on.contains(current) && !(current == automatic && on.count >= 2) { set("language", on[0]) }
     }
 
     /// Everything BMeet.app follows, read at once: compared with the last reading, it says what

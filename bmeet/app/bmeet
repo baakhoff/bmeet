@@ -252,7 +252,10 @@ def configured_features() -> dict[str, bool]:
 
 def language_name(code: str, sentence: bool = False) -> str:
     """The name of a Whisper language code in the interface language ("de" -> "German",
-    "Немецкий"; in a sentence "немецкий"), else the code."""
+    "Немецкий"; in a sentence "немецкий"), else the code. "auto" is Automatic (macOS: BMeet picks
+    one of your languages for each dictation)."""
+    if code == "auto":
+        return texts.tr("automatic") if sentence else texts.tr("Automatic")
     if (name := texts.language_name(code, sentence)) is not None:   # (Russian: BMeet's own table; Qt has none)
         return name
     loc = QLocale(code)
@@ -3266,7 +3269,7 @@ class MainWindow(QMainWindow):
         if self._lang_pending and (lang != self._lang_pending[0] or now > self._lang_pending[1]):
             self._lang_pending = None
         other = st.get("next_language") or ""
-        self.act_lang.setText("…" if self._lang_pending else lang.upper())
+        self.act_lang.setText("…" if self._lang_pending else texts.tr("AUTO") if lang == "auto" else lang.upper())
         if meeting != "idle":
             why = tr("Stop the meeting to switch the language")
         elif dictation in ("recording", "transcribing"):

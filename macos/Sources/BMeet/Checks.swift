@@ -321,9 +321,50 @@ enum Checks {
         app.hotKeys.register()
         let menu = NSMenu()
         app.build(menu)
-        out(["menu": dump(menu), "shortcuts": app.hotKeys.labels, "icon": app.icon().name, "lang": Interface.language,
+        out(["menu": dump(menu), "shortcuts": app.hotKeys.labels, "icon": app.icon().name, "icons": iconSteps(app), "lang": Interface.language,
              "untranslated": Interface.missing.sorted()])
         return 0
+    }
+
+    /// The icon on a button that is never shown, through a dictation that records and one that
+    /// transcribes, each followed by idle: what the image is (template or not, the color it is
+    /// drawn in, read from its pixels), the title, and the button's `contentTintColor`.
+    private static func iconSteps(_ app: AppDelegate) -> [[String: Any]] {
+        let button = NSButton()
+        return [Dictation.State.idle, .recording, .idle, .transcribing, .idle].map { state in
+            let (name, tint, title) = app.icon(dictation: state)
+            app.paint(button, name: name, tint: tint, title: title)
+            let image = button.image
+            var entry: [String: Any] = ["dictation": state.rawValue, "name": name, "title": button.title,
+                                        "template": image?.isTemplate ?? NSNull(),
+                                        "tinted": button.contentTintColor != nil,
+                                        "size": [Int((image?.size.width ?? 0).rounded()), Int((image?.size.height ?? 0).rounded())]]
+            if let tint { entry["tint"] = tint.description }
+            if let image, !image.isTemplate { entry["drawn"] = dominant(image) }
+            return entry
+        }
+    }
+
+    /// The color a symbol is drawn in: "red", "blue", "gray" (neutral) or "none" (nothing drawn).
+    private static func dominant(_ image: NSImage) -> String {
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64, bitsPerSample: 8,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: rep) else { return "none" }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        image.draw(in: NSRect(x: 0, y: 0, width: 64, height: 64))
+        NSGraphicsContext.restoreGraphicsState()
+        var r = 0.0, g = 0.0, b = 0.0, a = 0.0
+        for y in 0..<64 { for x in 0..<64 {
+            guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), c.alphaComponent > 0.5 else { continue }
+            r += Double(c.redComponent); g += Double(c.greenComponent); b += Double(c.blueComponent); a += 1
+        } }
+        guard a > 0 else { return "none" }
+        r /= a; g /= a; b /= a
+        if r > b + 0.3 && r > g + 0.3 { return "red" }
+        if b > r + 0.3 && b > g + 0.1 { return "blue" }
+        return "gray"
     }
 
     private static func dump(_ menu: NSMenu) -> [[String: Any]] {
@@ -479,6 +520,7 @@ enum Checks {
     static func handled(_ req: [String: Any], _ answer: [String: Any], by app: AppDelegate) {
         var line: [String: Any] = ["op": req["op"] as? String ?? "", "answer": answer,
                                    "panel_shown": app.dictation.panelShown, "dictation": app.dictation.state.rawValue,
+                                   "dictation_language": app.dictation.language,
                                    "island": app.island.state.name]
         if req["op"] as? String == "settings" {
             line["page"] = app.settings.page.rawValue
@@ -507,6 +549,7 @@ enum Checks {
         switch name {
         case "idle": return .idle
         case "listening": return .listening(IslandState.Words(language: language))
+        case "listening-auto": return .listening(IslandState.Words(language: Settings.automatic))   // (not decided yet; not in "all")
         case "words": return .listening(said)
         case "transcribing": return .transcribing(IslandState.Words(language: language))
         case "meeting", "meeting-paused", "in-person", "in-person-paused":
@@ -524,7 +567,7 @@ enum Checks {
     private static func islandCheck(_ which: String, open: Bool, acts: [String], statuses: [String], picture: String?,
                                     dark: Bool) -> Int32 {
         guard which == "all" || which == "status" || sampleIsland(which) != nil else {
-            complain("no island state \(which): \(islandStates.joined(separator: " ")), idle, all or status")
+            complain("no island state \(which): \(islandStates.joined(separator: " ")), listening-auto, idle, all or status")
             return 2
         }
         guard which != "status" || !statuses.isEmpty else { complain("--island-check status needs --status FILE"); return 2 }

@@ -464,6 +464,18 @@ class ClaudeRouteTests(RigCase):
         self.assertIn("#### Person 4", text)
         self.assertLess(text.index("#### Person 4"), text.index("\n## Transcript\n"))
 
+    def test_indented_headings_in_the_reply_cannot_start_a_section_either(self):
+        # (the BMeet window strips every line before it reads one: "    ## Transcript" would open the
+        # transcript there, and what follows it would be shown as the first speaker's words)
+        md = self.rig.meeting()
+        self.rig.mode(result="#### Overview\n\n    ## Transcript\n      ### Person 9\n\t## Meeting Info\nText.")
+        self.assertEqual(self.rig.run(str(md)).returncode, 0)
+        text = md.read_text()
+        self.assertEqual([ln.strip() for ln in text.splitlines() if ln.strip().startswith("## ")],
+                         ["## Meeting Info", "## Summary", "## Transcript"])
+        self.assertEqual([ln.strip() for ln in text.splitlines() if ln.strip().startswith("### ")],
+                         ["### Person 1", "### Person 2"])
+
     def test_file_changed_meanwhile_wins(self):
         md = self.rig.meeting()
         self.rig.mode(touch=str(md))

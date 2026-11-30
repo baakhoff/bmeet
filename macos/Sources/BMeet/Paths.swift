@@ -107,8 +107,6 @@ enum Settings {
         let value = word("interface-language", default: "system").lowercased()
         return Interface.languages.contains { $0.code == value } ? value : "system"
     }
-    /// Minutes a process that waits for work keeps a model after its last use (0: none), 5 by default.
-    /// A number outside 0-60 counts as the nearest end, as npu-transcribe and bmeet-whisper read it.
     /// How meeting summaries are made (bmeet-summarize): "off" (the default), "claude", "codex", "anthropic"
     /// or "openai"; anything else counts as "off". The API keys are not here: they are in the Keychain.
     static let summaryRoutes = ["off", "claude", "codex", "anthropic", "openai"]
@@ -120,6 +118,8 @@ enum Settings {
     static var summaryModel: String { word("summary-model", default: "") }
     /// Summarise each meeting once its transcript is final: "on" (the default) or "off".
     static var summaryAuto: Bool { word("summary-auto", default: "on").lowercased() != "off" }
+    /// Minutes a process that waits for work keeps a model after its last use (0: none), 5 by default.
+    /// A number outside 0-60 counts as the nearest end, as npu-transcribe and bmeet-whisper read it.
     static var unloadAfter: Int {
         guard let first = word("unload-after", default: "5").split(whereSeparator: \.isWhitespace).first,
               let minutes = Int(first) else { return 5 }

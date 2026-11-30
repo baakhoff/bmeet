@@ -543,7 +543,9 @@ def tidy(reply: str) -> str:
         body = m[1].strip()
     lines = []
     for line in body.splitlines():
-        h = re.match(r"\s{0,3}(#{1,6})[ \t]+(.*?)\s*#*\s*$", line)
+        # (any indentation: the window reads the file with each line stripped, so "    ## Transcript"
+        # would still start a section there)
+        h = re.match(r"\s*(#{1,6})[ \t]+(.*?)\s*#*\s*$", line)
         lines.append(f"#### {h[2]}" if h and len(h[1]) < 4 else line)
     return "\n".join(lines).strip()
 

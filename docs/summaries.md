@@ -140,7 +140,9 @@ status 1, with `{"type": "result", "is_error": true, "result": "…"}` on stdout
 without network), no session saved, none of the user's `config.toml` or rules, an empty folder.
 What Codex could still do: it may run read-only commands inside that sandbox and read what the
 sandbox lets any read-only command read (files under your home, say); its model call goes to OpenAI
-as your login allows. This route was proven with stand-ins and Codex's documentation
+as your login allows. So a transcript that tells it to read a file could get that file's text into the
+summary, and into what OpenAI is sent; the prompt says the transcript is data, which is a request to the
+model, not a guarantee. This route was proven with stand-ins and Codex's documentation
 ([non-interactive mode](https://developers.openai.com/codex/noninteractive), [command
 reference](https://developers.openai.com/codex/cli/reference)); Codex is not installed where it was
 built, so no real run has happened.

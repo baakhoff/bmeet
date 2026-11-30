@@ -2774,9 +2774,14 @@ class G_FeatureTests(unittest.TestCase):
         def calls() -> list[list[str]]:
             return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
 
-        a_md = next(WORK.joinpath("Meetings").glob(f"{minute_stamp(FIX['t']['A'])}-meeting.md"))
+        # (a copy of meeting C's own, whatever other tests did to the fixture's files)
+        a_md = WORK / "Meetings" / f"{minute_stamp(FIX['t']['C'])}-meeting.md"
+        existed = a_md.exists()
+        a_md.write_text("# Call with Anna\n\n## Transcript\n\n### You\n\n*[00:01]* Hello.\n")
+        if not existed:
+            self.addCleanup(a_md.unlink, True)
         with mock.patch.object(ctl, "SUMMARIZE", standin), mock.patch.object(ctl, "VENV_PYTHON", Path(sys.executable)):
-            self.assertEqual(run("summarize", FIX["ids"]["A"])[0], 0)           # a meeting's id
+            self.assertEqual(run("summarize", FIX["ids"]["C"])[0], 0)           # a meeting's id
             self.assertEqual(run("summarize", str(a_md), "--route", "codex", "--model", "m")[0], 0)   # a file
             self.assertEqual(calls(), [[str(a_md)], [str(a_md), "--route", "codex", "--model", "m"]])
             self.assertEqual(run("summary")[0], 0)

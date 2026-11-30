@@ -114,6 +114,7 @@ Measured on a Core Ultra 7 258V (voxtype 1.1.0, OpenVINO 2026.4.1, NPU driver 1.
 - **What is recorded:** the default microphone (labelled **You**) and system audio (labelled **Remote**).
   - System audio is `@DEFAULT_MONITOR@`, the monitor of the *current* default output. voxtype's `auto` can pick an idle HDMI monitor instead.
   - Switching outputs mid-meeting isn't followed.
+- **Summary:** with `~/.config/bmeet/summary` set (it is `off` until you do), `voxtype-meeting-toggle` starts `bmeet-summarize --auto FILE` once the transcript is final: as the speaker pass's unit ends (its `ExecStopPost`, so a failed or stopped pass still gets one), or right at stop when there is no pass. It runs as a unit of its own, so the meeting never waits for it ([docs/summaries.md](summaries.md)).
 - **Transcription:** voxtype transcribes every 30 s chunk on the NPU (~2.3 s per chunk) but keeps the text to itself until the meeting stops; what the BMeet window shows meanwhile is BMeet's live transcript (below).
 - **Saving on stop:**
   - The toggle waits until the daemon has processed the last chunk.

@@ -10,6 +10,7 @@ All notable changes to BMeet for Linux are documented here: its releases are the
 ## [Unreleased]
 
 ### Added
+- **Meeting summaries through Claude, Codex or an API key (off until you turn them on):** `bmeet-summarize` puts a `## Summary` section (overview, decisions, action items, open questions, in the transcript's language) above a meeting's transcript, made by your Claude subscription (the `claude` you installed and signed in to), your ChatGPT subscription (Codex) or an Anthropic or OpenAI API key. `~/.config/bmeet/summary` (`off`, `claude`, `codex`, `anthropic`, `openai`), `summary-model` and `summary-auto` set it; once a transcript is final, `voxtype-meeting-toggle` starts the summary after the speaker pass (however it ended) or at stop with speakers off, without waiting for it. The BMeet window has *Summarise* / *Summarise Again*; `bmeet-ctl summarize ID|FILE` and `bmeet-ctl summary [--test]` do the same from a terminal. The Claude route runs `claude` with no tools, no saved session and none of your settings or memory, the Codex route in its read-only sandbox, both from an empty folder in a minimal environment with the transcript on stdin; API keys are never in the settings files (a `0600` file under `~/.local/share/bmeet/keys` on Linux). **This is the one thing BMeet sends off your computer: the transcript's text, to Anthropic or OpenAI, and only when you turn it on.** There is no settings page on Linux yet ([docs/summaries.md](docs/summaries.md)).
 - **The dictation engine can choose the language itself** (`npu-transcribe --dictate`, `{"start": {"language": "auto", "languages": [...], "fallback": "ru"}}`): it records at once, detects the language once, from the first seconds of sound or when the dictation stops, among the candidates, and the model for it then hears the dictation from its first word. A `detected` event says which. Nothing on Linux sends `auto` yet: voxtype takes one fixed language, OpenVINO GenAI's Whisper gives no probabilities and its NPU detection needs a ~3 s reload, and `bmeet-ctl lang auto` refuses on Linux. A Mac's BMeet.app uses it ([macos/CHANGELOG.md](macos/CHANGELOG.md)).
 - The BMeet window's language button says *Automatic* (*AUTO*) when the Mac's dictation language is automatic.
 
@@ -17,6 +18,7 @@ All notable changes to BMeet for Linux are documented here: its releases are the
 - `npu-transcribe --dictate-file FILE --language auto` detects the language among `~/.config/bmeet/languages` (it dictated in English before).
 
 ### Tests
+- `bmeet/summarize/tests/test_summarize.py`: each route against stand-in `claude` and `codex` scripts and a local server that speaks the Anthropic and OpenAI APIs; the file it writes, `--auto`, `--check`; `voxtype-meeting-toggle` starts the summary once, after the pass or at stop; `md_meeting` and `bmeet-ctl` on files with a Summary section.
 - The engine's automatic language with a fake detector (`transcribe/tests/test_dictation.py`), and `bmeet-ctl lang auto` on both platforms.
 
 ## [0.9.0] - 2026-11-28

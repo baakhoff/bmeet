@@ -27,6 +27,7 @@ window, in English or Russian: see [docs/macos.md](docs/macos.md).
   - **Tidy text:** fillers (э-э, а-а, хмм, um), stutters and doubled words are left out (`npu-transcribe --verbatim` keeps them).
   - **Names:** *Name speakers…* in the app turns *Person 1* into *Viktor*. If you let it remember voices, later meetings call Viktor by name on their own.
   - **Muted means muted:** with the small Chrome extension loaded, what you say while muted in Google Meet or a Slack huddle is left out of the transcript (see [Chrome extension](#chrome-extension)).
+- **Meeting summaries, off until you turn them on:** once a transcript is final, BMeet can add a summary above it (overview, decisions, action items, open questions, in the meeting's language), made by the AI you already pay for: your Claude subscription (through the Claude Code you installed), your ChatGPT subscription (through Codex) or an Anthropic or OpenAI API key. On a Mac, Settings → Summaries sets it up; the window's *Summarise* does one on request. It is the one feature that sends something off your computer: the transcript's text, and only then ([docs/summaries.md](docs/summaries.md), [Privacy](#privacy)).
 - **In-person meetings:** press **Meta+Alt+Shift+M** (or *In person* in the app or widget) for a meeting in the room. Only your microphone is recorded, and the voices on it are told apart: **You**, **Person 1**, **Person 2**, … BMeet knows your voice from your online meetings, and remembered people get their names.
 - **File transcription:**
   - Run `npu-transcribe talk.mp4`, or right-click a file in Dolphin → *Transcribe (NPU)*. You get `.srt` subtitles and a readable `.md` transcript.
@@ -134,6 +135,8 @@ npu-transcribe --speakers interview.m4a         # ... with Speaker 1, Speaker 2,
 npu-transcribe --language de --translate a.ogg  # German speech -> English text
 bmeet-ctl status                                # JSON state (what the widget shows)
 bmeet-ctl settings                              # the settings (on Linux: the folder ~/.config/bmeet)
+bmeet-ctl summary [--test]                      # is the meeting summary route ready? (docs/summaries.md)
+bmeet-ctl summarize ID_OR_FILE                  # summarise a meeting now (a Summary section in its .md)
 voxtype meeting list                            # all meetings
 ```
 
@@ -169,6 +172,7 @@ the meeting being recorded, in RAM, and nowhere else. Without the extension, not
 - **Features you don't use:** `~/.config/bmeet/dictation`, `meetings`, `in-person-meetings` and `file-transcription` each say `on` (the default) or `off`. A feature that is off disappears from the app while it is open: its buttons, its *Transcribe a file* page, its shortcuts in the app. What it made stays listed under *Meetings* and *Transcribed files*. `bmeet-ctl dictate` and `bmeet-ctl lang` then refuse, and so does `bmeet-ctl meeting start`; a meeting that runs can still be stopped. A refusal says why and exits with status 3.
 - **Interface language:** `~/.config/bmeet/interface-language` says `system` (the default: the first of your system's languages that is English or Russian, else English; on Linux the locale, `LC_ALL`, `LC_MESSAGES` or `LANG`), `en` or `ru`. The app, and on a Mac the meeting notifications, speak it; command-line output and transcripts stay English. After a change, the open app offers **Restart**.
 - **Text while you speak:** `~/.config/bmeet/live-dictation` says `on`, `panel` or `off` (the default on Linux, see above; on a Mac the default is `on`, as BMeet.app and `bmeet-ctl` read it).
+- **Meeting summaries:** `~/.config/bmeet/summary` says `off` (the default), `claude`, `codex`, `anthropic` or `openai`; `summary-model` names a model (empty: the route's default); `summary-auto` says `on` (the default) or `off`: summarise each meeting by itself once its transcript is final. API keys are never in these files: the macOS Keychain, on Linux a file only you can read ([docs/summaries.md](docs/summaries.md)). On a Mac, Settings → Summaries writes them and saves the key.
 - **Meeting speakers:** `~/.config/bmeet/speakers` says `on` or `off`. When two people end up as one, or one person is split in two, see [docs/troubleshooting.md](docs/troubleshooting.md#meeting-speakers).
 - **Memory:** `~/.config/bmeet/unload-after` holds the minutes a process that waits for work keeps a model after its last use: 0 to 60, default 5, and `0` releases it right after each use. On Linux this is the engine of text while you speak, which `bmeet-dictate` ends after that time; voxtype keeps its own whisper-small loaded, because its `on_demand_loading` would reload it for every dictation (~3 s each time). On a Mac it also covers the Whisper server ([docs/macos.md](docs/macos.md#memory)).
 - **Remembered voices:** off until you tick *Recognise them by voice in later meetings* in the app's *Name speakers…* dialog (stored in `~/.config/bmeet/remember-voices`). With them on, BMeet also learns your own voice from your microphone in online meetings, for in-person meetings.
@@ -178,7 +182,8 @@ the meeting being recorded, in RAM, and nowhere else. Without the extension, not
 
 ## Privacy
 
-- **Local only:** audio is transcribed on your machine, and nothing is uploaded.
+- **Local only:** audio is transcribed on your machine, and nothing is uploaded. The one exception is meeting summaries, below.
+- **Meeting summaries (off until you turn them on):** the only feature that sends something off your computer. When you turn it on, each finished meeting's transcript text goes to Anthropic (Claude, or an Anthropic API key) or to OpenAI (ChatGPT through Codex, or an OpenAI API key), whichever you chose, under your own account and its terms. The audio and the voices never leave the computer. BMeet runs the `claude` or `codex` you installed and signed in to, with no tools and none of your own settings or memory, and never reads their logins; API keys stay in the Keychain (on Linux a file only you can read). The summary is written into the meeting's own file. `echo off > ~/.config/bmeet/summary` (or Settings → Summaries on a Mac) stops it ([docs/summaries.md](docs/summaries.md)).
 - **Update check:** once a day, BMeet asks GitHub for the list of its releases, a plain request with no data about you or your use of BMeet. GitHub sees your IP address, as with any website. To turn it off: `echo off > ~/.config/bmeet/update-check`, or on a Mac Settings → General (`bmeet-ctl update` still works).
 - **Meetings:** only the text is stored.
   - To tell the speakers apart, the meeting audio is recorded into RAM (`$XDG_RUNTIME_DIR`, a tmpfs; ~230 MB per hour) while the meeting runs. It is deleted as soon as the speaker pass ends, whether it succeeds, fails or is stopped. A logout or reboot clears it too.

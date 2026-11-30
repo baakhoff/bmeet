@@ -551,6 +551,8 @@ def md_meeting(text: str) -> tuple[str, dict[str, str], list[tuple[str, str, str
             section = line[3:].strip()
         elif section == "Meeting Info" and (m := MD_INFO.match(line)):
             info[m[1]] = m[2]
+        elif section == "Summary":
+            continue   # (bmeet-summarize's section: what a model wrote, never a paragraph of the transcript)
         elif m := MD_OLD_LINE.match(line):
             paragraphs.append((m[1], m[2], m[3]))
         elif section == "Transcript" and line.startswith("### "):
@@ -619,6 +621,22 @@ SPEAKERS_LINE = "- **Speakers:** "
 # meeting): there "You" is a voice like the others, and you can name yourself (You).
 SPLIT_MIC_LINE = "- **Microphone:** split by voice"
 YOU = "You"
+
+
+SUMMARY_FILE = CONFIG_DIR / "summary"   # off, claude, codex, anthropic or openai (bmeet-summarize)
+
+
+def summaries_on() -> bool:
+    """Is a way to make summaries chosen? (~/.config/bmeet/summary, read each time it is asked)"""
+    try:
+        return SUMMARY_FILE.read_text().split()[0].lower() in ("claude", "codex", "anthropic", "openai")
+    except (OSError, IndexError):
+        return False
+
+
+def has_summary(text: str | None) -> bool:
+    """Does a meeting transcript have bmeet-summarize's `## Summary` section?"""
+    return bool(text) and any(line.rstrip() == "## Summary" for line in text.splitlines())
 
 
 def remember_voices_on() -> bool:
@@ -1730,6 +1748,9 @@ class MeetingsPage(ListDetailPage):
         self.act_names = self.add_action("im-user", tr("Name speakers…"), self.name_speakers,
                                          tr("Put names on Person 1, Person 2, …; optionally recognise "
                                             "them by voice in later meetings"))
+        self.summarising: set[str] = set()        # the Markdown copies a summary is being made for
+        self.act_summary = self.add_action("document-edit", tr("Summarise"), self.summarise,
+                                           tr("Make a summary of this meeting and put it above the transcript"))
         self.act_delete = self.add_action("edit-delete", tr("Delete…"), self.delete,
                                           tr("Delete this meeting from {engine}", engine=ENGINE),
                                           QKeySequence.StandardKey.Delete)
@@ -1839,6 +1860,47 @@ class MeetingsPage(ListDetailPage):
         if m := self.current():
             self.meta.setText(self.meta_text(m))
             self.update_names_action(m)
+            self.update_summary_action(m)
+
+    def update_summary_action(self, m: Meeting) -> None:
+        """Summarise / Summarise Again: greyed, with why, while a summary cannot be made now."""
+        again = has_summary(self.texts.get(m.md_path))
+        self.act_summary.setText(tr("Summarise Again") if again else tr("Summarise"))
+        if m.md_path in self.summarising:
+            why = tr("Summarising…")
+        elif self.is_live(m) or self.pass_running(m):
+            why = tr("Wait until the speakers are told apart")
+        elif not m.md_path:
+            why = tr("Only a meeting with a transcript can be summarised")
+        elif not summaries_on():
+            why = (tr("Summaries are off: choose how to connect in Settings → Summaries") if MAC else
+                   tr("Summaries are off: set up ~/.config/bmeet/summary (docs/summaries.md)"))
+        else:
+            why = ""
+        self.act_summary.setEnabled(not why)
+        self.act_summary.setToolTip(why or (tr("Replace the summary above the transcript with a new one") if again else
+                                            tr("Make a summary of this meeting and put it above the transcript")))
+
+    def summarise(self) -> None:
+        m = self.current()
+        if m is None or not m.md_path or not self.act_summary.isEnabled():
+            return
+        path = m.md_path
+        self.summarising.add(path)
+        self.update_summary_action(m)
+        self.main.message(tr("Summarising… this can take a minute"), 60_000)
+
+        def done(code: int, _out: str, err: str) -> None:
+            self.summarising.discard(path)
+            if code == 0:
+                self.main.message(tr("Summary added to the transcript"))
+                self.reload()
+            else:
+                self.main.error_box(tr("Could not make the summary"), err.strip().removeprefix("bmeet-summarize: ")
+                                    or tr("{engine} exited with status {code}", engine="bmeet-ctl", code=code))
+            if (cur := self.current()) is not None:
+                self.update_summary_action(cur)
+        run_command(self, [str(CTL_PATH), "summarize", path], done, timeout_ms=20 * 60_000)
 
     def update_names_action(self, m: Meeting) -> None:
         busy = self.is_live(m) or self.pass_running(m)
@@ -1885,9 +1947,11 @@ class MeetingsPage(ListDetailPage):
             return
         remembered = remember_named(m.md_path, names) if remember else []
         renamed = ", ".join(f"{a} → {b}" for a, b in names.items())
-        self.main.message(tr("Renamed {names}; {people} will be recognised in later meetings",
-                             names=renamed, people=", ".join(remembered)) if remembered
-                          else tr("Renamed {names}", names=renamed))
+        note = tr("Renamed {names}; {people} will be recognised in later meetings",
+                  names=renamed, people=", ".join(remembered)) if remembered else tr("Renamed {names}", names=renamed)
+        if has_summary(text):   # (the summary says Person 1 where the transcript now says Anna)
+            note += " " + tr("The summary still uses the old names: Summarise Again updates it.")
+        self.main.message(note)
         self.reload()
 
     def show_detail(self, key: str) -> None:
@@ -1899,6 +1963,7 @@ class MeetingsPage(ListDetailPage):
         self.meta.setText(self.meta_text(m))
         self.act_refresh.setVisible(live or not m.md_path)
         self.update_names_action(m)
+        self.update_summary_action(m)
         self.act_delete.setEnabled(not live)
         self.act_delete.setToolTip(tr("Stop the meeting before deleting it") if live
                                    else tr("Delete this meeting from {engine}", engine=ENGINE))
@@ -1978,6 +2043,8 @@ class MeetingsPage(ListDetailPage):
     def _show_text(self, text: str) -> None:
         self.current_text = text
         self.act_copy.setEnabled(bool(text.strip()))
+        if (m := self.current()) is not None:   # (a summary that lands changes the button: Summarise Again)
+            self.update_summary_action(m)
         self.view.show_markdown(text if text.strip() else tr("*(the transcript is empty)*"))
 
     # -- search: title + Markdown copy, else the exported transcript (fetched on demand)

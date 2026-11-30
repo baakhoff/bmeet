@@ -15,7 +15,7 @@ let symbols: [String: String] = [
     "media-playback-start": "play.fill", "media-playback-stop": "stop.fill", "media-playback-pause": "pause.fill",
     "media-record": "record.circle", "process-stop": "xmark.circle", "view-refresh": "arrow.clockwise",
     "edit-copy": "doc.on.doc", "document-export": "square.and.arrow.up", "document-save": "square.and.arrow.down",
-    "edit-clear-history": "xmark.bin", "preferences-desktop-locale": "globe", "im-user": "person.text.rectangle",
+    "edit-clear-history": "xmark.bin", "preferences-desktop-locale": "globe", "im-user": "person.text.rectangle", "document-edit": "sparkles",
     "group": "person.3", "video-x-generic": "film", "audio-x-generic": "waveform",
     "media-view-subtitles-symbolic": "captions.bubble", "dialog-warning": "exclamationmark.triangle.fill",
     "dialog-error": "xmark.octagon.fill", "dialog-information": "info.circle.fill", "paused": "pause.circle",

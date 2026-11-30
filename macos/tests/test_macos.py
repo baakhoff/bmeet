@@ -752,6 +752,69 @@ class MeetingStandIns(unittest.TestCase):
         self.assertNotIn("Speaker pass", md.read_text())
         self.assertNotIn("Speakers not told apart", [title for title, _ in self.notes()])
 
+    def summarize_standin(self) -> Path:
+        """A bmeet-summarize that only writes down how it was called (BMEET_SUMMARIZE)."""
+        stand_in = self.tmp / "fake-summarize"
+        stand_in.write_text("import json, sys\nopen(sys.argv[0] + '.log', 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n")
+        self.env["BMEET_SUMMARIZE"] = str(stand_in)
+        return Path(str(stand_in) + ".log")
+
+    def calls_of(self, log: Path, expected: int) -> list[list[str]]:
+        """What the stand-in was called with, once `expected` calls are there (it runs detached),
+        and still that many a moment later (never a second call for one meeting)."""
+        self.wait_for(lambda: log.exists() and len(log.read_text().splitlines()) >= expected)
+        time.sleep(0.5)
+        return [json.loads(x) for x in log.read_text().splitlines()]
+
+    def test_a_summary_is_started_once_after_the_speaker_pass(self) -> None:
+        log = self.summarize_standin()
+        (self.tmp / "config/bmeet/summary").write_text("claude\n")
+        self.assertEqual(self.run_cmd("start").returncode, 0)
+        folder = self.folder()
+        time.sleep(0.5)
+        md = Path(self.run_cmd("stop").stdout.strip())
+        self.wait_for(lambda: not folder.exists())
+        # (the pass has replaced the transcript by the time the summary is started)
+        self.assertEqual(self.calls_of(log, 1), [["--auto", str(md)]])
+        self.assertIn("Person 1", md.read_text())
+
+    def test_a_summary_is_started_after_a_failed_pass_too(self) -> None:
+        log = self.summarize_standin()
+        (self.tmp / "config/bmeet/summary").write_text("codex\n")
+        self.env["FAKE_PASS_FAIL"] = "1"
+        self.assertEqual(self.run_cmd("start").returncode, 0)
+        folder = self.folder()
+        time.sleep(0.5)
+        md = Path(self.run_cmd("stop").stdout.strip())
+        self.wait_for(lambda: not folder.exists())
+        self.assertEqual(self.calls_of(log, 1), [["--auto", str(md)]])
+        self.assertIn("it ended with status 1", md.read_text())     # (the live copy, marked)
+
+    def test_a_summary_is_started_at_stop_with_speakers_off(self) -> None:
+        log = self.summarize_standin()
+        (self.tmp / "config/bmeet/summary").write_text("anthropic\n")
+        (self.tmp / "config/bmeet/speakers").write_text("off\n")
+        self.assertEqual(self.run_cmd("start").returncode, 0)
+        time.sleep(0.5)
+        md = Path(self.run_cmd("stop").stdout.strip())
+        self.assertEqual(self.calls_of(log, 1), [["--auto", str(md)]])
+        self.assertIn("hello", md.read_text())
+
+    def test_nothing_runs_while_summaries_are_off(self) -> None:
+        log = self.summarize_standin()
+        for speakers in ("on", "off"):
+            (self.tmp / "config/bmeet/speakers").write_text(speakers + "\n")
+            for setting in (None, "off"):    # (no file: the default is off)
+                if setting:
+                    (self.tmp / "config/bmeet/summary").write_text(setting + "\n")
+                self.assertEqual(self.run_cmd("start").returncode, 0)
+                folder = self.folder()
+                time.sleep(0.5)
+                self.assertEqual(self.run_cmd("stop").returncode, 0)
+                self.wait_for(lambda: not folder.exists())
+        time.sleep(0.5)
+        self.assertFalse(log.exists())
+
     def test_a_pass_that_ends_before_its_pid_is_seen_is_not_a_failure(self) -> None:
         # unit_start says False for a unit that ran and ended before it saw the unit's pid (a fast
         # pass on a busy Mac, as on CI): its `after` has run, so nothing is marked or notified.

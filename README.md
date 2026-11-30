@@ -2,7 +2,8 @@
 
 Voice typing, meeting transcripts and file transcription for **KDE Plasma 6** and for
 **Macs with Apple silicon**. Whisper runs locally on the **Intel NPU** of Core Ultra laptops,
-or on the **Neural Engine** of an M1 or later. It's fast, it stays on your machine, and the
+or on the **Neural Engine** of an M1 or later. It's fast, it stays on your machine unless you turn on
+[meeting summaries](docs/summaries.md), and the
 CPU and GPU are left alone. On a Mac it is a menu bar app with ⌃⌥ shortcuts and a Settings
 window, in English or Russian: see [docs/macos.md](docs/macos.md).
 

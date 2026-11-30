@@ -1078,7 +1078,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         version.textColor = .secondaryLabelColor
         version.isSelectable = true
         let textWidth = SettingsWindow.width - 64 - 14
-        let what = caption(L("Dictation, meeting transcripts and file transcription on this Mac's Neural Engine. What you say stays on this Mac."), width: textWidth)
+        let what = caption(L("Dictation, meeting transcripts and file transcription on this Mac's Neural Engine. What you say stays on this Mac unless you turn on summaries."), width: textWidth)
         what.textColor = .labelColor
         what.font = .systemFont(ofSize: NSFont.systemFontSize)
         let texts = NSStackView(views: [name, version, what])

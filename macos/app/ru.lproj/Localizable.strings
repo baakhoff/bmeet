@@ -165,7 +165,7 @@
 
 /* Settings → About */
 "Version %@" = "Версия %@";
-"Dictation, meeting transcripts and file transcription on this Mac's Neural Engine. What you say stays on this Mac." = "Диктовка, расшифровка встреч и файлов на Neural Engine этого Mac. Сказанное вами остается на этом Mac.";
+"Dictation, meeting transcripts and file transcription on this Mac's Neural Engine. What you say stays on this Mac unless you turn on summaries." = "Диктовка, расшифровка встреч и файлов на Neural Engine этого Mac. Сказанное вами остается на этом Mac, если вы не включите резюме.";
 "Check Now" = "Проверить";
 "Update…" = "Обновить…";
 "What's New" = "Что нового";

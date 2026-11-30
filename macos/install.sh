@@ -132,7 +132,7 @@ main() {
     if [ "$icloud_docs" = 1 ]; then
         printf '  %sWhat you say is transcribed on this Mac, but iCloud syncs the meeting transcripts (see below).%s\n' "$D" "$N"
     else
-        printf '  %sNothing you say leaves this Mac.%s\n' "$D" "$N"
+        printf '  %sNothing you say leaves this Mac unless you turn on meeting summaries.%s\n' "$D" "$N"
     fi
 
     # --- 1. this Mac ---------------------------------------------------------------------

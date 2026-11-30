@@ -62,7 +62,7 @@ say "Chrome extension's helper"
 [ -f "$src/bmeet/chrome/install-user.sh" ] && { bash "$src/bmeet/chrome/install-user.sh" --uninstall || true; }
 
 say "Commands, program files, Python environment"
-for f in npu-transcribe bmeet-ctl bmeet bmeet-chrome-host; do
+for f in npu-transcribe bmeet-ctl bmeet-summarize bmeet bmeet-chrome-host; do
     if [ -f "$HOME/.local/bin/$f" ] && grep -q "BMeet" "$HOME/.local/bin/$f" 2>/dev/null; then
         rm -f "$HOME/.local/bin/$f"
     fi

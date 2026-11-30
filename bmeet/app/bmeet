@@ -1900,7 +1900,7 @@ class MeetingsPage(ListDetailPage):
                                     or tr("{engine} exited with status {code}", engine="bmeet-ctl", code=code))
             if (cur := self.current()) is not None:
                 self.update_summary_action(cur)
-        run_command(self, [str(CTL_PATH), "summarize", path], done, timeout_ms=20 * 60_000)
+        run_command(self, [sys.executable, "-I", str(CTL_PATH), "summarize", path], done, timeout_ms=20 * 60_000)
 
     def update_names_action(self, m: Meeting) -> None:
         busy = self.is_live(m) or self.pass_running(m)

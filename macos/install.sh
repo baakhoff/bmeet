@@ -267,8 +267,9 @@ main() {
         rm -rf "$venv"
         "$py" -m venv "$venv" >> "$LOG" 2>&1 || die "could not make a Python environment"
     fi
-    run "numpy, Core ML tools, ONNX Runtime, PyQt6" sh -c "'$venv/bin/python' -m pip install --disable-pip-version-check --upgrade pip \
-        && '$venv/bin/python' -m pip install --disable-pip-version-check -r '$src/macos/requirements.txt'" \
+    run "numpy, Core ML tools, ONNX Runtime, PyQt6, the summary SDKs" sh -c "'$venv/bin/python' -m pip install --disable-pip-version-check --upgrade pip \
+        && '$venv/bin/python' -m pip install --disable-pip-version-check -r '$src/macos/requirements.txt' \
+        -r '$src/bmeet/summarize/requirements.txt'" \
         || die "the Python packages did not install"
 
     # --- 4. the native parts -------------------------------------------------------------------
@@ -474,6 +475,7 @@ EOF
     }
     wrapper npu-transcribe "$src/transcribe/npu-transcribe"
     wrapper bmeet-ctl "$src/bmeet/bmeet-ctl"
+    wrapper bmeet-summarize "$src/bmeet/summarize/bmeet-summarize"
     wrapper bmeet-chrome-host "$src/bmeet/chrome/bmeet-chrome-host"
     cat > "$BIN/bmeet" <<EOF
 #!/bin/sh
@@ -481,7 +483,7 @@ EOF
 exec "$BIN/bmeet-ctl" open "\$@"
 EOF
     chmod 755 "$BIN/bmeet"
-    ok "npu-transcribe, bmeet-ctl and bmeet in ~/.local/bin"
+    ok "npu-transcribe, bmeet-ctl, bmeet-summarize and bmeet in ~/.local/bin"
     printf '%s\n' ${keep[@]+"${keep[@]}"} > "$ROOT/install-options"   # (bmeet-ctl update runs the next installer with them)
     local path_note=""
     case ":$PATH:" in *":$BIN:"*) ;; *) path_note=1 ;; esac

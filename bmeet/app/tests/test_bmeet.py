@@ -1489,7 +1489,7 @@ class B_WindowTests(unittest.TestCase):
             self.assertTrue(p.act_summary.isEnabled())
             p.act_summary.trigger()
             (cmd, done), = calls
-            self.assertEqual(cmd, [str(vn.CTL_PATH), "summarize", str(md)])
+            self.assertEqual(cmd, [sys.executable, "-I", str(vn.CTL_PATH), "summarize", str(md)])
             self.assertFalse(p.act_summary.isEnabled())                 # (one at a time)
             self.assertEqual(p.act_summary.toolTip(), "Summarising…")
             p.act_summary.trigger()

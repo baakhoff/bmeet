@@ -145,13 +145,13 @@ class Pages(Base):
                 self.assertFalse(line["too_wide"])
                 self.assertEqual(line["untranslated"], [], "texts without their Russian line")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual({line["page"] for line in lines}, {"general", "features", "languages", "shortcuts", "about"})
+        self.assertEqual({line["page"] for line in lines}, {"general", "features", "languages", "shortcuts", "summaries", "about"})
         return lines
 
     def test_every_page_fits_in_english(self) -> None:
         lines = self.check("en")
         general = next(line for line in lines if line["page"] == "general")
-        self.assertEqual(general["toolbar"], ["General", "Features", "Languages", "Shortcuts", "About"])
+        self.assertEqual(general["toolbar"], ["General", "Features", "Languages", "Shortcuts", "Summaries", "About"])
         self.assertIn("Start BMeet at login", general["texts"])
         about = [line for line in lines if line["page"] == "about"]
         self.assertTrue(any("BMeet 10.10.10 is available." in line["texts"] for line in about))
@@ -161,13 +161,13 @@ class Pages(Base):
     def test_every_page_fits_in_russian(self) -> None:
         lines = self.check("ru")
         general = next(line for line in lines if line["page"] == "general")
-        self.assertEqual(general["toolbar"], ["Основные", "Функции", "Языки", "Сочетания клавиш", "О программе"])
+        self.assertEqual(general["toolbar"], ["Основные", "Функции", "Языки", "Сочетания клавиш", "Резюме", "О программе"])
         self.assertEqual(general["title"], "Основные")
         for line in lines:
             # every text but names (BMeet, the models, the licences, keys) is in Russian
             english = [t for t in line["texts"] if re.search("[a-zA-Z]{4,}", t) and not CYRILLIC.search(t)
                        and not re.fullmatch(r"(BMeet( for macOS)?|English|github\.com/baakhoff/bmeet|"
-                                            r"OpenMDW-1\.1|CC-BY-4\.0|MIT|\S+ \(\w+\)|[⌃⌥⇧⌘A-Z0-9]+)", t)]
+                                            r"OpenMDW-1\.1|CC-BY-4\.0|MIT|\S+ \(\w+\)|[⌃⌥⇧⌘A-Z0-9]+|[a-z]+(-[a-z0-9.]+)+)", t)]
             self.assertEqual(english, [], f"English on the {line['page']} page in Russian")
 
     def test_without_models_the_about_page_lists_only_the_software(self) -> None:
@@ -398,6 +398,203 @@ class Controls(Base):
         self.f.act("answer:yes", "voices")
         self.assertEqual(self.f.get("remember-voices"), "off")
         self.assertFalse(self.f.voices.exists())
+
+
+FAKE_SUMMARIZE = r'''#!{python}
+# bmeet-summarize as Settings → Summaries asks it, in a check (BMEET_SUMMARIZE): it answers from mode.json
+# and writes down each call (argv, stdin) in calls.jsonl. No key, no login and no network is ever near it.
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+stdin = "" if sys.stdin.isatty() else sys.stdin.read()
+open(os.path.join(here, "calls.jsonl"), "a").write(json.dumps({{"argv": args, "stdin": stdin}}) + "\n")
+mode = json.load(open(os.path.join(here, "mode.json")))
+keys_path = os.path.join(here, "keys.json")
+keys = json.load(open(keys_path)) if os.path.exists(keys_path) else []
+if "--set-key" in args:
+    route = args[args.index("--set-key") + 1]
+    if mode.get("keys_fail"):
+        print("bmeet-summarize: the key could not be saved in the Keychain", file=sys.stderr)
+        sys.exit(1)
+    json.dump(sorted(set(keys) | {{route}}), open(keys_path, "w"))
+    sys.exit(0)
+if "--remove-key" in args:
+    json.dump([k for k in keys if k != args[args.index("--remove-key") + 1]], open(keys_path, "w"))
+    sys.exit(0)
+if "--check" in args:
+    route = args[args.index("--route") + 1]
+    answer = dict(mode.get(route + ("-test" if "--test" in args else ""), mode[route]))
+    answer.setdefault("route", route)
+    if route in ("anthropic", "openai"):
+        answer["key"] = route in keys
+        if not answer["key"]:
+            answer.update(ready=False, detail="no key is saved")
+    print(json.dumps(answer))
+    sys.exit(0)
+sys.exit(2)
+'''
+
+CLAUDE_READY = {"ready": True, "program": "/opt/homebrew/bin/claude", "signed_in": True, "account": "anna@example.com (max)",
+                "key": None, "model": "default", "detail": "Ready"}
+
+
+class Summaries(Base):
+    """Settings → Summaries, worked as clicks do: the files it writes, what it says of each route
+    (from a stand-in bmeet-summarize), and what it never does in a check: run a summary, open
+    Terminal or a web page, keep a key anywhere but in the tool's hands."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.stand = Path(tempfile.mkdtemp(prefix="bm-"))   # (outside the settings folders: what a key could leak into)
+        self.addCleanup(shutil.rmtree, self.stand, True)
+        tool = self.stand / "fake-summarize"
+        tool.write_text(FAKE_SUMMARIZE.format(python=sys.executable))
+        tool.chmod(0o755)
+        self.f.env["BMEET_SUMMARIZE"] = str(tool)
+        self.mode()
+
+    def mode(self, **routes) -> None:
+        state = {"claude": CLAUDE_READY,
+                 "codex": dict(CLAUDE_READY, program="/opt/homebrew/bin/codex", account="Logged in using ChatGPT"),
+                 "anthropic": {"ready": True, "program": None, "signed_in": None, "account": None, "key": True,
+                               "model": "claude-opus-5-5", "detail": "Ready"},
+                 "openai": {"ready": True, "program": None, "signed_in": None, "account": None, "key": True,
+                            "model": "gpt-6.2-astra", "detail": "Ready"}}
+        state.update(routes)
+        (self.stand / "mode.json").write_text(json.dumps(state))
+
+    def calls(self) -> list[dict]:
+        try:
+            return [json.loads(x) for x in (self.stand / "calls.jsonl").read_text().splitlines()]
+        except OSError:
+            return []
+
+    def test_the_route_and_the_model_and_the_switch_write_their_files(self) -> None:
+        self.assertEqual(self.f.act("page:summaries")["summary"]["route"], "off")        # (the default: off)
+        self.assertIsNone(self.f.get("summary"))
+        self.f.act("summary:claude", "summary-model:sonnet", "summary-auto")
+        self.assertEqual((self.f.get("summary"), self.f.get("summary-model"), self.f.get("summary-auto")),
+                         ("claude", "sonnet", "off"))
+        self.f.act("summary-auto")
+        self.assertEqual(self.f.get("summary-auto"), "on")
+        out = self.f.act("summary:codex")
+        self.assertEqual((self.f.get("summary"), self.f.get("summary-model")), ("codex", ""))   # (a model is its route's)
+        self.assertEqual(out["summary"]["popup"][0], "Off")
+        self.assertEqual(len(out["summary"]["popup"]), 5)
+        self.f.act("summary:off")
+        self.assertEqual(self.f.get("summary"), "off")
+        self.assertEqual(self.f.run("--settings-act", "summary:nope", check=False).returncode, 2)
+
+    def test_the_page_follows_the_file(self) -> None:
+        self.f.set("summary", "openai")
+        self.f.set("summary-model", "some-model")
+        self.f.set("summary-auto", "off")
+        out = self.f.act("page:summaries")["summary"]
+        self.assertEqual((out["route"], out["model"], out["auto"]), ("openai", "some-model", False))
+        self.f.set("summary", "garbage")                                                  # (anything else counts as off)
+        self.assertEqual(self.f.act("page:summaries")["summary"]["route"], "off")
+
+    def test_the_status_of_a_program_found_missing_or_not_signed_in(self) -> None:
+        out = self.f.act("summary:claude")["summary"]
+        self.assertIn("Claude Code is installed: /opt/homebrew/bin/claude", out["status"])
+        self.assertIn("✓ Signed in as anna@example.com (max)", out["status"])
+        self.assertIn("Ready.", out["status"])
+        self.assertEqual((out["sign_in_shown"], out["get_shown"]), (False, False))
+        self.mode(claude={"ready": False, "program": "/usr/local/bin/claude", "signed_in": False, "account": None,
+                          "key": None, "model": "default", "detail": "Claude Code is not signed in"})
+        out = self.f.act("summary:claude")["summary"]
+        self.assertIn("Not signed in", out["status"])
+        self.assertNotIn("Ready.", out["status"])
+        self.assertEqual((out["sign_in_shown"], out["get_shown"]), (True, False))
+        self.mode(codex={"ready": False, "program": None, "signed_in": None, "account": None, "key": None,
+                         "model": "default", "detail": "Codex is not installed"})
+        out = self.f.act("summary:codex")["summary"]
+        self.assertEqual(out["status"], "Codex is not installed")
+        self.assertEqual((out["sign_in_shown"], out["get_shown"], out["get_title"]), (False, True, "Get Codex…"))
+        # (only the question was asked: nothing was sent)
+        asked = [c["argv"] for c in self.calls()]
+        self.assertTrue(asked and all(a[:3] == ["--check", "--json", "--localized"] and "--test" not in a for a in asked), asked)
+        self.assertIn(["--check", "--json", "--localized", "--route", "claude"], asked)
+
+    def test_the_status_in_russian(self) -> None:
+        out = self.f.act("summary:claude", "--lang", "ru")["summary"]
+        self.assertIn("Claude Code установлен: /opt/homebrew/bin/claude", out["status"])
+        self.assertIn("✓ Вход выполнен: anna@example.com (max)", out["status"])
+        self.assertIn("Готово к работе. Модель по умолчанию: собственная модель программы.", out["status"])
+
+    def test_sign_in_and_get_open_nothing_in_a_check(self) -> None:
+        self.mode(claude={"ready": False, "program": "/Users/x y/it's/claude", "signed_in": False, "account": None,
+                          "key": None, "model": "default", "detail": "not signed in"},
+                  codex={"ready": False, "program": "/opt/homebrew/bin/codex", "signed_in": False, "account": None,
+                         "key": None, "model": "default", "detail": "not signed in"})
+        out = self.f.act("summary:claude", "summary-sign-in", "summary:codex", "summary-sign-in")["summary"]
+        # (what Terminal would have run: the program's own sign-in, quoted for the shell)
+        self.assertEqual(out["sign_in"], ["'/Users/x y/it'\\''s/claude' auth login", "'/opt/homebrew/bin/codex' login"])
+        self.mode(claude={"ready": False, "program": None, "signed_in": None, "account": None, "key": None,
+                          "model": "default", "detail": "Claude Code is not installed"})
+        out = self.f.act("summary:claude", "summary-get")["summary"]
+        self.assertEqual(out["opened"], ["https://code.claude.com/docs/en/setup"])
+        self.assertEqual(list((self.f.root / "cache").glob("**/*.command")), [])           # (no Terminal script written)
+        self.assertEqual([c for c in self.calls() if c["argv"][0] != "--check"], [])        # (and nothing else ran)
+
+    def test_the_key_field_never_writes_a_file(self) -> None:
+        key = "sk-test-not-real-0002"
+        self.mode(anthropic={"ready": False, "program": None, "signed_in": None, "account": None, "key": False,
+                             "model": "claude-opus-5-5", "detail": "no key"})
+        out = self.f.act("summary:anthropic")["summary"]
+        self.assertEqual((out["key_shown"], out["key_placeholder"]), (True, "Paste your key"))
+        self.assertEqual(self.f.act("summary:claude")["summary"]["key_shown"], False)
+        out = self.f.act("summary:anthropic", f"summary-key:{key}")["summary"]
+        self.assertEqual(out["key_field"], "")                                              # (shown only as saved)
+        self.assertEqual(out["key_placeholder"], "Key saved")
+        self.assertIn("✓ A key is saved in your Keychain", out["status"])
+        (call,) = [c for c in self.calls() if "--set-key" in c["argv"]]
+        self.assertEqual(call["argv"][:2], ["--set-key", "anthropic"])
+        self.assertNotIn(key, " ".join(call["argv"]))                                       # (a command line is visible to all)
+        self.assertEqual(call["stdin"], key + "\n")
+        for path in self.f.root.rglob("*"):                                                 # (nowhere on disk but the tool's hands)
+            if path.is_file():
+                self.assertNotIn(key, path.read_text(errors="replace"), path)
+        self.assertEqual(self.f.get("summary"), "anthropic")
+        out = self.f.act("summary:anthropic", "summary-remove")["summary"]
+        self.assertEqual(out["key_placeholder"], "Paste your key")
+        self.assertIn(["--remove-key", "anthropic", "--localized"], [c["argv"] for c in self.calls()])
+        # a key the Keychain would not keep is said, in the field's place
+        (self.stand / "mode.json").write_text(json.dumps(json.loads((self.stand / "mode.json").read_text()) | {"keys_fail": True}))
+        out = self.f.act("summary:anthropic", f"summary-key:{key}")["summary"]
+        self.assertIn("✗ the key could not be saved in the Keychain", out["test"])
+        self.assertEqual(out["key_field"], "")
+
+    def test_test_connection_says_how_it_went(self) -> None:
+        self.mode(**{"claude-test": dict(CLAUDE_READY, detail="The connection works: Claude (Claude Code) answered")})
+        out = self.f.act("summary:claude", "summary-test")["summary"]
+        self.assertEqual(out["test"], "✓ The connection works: Claude (Claude Code) answered")
+        tests = [c["argv"] for c in self.calls() if "--test" in c["argv"]]
+        self.assertEqual(tests, [["--check", "--json", "--localized", "--route", "claude", "--test"]])
+        self.mode(**{"claude-test": dict(CLAUDE_READY, ready=False, detail="the usage limit of your plan is reached: try again later")})
+        out = self.f.act("summary:claude", "summary-test")["summary"]
+        self.assertEqual(out["test"], "✗ the usage limit of your plan is reached: try again later")
+        # (an off route has nothing to test)
+        self.assertEqual(self.f.act("summary:off", "summary-test")["summary"]["test"], "")
+
+    def test_a_tool_that_cannot_run_is_said_plainly(self) -> None:
+        self.f.env["BMEET_SUMMARIZE"] = str(self.stand / "missing")
+        out = self.f.act("summary:claude")["summary"]
+        self.assertEqual(out["status"], "BMeet could not run its summary tool: run the installer again")
+        self.assertEqual(self.f.get("summary"), "claude")
+
+    def test_without_a_stand_in_a_check_runs_nothing(self) -> None:
+        del self.f.env["BMEET_SUMMARIZE"]
+        out = self.f.act("summary:claude", "summary-test", "summary-key:sk-test-not-real-0003")["summary"]
+        self.assertIn("could not run its summary tool", out["status"])
+        self.assertEqual(self.calls(), [])
+
+    def test_bmeet_app_never_touches_the_keychain_itself(self) -> None:
+        # (the tool does, through `security`; a key that BMeet.app saved would be one other programs
+        # cannot read without a dialog)
+        for path in (MACOS / "Sources/BMeet").glob("*.swift"):
+            code = "\n".join(line for line in path.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("//"))
+            self.assertNotRegex(code, r"import Security|SecItem|SecKeychain|kSecClass", path.name)
 
 
 class Languages(Base):
@@ -869,7 +1066,7 @@ class ControlSocket(Base):
 
     def test_settings_opens_the_page(self) -> None:
         for page, shown in (("languages", "languages"), ("about", "about"), ("nope", "general"), (None, "general"),
-                            ("shortcuts", "shortcuts")):
+                            ("shortcuts", "shortcuts"), ("summaries", "summaries")):
             answer, line = self.send({"op": "settings"} | ({"page": page} if page else {}))
             with self.subTest(page=page):
                 self.assertEqual(answer, {"ok": True})

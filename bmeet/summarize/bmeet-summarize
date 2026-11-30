@@ -743,7 +743,7 @@ def main(argv: list[str]) -> int:
         print(f"{PROG}: summary by {made} written to {path}")
         return 0
     except Fail as fail:
-        print(f"{PROG}: {fail.english()}", file=sys.stderr)
+        print(f"{PROG}: {fail.localized() if LOCALIZED else fail.english()}", file=sys.stderr)
         return 1
 
 

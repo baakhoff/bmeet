@@ -9,8 +9,7 @@
 //
 // While you speak, a small panel at the bottom of the screen shows the words (underlined while
 // they may still change); it never takes the keyboard focus, so the text goes where you were
-// typing. Where the island around the camera shows (Island.swift), it shows them instead, and the
-// panel stays hidden. When you stop, the text is pasted there (the clipboard, then ⌘V; your clipboard is
+// typing. When you stop, the text is pasted there (the clipboard, then ⌘V; your clipboard is
 // put back once the app has read it), or only copied with the clipboard shortcut. Pasting needs
 // the Accessibility permission for BMeet: without it the text stays on the clipboard.
 
@@ -28,11 +27,6 @@ final class Dictation {
     var onChange: (State) -> Void = { _ in }
     var notify: (String, String) -> Void = { _, _ in }
 
-    /// The island shows the words now, not the panel (AppDelegate: the island shows on this Mac).
-    var useIsland: () -> Bool = { false }
-    /// The words changed (the island shows them).
-    var onWords: () -> Void = {}
-
     private var engine: Process?
     private var input: FileHandle?
     private var generation = 0      // which engine's output counts (a new engine: not the last one's)
@@ -45,11 +39,10 @@ final class Dictation {
     private var idleTimer: Timer?
     private var maxTimer: Timer?
     private let panel = DictationPanel()
-    /// The words so far: final, and the draft after them that may still change.
-    private(set) var final = ""
-    private(set) var draft = ""
+    private var final = ""
+    private var draft = ""
     /// This dictation's own language: what Settings said when it started, and for "auto" ("AUTO"
-    /// shows) the one the engine picked as soon as it said so. The panel and the island read this.
+    /// shows) the one the engine picked as soon as it said so. The panel shows it.
     private(set) var language = Settings.language
     /// The language of your last dictation that was sure (a language you chose, or one the engine was
     /// sure of), for the engine to take when it is not sure (kept while BMeet.app runs).
@@ -60,24 +53,11 @@ final class Dictation {
     /// How often the panel was shown (or would have been, in a check).
     var panelShown: Int { panel.shown }
 
+    /// The panel's first line, e.g. "LISTENING…  ·  AUTO" (a check).
+    var panelStatus: String { panel.statusText }
+
     /// The engine runs (a check).
     var hasEngine: Bool { engine?.isRunning == true }
-
-    /// The words where they go now: the island, or the panel at the bottom of the screen.
-    private func display() {
-        if useIsland() {
-            panel.hide()
-        } else {
-            panel.show(final: final, draft: draft, listening: state == .recording, live: Settings.liveText, language: language)
-        }
-        onWords()
-    }
-
-    /// The island came or went (its switch, the screens): the words move to where they go now.
-    func redisplay() {
-        guard state != .idle else { return }
-        display()
-    }
 
     private func writeState() {
         Paths.write(state.rawValue, to: Paths.runtime.appendingPathComponent("state"))
@@ -133,7 +113,7 @@ final class Dictation {
         }
         send(["start": start])
         state = .recording
-        display()
+        panel.show(final: "", draft: "", listening: true, live: Settings.liveText, language: language)
         idleTimer?.invalidate()
         maxTimer?.invalidate()
         maxTimer = Timer.scheduledTimer(withTimeInterval: MAX_DICTATION, repeats: false) { [weak self] _ in self?.stop() }
@@ -145,7 +125,7 @@ final class Dictation {
         maxTimer?.invalidate()
         send(["stop": [:]])
         state = .transcribing
-        display()
+        panel.show(final: final, draft: draft, listening: false, live: Settings.liveText, language: language)
     }
 
     func cancel() {
@@ -282,13 +262,17 @@ final class Dictation {
         } else if let picked = ev["language"] as? String, ev["detected"] != nil {
             language = picked
             if ev["sure"] as? Bool == true { Dictation.lastLanguage = picked }
-            if state != .idle { display() }
+            if state != .idle {
+                panel.show(final: final, draft: draft, listening: state == .recording, live: Settings.liveText, language: language)
+            }
         } else if ev["cancelled"] != nil {
             finish()
         } else if let f = ev["final"] as? String {
             final = f
             draft = ev["draft"] as? String ?? ""
-            if state != .idle { display() }
+            if state != .idle {
+                panel.show(final: final, draft: draft, listening: state == .recording, live: Settings.liveText, language: language)
+            }
         }
     }
 
@@ -424,9 +408,8 @@ final class PasteText: NSObject, NSPasteboardItemDataProvider {
     }
 }
 
-/// The panel at the bottom of the screen: the words as you say them, where the island around the
-/// camera does not show. It floats over every app and desktop (full-screen ones too), ignores the
-/// mouse and never becomes the key window.
+/// The panel at the bottom of the screen: the words as you say them. It floats over every app
+/// and desktop (full-screen ones too), ignores the mouse and never becomes the key window.
 final class DictationPanel {
     private var window: NSPanel?
     private let label = NSTextField(labelWithString: "")
@@ -484,14 +467,17 @@ final class DictationPanel {
     /// A check never shows it: it only counts how often it would have been shown.
     static var offScreen = false
     private(set) var shown = 0
+    /// The panel's first line as it was last set (a check reads it; in a check the panel is never made).
+    private(set) var statusText = ""
 
     func show(final: String, draft: String, listening: Bool, live: Bool, language: String) {
         shown += 1
+        let text = listening ? L("Listening…") : L("Transcribing…")
+        statusText = text.uppercased(with: Interface.locale) + "  ·  " + Interface.shortLanguage(language)
         if DictationPanel.offScreen { return }
         let panel = window ?? make()
         window = panel
-        let text = listening ? L("Listening…") : L("Transcribing…")
-        status.stringValue = text.uppercased(with: Interface.locale) + "  ·  " + Interface.shortLanguage(language)
+        status.stringValue = statusText
         dot.layer?.backgroundColor = (listening ? NSColor.systemRed : NSColor.systemOrange).cgColor
         // (a slow pulse while it listens, as macOS's own recording indicators do)
         if listening, dot.layer?.animation(forKey: "pulse") == nil {

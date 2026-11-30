@@ -894,11 +894,14 @@ class ControlSocket(Base):
     def test_an_automatic_dictation_asks_for_your_languages_and_shows_the_language_it_picked(self) -> None:
         self.f.set("languages", "en ru")
         self.f.set("language", "auto")
-        self.assertEqual(self.send({"op": "dictate"})[0], {"ok": True})
+        answer, line = self.send({"op": "dictate"})
+        self.assertEqual(answer, {"ok": True})
+        self.assertEqual(line["panel_status"], "LISTENING…  ·  AUTO")   # (the panel's first line, before a language is decided)
         self.assertTrue(self.wait_for(lambda: len(self.starts()) == 1))
         self.assertEqual(self.starts()[0], {"language": "auto", "languages": ["en", "ru"]})   # (no last dictation yet)
-        # the panel and the island read the language the engine picked
+        # the panel reads the language the engine picked
         self.assertTrue(self.wait_for(lambda: self.send({"op": "status"})[1]["dictation_language"] == "ru"))
+        self.assertEqual(self.send({"op": "status"})[1]["panel_status"], "LISTENING…  ·  RU")
         self.send({"op": "dictate"})    # (stop)
         self.assertTrue(self.wait_for(lambda: self.send({"op": "status"})[1]["dictation"] == "idle"))
         # the next one has that language to fall back on, and starts as "auto" again
@@ -913,6 +916,7 @@ class ControlSocket(Base):
         self.assertTrue(self.wait_for(lambda: len(self.starts()) == 3))
         self.assertEqual(self.starts()[2], {"language": "en"})
         self.assertEqual(self.send({"op": "status"})[1]["dictation_language"], "en")
+        self.assertEqual(self.send({"op": "status"})[1]["panel_status"], "LISTENING…  ·  EN")
         self.send({"op": "cancel"})
 
     def test_turning_dictation_off_ends_one_that_runs(self) -> None:

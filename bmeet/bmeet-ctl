@@ -39,7 +39,8 @@ $XDG_RUNTIME_DIR/bmeet/meeting-audio/*/{speaker-pass,live.md},
 ~/.config/voxtype/config.toml, ~/.config/bmeet/languages (the languages
 `lang toggle` cycles through, e.g. "en de"; on a Mac with two or more, "auto" comes first), the feature switches and interface-language in
 ~/.config/bmeet, ~/.local/share/voxtype/meetings/index.db,
-~/Documents/Meetings/*.md, ~/.local/share/npu-transcribe/history.jsonl.
+~/Documents/Meetings/*.md, ~/.local/share/npu-transcribe/history.jsonl,
+~/.local/share/bmeet/meeting-titles.json (the titles you gave your meetings).
 Actions that can take long (meeting stop waits for the last chunk) run detached.
 
 Updates: each system has its own releases on GitHub (tags vX.Y.Z for Linux, macos-vX.Y.Z for
@@ -63,6 +64,7 @@ $XDG_RUNTIME_DIR/bmeet (your temp folder; see macos/bmeetmac.py), the meetings f
 ~/.config/bmeet/language, and sends its actions to BMeet.app. It runs on BMeet's venv Python there.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -71,6 +73,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from pathlib import Path
@@ -101,6 +104,9 @@ LANGUAGES_FILE = XDG_CONFIG / "bmeet/languages"
 LANG_CODE = re.compile(r"^[a-z]{2,3}$")  # Whisper language codes ("en", "haw", ...)
 MEETING_DB = Path(os.environ.get("BMEET_MEETING_DB")
                   or HOME / (".local/share/bmeet/meetings/index.db" if MAC else ".local/share/voxtype/meetings/index.db"))
+# The titles you gave your meetings (the window's Rename…): {meeting id: title}, BMeet's own record,
+# as neither voxtype's index (Linux) nor the meeting folders' names are ours to change.
+TITLES_FILE = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "bmeet/meeting-titles.json"
 MAC_LANGUAGE = XDG_CONFIG / "bmeet/language"   # macOS: the dictation language (voxtype's config on Linux)
 MEETING = Path(__file__).resolve().parents[1] / "macos/bmeet-meeting"   # macOS: the meeting runner
 MEETING_MD_DIR = Path(os.environ.get("VOXTYPE_MEETING_DIR", HOME / "Documents/Meetings"))
@@ -296,6 +302,54 @@ def db() -> sqlite3.Connection | None:
     return con
 
 
+def meeting_titles() -> dict[str, str]:
+    """{meeting id: the title you gave it} (missing or unreadable file: none)."""
+    try:
+        data = json.loads(TITLES_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    titles = data.get("titles") if isinstance(data, dict) else None
+    if not isinstance(titles, dict):
+        return {}
+    return {str(k): v for k, v in titles.items() if isinstance(v, str) and v.strip()}
+
+
+def save_meeting_titles(titles: dict[str, str]) -> None:
+    """Replace the record, atomically (a temporary file next to it, then a rename). A record that
+    cannot be read is kept next to it as .bad, not silently written over."""
+    TITLES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        json.loads(TITLES_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        with contextlib.suppress(OSError):
+            shutil.copyfile(TITLES_FILE, TITLES_FILE.with_name(TITLES_FILE.name + ".bad"))
+    fd, tmp = tempfile.mkstemp(prefix=f".{TITLES_FILE.name}.", dir=TITLES_FILE.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "titles": titles}, f, ensure_ascii=False, indent=1, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, TITLES_FILE)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def set_meeting_title(meeting_id: str, title: str | None) -> None:
+    """Keep `title` for the meeting; None: forget it (the index's title is shown again)."""
+    titles = meeting_titles()
+    if title is None:
+        if meeting_id not in titles:
+            return
+        del titles[meeting_id]
+    else:
+        titles[meeting_id] = title
+    save_meeting_titles(titles)
+
+
 def meeting_md(started_at: int, title: str = "") -> str | None:
     """The Markdown copy of one meeting (pair_mds)."""
     return pair_mds([(None, started_at, title)]).get(None)
@@ -442,9 +496,11 @@ def recent(limit: int) -> list[dict]:
                              f"AND id NOT IN ({','.join('?' * len(rows))})",
                              [rows[-1]["started_at"] - 120] + [r["id"] for r in rows]).fetchall() if rows else []
         con.close()
-        paths = pair_mds([(r["id"], r["started_at"], r["title"] or "", r["ended_at"]) for r in rows + before])
+        given = meeting_titles()
+        paths = pair_mds([(r["id"], r["started_at"], given.get(r["id"]) or r["title"] or "", r["ended_at"])
+                          for r in rows + before])
         for r in rows:
-            items.append({"kind": "meeting", "id": r["id"], "title": r["title"] or "Meeting",
+            items.append({"kind": "meeting", "id": r["id"], "title": given.get(r["id"]) or r["title"] or "Meeting",
                           "time": r["started_at"], "duration": r["duration_secs"],
                           "status": r["status"], "path": paths.get(r["id"])})
     try:
@@ -625,7 +681,8 @@ def transcript_file(target: str) -> Path | None:
         return None
     if saved and saved[0] and Path(saved[0]).is_file():
         return Path(saved[0])
-    found = pair_mds([(row["id"], row["started_at"], row["title"] or "", row["ended_at"])]).get(row["id"])
+    title = meeting_titles().get(row["id"]) or row["title"] or ""
+    found = pair_mds([(row["id"], row["started_at"], title, row["ended_at"])]).get(row["id"])
     return Path(found) if found else None
 
 

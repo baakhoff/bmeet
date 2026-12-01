@@ -2458,6 +2458,435 @@ class F_EngineTests(unittest.TestCase):
 
 # ============================================================================ features, bmeet-ctl
 
+class G0_RenameTests(unittest.TestCase):
+    """Rename… in the meetings page (#33): the title you give is BMeet's own record (bmeet-ctl's
+    TITLES_FILE) and the first line of the meeting's Markdown copy; the rest of the file is kept
+    byte for byte; every meeting still finds its own file. Each test has an index, a Meetings
+    folder and a record of its own, in the work folder."""
+
+    def setUp(self):
+        self.dir = WORK / ("rename-" + self.id().split(".")[-1])
+        shutil.rmtree(self.dir, ignore_errors=True)
+        self.md = self.dir / "Meetings"
+        self.md.mkdir(parents=True)
+        self.db = self.dir / "index.db"
+        con = sqlite3.connect(self.db)
+        con.executescript(MEETINGS_SCHEMA)
+        con.close()
+        self.record = self.dir / "data/meeting-titles.json"
+        self.stack = contextlib.ExitStack()
+        for obj, name, value in ((vn, "MEETING_DB", self.db), (vn, "MEETING_MD_DIR", self.md),
+                                 (vn.ctl, "MEETING_DB", self.db), (vn.ctl, "MEETING_MD_DIR", self.md),
+                                 (vn.ctl, "FILE_HISTORY", self.dir / "none.jsonl"),
+                                 (vn.ctl, "TITLES_FILE", self.record)):
+            self.stack.enter_context(mock.patch.object(obj, name, value))
+        self.win = new_window()
+        self.errors, self.messages = [], []
+        self.win.error_box = lambda title, text: self.errors.append((title, text))
+        self.win.message = lambda text, *a: self.messages.append(text)
+        self.page = self.win.meetings_page
+        self.asked: list[str] = []
+
+    def tearDown(self):
+        close_window(self.win)
+        self.stack.close()
+
+    def add(self, mid, title, started, name=None, text=None, ended=True):
+        con = sqlite3.connect(self.db)
+        con.execute("INSERT INTO meetings (id, title, started_at, ended_at, duration_secs, status) "
+                    "VALUES (?,?,?,?,?,?)", (mid, title, started, started + 60 if ended else None,
+                                             60 if ended else None, "completed" if ended else "active"))
+        con.commit()
+        con.close()
+        if name is not None:
+            path = self.md / name
+            path.write_bytes(text if isinstance(text, bytes) else (text if text is not None else f"# {title}\n\ntext\n").encode())
+            return path
+        return None
+
+    def pick(self, mid):
+        self.page.reload()
+        self.assertTrue(self.page.select_key(mid), mid)
+        app.processEvents()
+        return self.page.meetings[mid]
+
+    def rename(self, mid, title):
+        """Rename… with `title` typed in the dialog."""
+        self.pick(mid)
+        self.page.ask_title = lambda m: self.asked.append(m.title) or title
+        self.errors.clear()
+        self.page.act_rename.trigger()
+        app.processEvents()
+
+    def test_rename_shows_everywhere_and_lasts(self):
+        t = epoch(2026, 11, 30, 14, 37, 5)
+        path = self.add("a", "Meeting 2026-11-30 14:37", t, f"{minute_stamp(t)}-meeting.md")
+        other = self.add("b", "Weekly sync", t + 7200, f"{minute_stamp(t + 7200)}-meeting.md")
+        before_other = other.read_bytes()
+        self.assertTrue(self.pick("a").title.startswith("Meeting"))
+        self.assertTrue(self.page.act_rename.isEnabled())
+        self.rename("a", "  Budget   review\t ")
+        self.assertEqual(self.errors, [])
+        self.assertEqual(self.asked, ["Meeting 2026-11-30 14:37"])          # (the dialog was given the old one)
+        self.assertEqual(self.messages[-1], "Renamed to “Budget review”")
+        self.assertEqual(path.read_text(), "# Budget review\n\ntext\n")
+        self.assertEqual(other.read_bytes(), before_other)                   # (another meeting: untouched)
+        self.assertEqual(self.page.meetings["a"].title, "Budget review")
+        self.assertEqual(self.page.item_for("a").text(0), "Budget review")   # the list
+        self.assertEqual(self.page.title.text(), "Budget review")            # the header
+        self.assertEqual(self.page.meetings["a"].md_path, str(path))
+        self.assertEqual(json.loads(self.record.read_text())["titles"], {"a": "Budget review"})
+        self.page.set_filter(vn.search_terms("budget"))                      # search finds it by its new title
+        self.assertFalse(self.page.item_for("a").isHidden())
+        self.assertTrue(self.page.item_for("b").isHidden())
+        self.page.set_filter([])
+        # a window that is opened again, and bmeet-ctl's list
+        close_window(self.win)
+        self.win = new_window()
+        self.assertEqual(self.win.meetings_page.meetings["a"].title, "Budget review")
+        self.assertEqual([i["title"] for i in vn.ctl.recent(5)], ["Weekly sync", "Budget review"])
+        # the export's suggested file name and the delete prompt come from the title
+        self.assertEqual(vn.safe_filename(self.win.meetings_page.meetings["a"].title), "Budget review")
+        self.assertEqual(self.win.meetings_page.meetings["a"].md_path, str(path))
+
+    def test_only_the_title_line_changes(self):
+        """Meeting Info, Summary, speakers, text and line endings stay byte for byte, in the
+        copy and in its -speakers.md twin."""
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        body = ("\r\n\r\n## Meeting Info\r\n\r\n- **Date:** 2026-11-30\r\n\r\n## Summary\r\n\r\n#### Overview\r\n"
+                "Ünï – “quoted”.\r\n\r\n## Transcript\r\n\r\n### You\r\n\r\n[00:01] Hello\r\n\r\n### Person 1\r\n\r\nHi")
+        old = "Meeting 2026-11-30 09:00"
+        main = self.add("a", old, t, f"{minute_stamp(t)}-meeting.md", f"# {old}".encode() + body.encode())
+        twin = self.md / f"{minute_stamp(t)}-meeting-speakers.md"
+        twin.write_bytes(f"# {old}\n".encode() + b"### You\n\nno trailing newline")
+        os.chmod(main, 0o640)
+        self.rename("a", "Planning – Q1 “kick-off”")
+        self.assertEqual(self.errors, [])
+        self.assertEqual(main.read_bytes(), "# Planning – Q1 “kick-off”".encode() + body.encode())
+        self.assertEqual(twin.read_bytes(),
+                         "# Planning – Q1 “kick-off”\n".encode() + b"### You\n\nno trailing newline")
+        self.assertEqual(os.stat(main).st_mode & 0o777, 0o640)
+        self.assertEqual([p.name for p in self.md.iterdir() if p.name.startswith(".")], [])   # (no temp files)
+        # a CRLF title line keeps its CR
+        self.assertEqual(vn.retitle_bytes(b"# Old\r\nrest\r\n", "New"), b"# New\r\nrest\r\n")
+        self.assertEqual(vn.retitle_bytes(b"# Old", "New"), b"# New")
+        self.assertIsNone(vn.retitle_bytes(b"No title line\n# Late\n", "New"))
+        self.assertIsNone(vn.retitle_bytes(b"#Old\n", "New"))
+
+    def test_a_file_without_a_title_line_is_left_alone(self):
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        path = self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md", b"no heading\n\ntext\n")
+        self.rename("a", "New")
+        self.assertEqual(self.errors, [])
+        self.assertEqual(path.read_bytes(), b"no heading\n\ntext\n")
+        self.assertEqual(self.page.meetings["a"].title, "New")
+        self.assertEqual(self.page.meetings["a"].md_path, str(path))
+
+    def test_refused_and_no_ops(self):
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        path = self.add("a", "Old title", t, f"{minute_stamp(t)}-meeting.md")
+        before = path.read_bytes()
+        for bad in ("", "   ", " \t\n ", "\r\n"):
+            self.rename("a", bad)
+            self.assertEqual(self.errors, [("Could not rename the meeting", "A meeting needs a title.")], repr(bad))
+        self.rename("a", "x" * (vn.TITLE_MAX + 1))
+        self.assertEqual(self.errors[0][0], "Could not rename the meeting")
+        self.assertIn("too long", self.errors[0][1])
+        self.messages.clear()
+        self.rename("a", "Old title")                                       # the same: nothing happens
+        self.rename("a", "  Old   title ")                                  # ... also once tidied
+        self.assertEqual((self.errors, self.messages), ([], []))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(self.record.exists())
+        self.pick("a")
+        self.page.ask_title = lambda m: None                                # cancelled
+        self.page.act_rename.trigger()
+        self.assertEqual((self.errors, self.messages, path.read_bytes()), ([], [], before))
+        self.assertFalse(self.record.exists())
+        # a line break or a tab cannot get into the title line
+        self.rename("a", "Two\nlines\tand\r\nmore\x00\u2028")
+        self.assertEqual(path.read_text(), "# Two lines and more\n\ntext\n")
+        self.assertEqual(self.page.meetings["a"].title, "Two lines and more")
+        self.assertEqual(vn.clean_title("a" * 5 + "\x1b[0m\x85b"), "aaaaa [0m b")
+        dlg = vn.RenameMeetingDialog(self.win, "Old title")                 # the dialog: prefilled, selected
+        self.assertEqual((dlg.edit.text(), dlg.edit.selectedText()), ("Old title", "Old title"))
+        ok = dlg.buttons.button(vn.QDialogButtonBox.StandardButton.Ok)
+        dlg.edit.setText("  ")
+        self.assertFalse(ok.isEnabled())
+        dlg.edit.setText("x" * 500)
+        self.assertEqual(len(dlg.edit.text()), vn.TITLE_MAX)
+        self.assertTrue(ok.isEnabled())
+
+    def test_a_file_that_changed_meanwhile_is_not_touched(self):
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        path = self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md")
+        twin = self.md / f"{minute_stamp(t)}-meeting-speakers.md"
+        twin.write_text("# Old\n\nspeakers\n")
+        self.pick("a")
+        edited = b"# Old\n\ntext, edited while the dialog was open\n"
+
+        def ask(m):
+            path.write_bytes(edited)
+            return "New"
+        self.page.ask_title = ask
+        self.page.act_rename.trigger()
+        self.assertEqual(len(self.errors), 1)
+        self.assertEqual(self.errors[0][0], "Could not rename the meeting")
+        self.assertIn("changed while you were renaming. Nothing was changed.", self.errors[0][1])
+        self.assertEqual(path.read_bytes(), edited)
+        self.assertEqual(twin.read_text(), "# Old\n\nspeakers\n")           # (nor the twin)
+        self.assertFalse(self.record.exists())
+        self.assertEqual(self.page.meetings["a"].title, "Old")
+        # the twin that changed instead
+        path.write_bytes(b"# Old\n\ntext\n")
+        self.pick("a")
+        self.errors.clear()
+
+        def ask_twin(m):
+            twin.write_text("# Old\n\nspeakers, edited\n")
+            return "New"
+        self.page.ask_title = ask_twin
+        self.page.act_rename.trigger()
+        self.assertEqual(len(self.errors), 1)
+        self.assertEqual((path.read_bytes(), self.record.exists()), (b"# Old\n\ntext\n", False))
+
+    def test_a_failed_write_puts_everything_back(self):
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        path = self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md")
+        twin = self.md / f"{minute_stamp(t)}-meeting-speakers.md"
+        twin.write_text("# Old\n\nspeakers\n")
+        self.add("b", "Other", t + 3600)
+        vn.ctl.set_meeting_title("b", "Other, renamed")
+        real = vn.write_bytes_atomic
+
+        def fail_on_twin(p, data):
+            if p == twin:
+                raise OSError("disk full")
+            real(p, data)
+        with mock.patch.object(vn, "write_bytes_atomic", fail_on_twin):
+            self.rename("a", "New")
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("disk full", self.errors[0][1])
+        self.assertEqual((path.read_text(), twin.read_text()), ("# Old\n\ntext\n", "# Old\n\nspeakers\n"))
+        self.assertEqual(vn.ctl.meeting_titles(), {"b": "Other, renamed"})      # (the record as before)
+        self.assertEqual(self.page.meetings["a"].title, "Old")
+        # a record that cannot be saved: the files stay as they were
+        with mock.patch.object(vn.ctl, "save_meeting_titles", side_effect=OSError("read-only")):
+            self.rename("a", "New")
+        self.assertIn("The new title could not be saved: read-only", self.errors[0][1])
+        self.assertEqual((path.read_text(), twin.read_text()), ("# Old\n\ntext\n", "# Old\n\nspeakers\n"))
+
+    def test_two_meetings_of_one_minute_keep_their_own_files(self):
+        """The 2026-10-15 case: matching goes by the file's title when a minute has two files, so
+        the record and the file must agree, in the window and in bmeet-ctl."""
+        t0 = epoch(2026, 10, 15, 11, 35, 27)
+        stamp = minute_stamp(t0)
+        first, second = "Meeting 2026-10-15 11:35", "In-person meeting 2026-10-15 11:35"
+        short = self.add("a", first, t0, f"{stamp}-meeting.md", f"# {first}\n\nfirst\n")
+        room = self.add("b", second, t0 + 12, f"{stamp}-meeting-{t0 + 72}.md", f"# {second}\n\nsecond\n")
+
+        def check(a_title, b_title, a_file, b_file):
+            self.page.reload()
+            by = self.page.meetings
+            self.assertEqual((by["a"].title, by["b"].title), (a_title, b_title))
+            self.assertEqual((by["a"].md_path, by["b"].md_path), (str(a_file), str(b_file)))
+            got = vn.ctl.pair_mds([("a", t0, a_title, t0 + 60), ("b", t0 + 12, b_title, t0 + 72)])
+            self.assertEqual((got["a"], got["b"]), (str(a_file), str(b_file)))
+            items = {i["id"]: i for i in vn.ctl.recent(5)}
+            self.assertEqual((items["a"]["path"], items["b"]["path"]), (str(a_file), str(b_file)))
+            self.assertEqual((items["a"]["title"], items["b"]["title"]), (a_title, b_title))
+        check(first, second, short, room)
+        self.rename("a", "Budget")
+        self.assertEqual(self.errors, [])
+        check("Budget", second, short, room)
+        self.rename("b", "Retro")
+        check("Budget", "Retro", short, room)
+        self.rename("b", "Budget")                       # one title for both: written order decides
+        check("Budget", "Budget", short, room)
+        self.rename("a", first)                          # back to the first one's own title
+        check(first, "Budget", short, room)
+        self.assertEqual((short.read_text(), room.read_text()),
+                         (f"# {first}\n\nfirst\n", "# Budget\n\nsecond\n"))
+
+    def test_the_title_in_the_file_decides_when_the_order_does_not(self):
+        """Files written in the other order than the meetings (2026-10-15: "Meeting" is the later
+        one's file): only the file's title says whose it is, so a rename must change both."""
+        t0 = epoch(2026, 10, 15, 11, 35, 27)
+        stamp = minute_stamp(t0)
+        first, second = "Meeting 2026-10-15 11:35", "In-person meeting 2026-10-15 11:35"
+        early = self.add("a", first, t0, f"{stamp}-meeting.md", f"# {second}\n")      # (a's copy is the room one)
+        late = self.add("b", second, t0 + 12, f"{stamp}-meeting-{t0 + 72}.md", f"# {first}\n")
+        self.page.reload()
+        self.assertEqual((self.page.meetings["a"].md_path, self.page.meetings["b"].md_path), (str(late), str(early)))
+        self.rename("a", "Alpha")
+        self.rename("b", "Beta")
+        self.assertEqual((late.read_text(), early.read_text()), ("# Alpha\n", "# Beta\n"))
+        self.page.reload()
+        self.assertEqual((self.page.meetings["a"].md_path, self.page.meetings["b"].md_path), (str(late), str(early)))
+        got = vn.ctl.pair_mds([("a", t0, "Alpha", t0 + 60), ("b", t0 + 12, "Beta", t0 + 72)])
+        self.assertEqual((got["a"], got["b"]), (str(late), str(early)))
+
+    def test_the_other_file_shapes_match_after_a_rename(self):
+        """A -meeting-EPOCH.md copy with a neighbouring minute, and a -speakers.md alone."""
+        t0 = epoch(2026, 10, 13, 15, 33, 0)
+        epoch_md = self.add("a", "Old A", t0, f"{minute_stamp(t0 - 5)}-meeting-{t0 + 600}.md", "# Old A\n\nx\n")
+        alone = self.add("b", "Old B", t0 + 7200, f"{minute_stamp(t0 + 7200)}-meeting-speakers.md", "# Old B\n\ny\n")
+        for mid, title, path in (("a", "New A", epoch_md), ("b", "New B", alone)):
+            self.rename(mid, title)
+            self.assertEqual(self.errors, [])
+            self.assertEqual(path.read_text().splitlines()[0], f"# {title}")
+            self.assertEqual(self.page.meetings[mid].md_path, str(path))
+            self.assertEqual(vn.ctl.pair_mds([(mid, self.page.meetings[mid].started_at, title, None)])[mid], str(path))
+        # a later meeting of the same minute must not take a renamed one's file
+        self.add("c", "Meeting 2026-10-13 15:33", t0 + 20, f"{minute_stamp(t0 - 5)}-meeting-{t0 + 900}.md",
+                 "# Meeting 2026-10-13 15:33\n")
+        self.page.reload()
+        by = self.page.meetings
+        self.assertEqual((by["a"].md_path, by["c"].md_path),
+                         (str(epoch_md), str(self.md / f"{minute_stamp(t0 - 5)}-meeting-{t0 + 900}.md")))
+
+    def test_not_while_recording_or_while_the_speakers_are_told_apart(self):
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        path = self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md")
+        self.add("live", "Live one", t + 3600, ended=False)
+        act = self.page.act_rename
+        self.pick("a")
+        self.assertTrue(act.isEnabled())
+        self.assertEqual(vn.tr("Rename…"), "Rename…")
+        self.page.set_live("live", "recording", 5.0)
+        self.pick("live")
+        self.assertFalse(act.isEnabled())
+        self.assertEqual(act.toolTip(), "Stop the meeting before renaming it")
+        self.page.rename()                                                   # (the shortcut is not blocked by that)
+        self.assertEqual((self.errors, self.messages), ([], []))
+        self.page.set_live(None, "idle", None)
+        # the speaker pass is running on it: its marker names the file it will replace
+        self.pick("a")
+        self.page.set_speakers_pending({str(path)})
+        self.assertFalse(act.isEnabled())
+        self.assertEqual(act.toolTip(), "Wait until the speakers are told apart")
+        self.page.ask_title = lambda m: self.fail("no dialog while the pass runs")
+        self.page.rename()
+        self.assertEqual(path.read_text(), "# Old\n\ntext\n")
+        self.assertFalse(self.record.exists())
+        self.page.set_speakers_pending(set())                                # the pass is over
+        self.assertTrue(act.isEnabled())
+        self.assertEqual(act.toolTip(), "Change this meeting's title; the files keep their names")
+        # the pass starts while the dialog is open: refused, nothing changes
+        self.pick("a")
+
+        def ask(m):
+            self.page.set_speakers_pending({str(path)})
+            return "New"
+        self.page.ask_title = ask
+        self.page.act_rename.trigger()
+        self.assertEqual(self.errors, [("Could not rename the meeting", "Wait until the speakers are told apart")])
+        self.assertEqual(path.read_text(), "# Old\n\ntext\n")
+        self.assertFalse(self.record.exists())
+        # while a summary is being made for it
+        self.page.set_speakers_pending(set())
+        self.page.summarising.add(str(path))
+        self.page.update_rename_action(self.page.meetings["a"])
+        self.assertFalse(act.isEnabled())
+        self.assertEqual(act.toolTip(), "Summarising…")
+        self.page.summarising.clear()
+        self.page.update_rename_action(self.page.meetings["a"])
+        self.assertTrue(act.isEnabled())
+
+    def test_a_pass_that_ends_after_the_rename_keeps_the_new_title(self):
+        """The window refuses a rename while the speaker pass runs (test_not_while_recording_...), so
+        the pass never finds a title it did not start with. Should an old title still be written
+        by one that finishes later (as X-speakers.md, the way npu-transcribe writes a file that
+        changed meanwhile), the renamed copy stays the meeting's and keeps its title."""
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        stamp = minute_stamp(t)
+        path = self.add("a", "Old", t, f"{stamp}-meeting.md")
+        self.rename("a", "New")
+        self.assertEqual(self.errors, [])
+        # a late pass writes X-speakers.md (as npu-transcribe does for a file that changed meanwhile),
+        # even with the old title in it: the renamed copy stays the meeting's, with its title
+        twin = self.md / f"{stamp}-meeting-speakers.md"
+        twin.write_text("# Old\n\n### You\n\nhello\n")
+        self.page.reload()
+        self.assertEqual((self.page.meetings["a"].md_path, self.page.meetings["a"].title), (str(path), "New"))
+        self.assertEqual(path.read_text(), "# New\n\ntext\n")
+        # renamed again with the twin there: both lines change, as the twin is part of the copy
+        self.rename("a", "Newer")
+        self.assertEqual((path.read_text().splitlines()[0], twin.read_text().splitlines()[0]),
+                         ("# Newer", "# Newer"))
+
+    def test_summarise_keeps_the_title(self):
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        path = self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md",
+                        "# Old\r\n\r\n## Meeting Info\r\n\r\n- x\r\n\r\n## Transcript\r\n\r\n[00:01] Hello\r\n")
+        self.rename("a", "Renamed")
+        loader = importlib.machinery.SourceFileLoader("bmeet_summarize_for_rename", str(SUMMARIZE))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[loader.name] = mod
+        loader.exec_module(mod)
+        with mock.patch.object(mod, "ask", return_value="#### Overview\nA short talk."):
+            for _ in range(2):                                              # Summarise, then Summarise Again
+                mod.summarize(path, "claude", "")
+                data = path.read_bytes()
+                self.assertTrue(data.startswith(b"# Renamed\r\n\r\n## Meeting Info"), data[:40])
+                self.assertIn(b"## Summary", data)
+                self.page.reload()
+                self.assertEqual((self.page.meetings["a"].title, self.page.meetings["a"].md_path),
+                                 ("Renamed", str(path)))
+
+    def test_delete_drops_the_record(self):
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md")
+        self.add("b", "Other", t + 3600, f"{minute_stamp(t + 3600)}-meeting.md")
+        self.rename("a", "New A")
+        self.rename("b", "New B")
+        self.assertEqual(vn.ctl.meeting_titles(), {"a": "New A", "b": "New B"})
+        self.pick("a")
+        self.page.ask_delete = lambda m: (True, False)
+        with mock.patch.dict(os.environ, {"FAKE_VOXTYPE_DB": str(self.db)}):
+            self.page.act_delete.trigger()
+            self.assertTrue(wait_until(lambda: "a" not in self.page.meetings), self.errors)
+        self.assertEqual(vn.ctl.meeting_titles(), {"b": "New B"})
+
+    def test_the_record(self):
+        ctl = vn.ctl
+        self.assertEqual(ctl.meeting_titles(), {})
+        ctl.set_meeting_title("a", "Ünï “x”")
+        ctl.set_meeting_title("b", "B")
+        self.assertEqual(ctl.meeting_titles(), {"a": "Ünï “x”", "b": "B"})
+        ctl.set_meeting_title("a", None)
+        ctl.set_meeting_title("zzz", None)                                   # (nothing to forget)
+        self.assertEqual(ctl.meeting_titles(), {"b": "B"})
+        self.assertEqual(sorted(p.name for p in self.record.parent.iterdir()), [self.record.name])
+        self.assertEqual(os.stat(self.record).st_mode & 0o077, 0)            # (yours alone)
+        for broken in ("not json", "[1, 2]", '{"titles": [1]}', '{"titles": {"a": 5, "b": "  ", "c": "ok"}}'):
+            self.record.write_text(broken)
+            self.assertEqual(ctl.meeting_titles(), {"c": "ok"} if "ok" in broken else {}, broken)
+        self.record.write_text("not json")                                   # a record that cannot be read is kept
+        ctl.set_meeting_title("a", "A")
+        self.assertEqual(self.record.with_name(self.record.name + ".bad").read_text(), "not json")
+        self.assertEqual(ctl.meeting_titles(), {"a": "A"})
+        # ... and the window still lists meetings with one
+        self.record.write_text("not json")
+        self.add("m", "Index title", epoch(2026, 11, 30, 9, 0, 5))
+        self.page.reload()
+        self.assertEqual(self.page.meetings["m"].title, "Index title")
+
+    def test_russian(self):
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md")
+        vn.texts.use("ru")
+        try:
+            self.assertEqual(vn.tr("Rename…"), "Переименовать…")
+            self.assertEqual(vn.tr("Renamed to “{title}”", title="X"), "Встреча переименована: «X»")
+            dlg = vn.RenameMeetingDialog(self.win, "Old")
+            self.assertEqual(dlg.windowTitle(), "Переименовать встречу")
+            self.assertEqual(dlg.buttons.button(vn.QDialogButtonBox.StandardButton.Cancel).text(), vn.tr("Cancel"))
+        finally:
+            vn.texts.use("en")
+
+
 class G_FeatureTests(unittest.TestCase):
     """~/.config/bmeet/dictation, meetings, in-person-meetings, file-transcription: a feature that
     is off disappears from the window while it is open, what it made stays listed; bmeet-ctl's

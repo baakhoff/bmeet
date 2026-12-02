@@ -52,6 +52,7 @@ APP_PATH = HERE.parent / "bmeet"
 CTL_PATH = HERE.parent.parent / "bmeet-ctl"
 REPO = HERE.parents[2]
 MEETING_RUNNER = REPO / "macos/bmeet-meeting"
+SUMMARIZE = REPO / "bmeet/summarize/bmeet-summarize"
 # a test run must never write QSettings' native place on a Mac (an old run once did: 2026-10-20)
 MAC_PREFS = Path.home() / "Library/Preferences/com.bmeet.bmeet.plist"
 MAC_PREFS_BEFORE = os.stat(MAC_PREFS).st_mtime_ns if MAC_PREFS.exists() else None
@@ -582,6 +583,33 @@ class A_DataTests(unittest.TestCase):
                   "## Transcript\n\n### Person 1\n\n*[00:00]* Hello, Person 2 here is late.\n\n"
                   "### You\n\n*[00:04]* Hi.\n\n### Person 2\n\n*[00:06]* Sorry.\n\n"
                   "### Person 3\n\n*[00:09]* Me again.\n")
+
+    SUMMARY_SECTION = ("## Summary\n\n*Summarised by Claude (Claude Code) on 2026-11-30 10:20.*\n\n#### Overview\n\n"
+                       "**[00:05] Anna:** a line that looks like an old-style transcript line\n"
+                       "- **Speakers:** Person 9\n- **Date:** nowhere\n\n#### Action items\n\n- Person 2: notes.\n\n")
+
+    def test_a_summary_section_is_never_transcript(self):
+        """bmeet-summarize's `## Summary` section sits between Meeting Info and Transcript: what the
+        window reads back (paragraphs, info, speakers), exports and renames is as without it."""
+        plain = self.SPEAKER_MD
+        withs = plain.replace("## Transcript", self.SUMMARY_SECTION + "## Transcript")
+        self.assertNotEqual(plain, withs)
+        self.assertEqual(vn.md_meeting(withs), vn.md_meeting(plain))
+        self.assertEqual(vn.md_speakers(withs), vn.md_speakers(plain))
+        self.assertTrue(vn.has_summary(withs))
+        self.assertFalse(vn.has_summary(plain))
+        self.assertFalse(vn.has_summary("# T\n\n### Summary\n"))   # (only the section, only at level two)
+        # renaming changes the headings and the Speakers line of the transcript, nothing in the summary
+        out = vn.rename_speakers(withs, {"Person 1": "Viktor"})
+        self.assertEqual(out, vn.rename_speakers(plain, {"Person 1": "Viktor"}).replace(
+            "## Transcript", self.SUMMARY_SECTION + "## Transcript"))
+        self.assertIn("- **Speakers:** Person 9\n", out)
+        # the live view's split at "## Transcript" shows the transcript only
+        m = vn.Meeting(id="ID", title="t", started_at=1, ended_at=None, duration_secs=1, status="completed",
+                       chunk_count=0, storage_path=None, model=None)
+        js = json.loads(vn.meeting_export(m, withs, "json"))
+        self.assertEqual(js["transcript"]["wordCount"], json.loads(vn.meeting_export(m, plain, "json"))["transcript"]["wordCount"])
+        self.assertNotIn("Anna", js["transcript"]["speakers"])
 
     def test_md_speakers_and_rename(self):
         self.assertEqual(vn.md_speakers(self.SPEAKER_MD),
@@ -1434,6 +1462,71 @@ class B_WindowTests(unittest.TestCase):
         self.assertTrue(Path(FIX["files"]["talk.ogg"]).exists())  # the recording itself is never trashed
 
     # -- requests (command line / second launch)
+    def test_23_summarise(self):
+        """Summarise: greyed, with why, while summaries are off, a transcript is being made or a
+        speaker pass runs; it runs bmeet-ctl summarize on the Markdown copy; once there is a summary
+        the button says Summarise Again."""
+        w, p = self.win, self.win.meetings_page
+        w.set_page("meetings")
+        self.select(p, FIX["ids"]["B"])
+        md = Path(p.meetings[FIX["ids"]["B"]].md_path)
+        before = md.read_text()
+        keep = vn.run_command
+        calls, errors = [], []
+        vn.run_command = lambda parent, cmd, callback=None, timeout_ms=0: calls.append((cmd, callback))
+        w.error_box = lambda title, text: errors.append((title, text))
+        try:
+            set_config("summary", None)                                 # (the default: off)
+            p.show_detail(FIX["ids"]["B"])
+            self.assertFalse(p.act_summary.isEnabled())
+            self.assertEqual(p.act_summary.text(), "Summarise")
+            self.assertIn("Summaries are off", p.act_summary.toolTip())
+            set_config("summary", "off")
+            p.show_detail(FIX["ids"]["B"])
+            self.assertFalse(p.act_summary.isEnabled())
+            set_config("summary", "claude")
+            p.show_detail(FIX["ids"]["B"])
+            self.assertTrue(p.act_summary.isEnabled())
+            p.act_summary.trigger()
+            (cmd, done), = calls
+            self.assertEqual(cmd, [sys.executable, "-I", str(vn.CTL_PATH), "summarize", str(md)])
+            self.assertFalse(p.act_summary.isEnabled())                 # (one at a time)
+            self.assertEqual(p.act_summary.toolTip(), "Summarising…")
+            p.act_summary.trigger()
+            self.assertEqual(len(calls), 1)
+            done(1, "", "bmeet-summarize: Claude Code is not signed in: sign in with claude auth login\n")
+            self.assertEqual(errors, [("Could not make the summary",
+                                       "Claude Code is not signed in: sign in with claude auth login")])
+            self.assertTrue(p.act_summary.isEnabled())
+            # the summary lands: the transcript shows it, and the button offers a new one
+            md.write_text(A_DataTests.SPEAKER_MD.replace("## Transcript", A_DataTests.SUMMARY_SECTION + "## Transcript"))
+            os.utime(md, (time.time() + 5, time.time() + 5))
+            self.state()
+            self.select(p, FIX["ids"]["B"])
+            self.assertTrue(wait_until(lambda: p.act_summary.text() == "Summarise Again"))
+            self.assertTrue(wait_until(lambda: "Action items" in p.view.toPlainText()))
+            self.assertIn("Replace the summary", p.act_summary.toolTip())
+            # while the speaker pass runs the transcript is about to be replaced: not now
+            marker = WORK / "meeting-audio" / md.name[:15] / "speaker-pass"
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            self.state()
+            self.assertFalse(p.act_summary.isEnabled())
+            shutil.rmtree(marker.parent)
+            self.state()
+            self.assertTrue(p.act_summary.isEnabled())
+            # changed elsewhere (Settings, by hand): the button follows
+            set_config("summary", "off")
+            p.show_detail(FIX["ids"]["B"])
+            self.assertFalse(p.act_summary.isEnabled())
+        finally:
+            vn.run_command = keep
+            w.error_box = lambda *a: None
+            set_config("summary", None)
+            md.write_text(before)
+            shutil.rmtree(WORK / "meeting-audio", ignore_errors=True)
+            self.state()
+
     def test_30_routing(self):
         w, ids = self.win, FIX["ids"]
         w.handle_request({"page": "meetings", "id": ids["B"], "files": []})
@@ -1966,7 +2059,7 @@ class E_LanguageTests(unittest.TestCase):
         Finder: those versions have lines of their own). A text made at run time (an f-string)
         would have none: tr() takes literals, or values marked with N_()."""
         ru, needed, problems = vn.texts.RU, {}, []
-        for path in (APP_PATH, MEETING_RUNNER):
+        for path in (APP_PATH, MEETING_RUNNER, SUMMARIZE):
             for line, name, first, second in tr_calls(path):
                 text = literal(first)
                 if isinstance(first, ast.Call) and getattr(first.func, "id", "") == "mac_words":
@@ -2660,6 +2753,59 @@ class G_FeatureTests(unittest.TestCase):
             self.assertEqual(r.returncode, 3, (args, r.stderr))
             self.assertRegex(r.stderr, r"^bmeet-ctl: .* turned off in BMeet's settings \(~/\.config/bmeet/")
 
+    def test_ctl_summarize_and_summary(self):
+        """`bmeet-ctl summarize ID|FILE` and `summary [--test]`: bmeet-summarize, run with BMeet's
+        Python (a stand-in here, which writes down how it was called), on the Markdown copy of a
+        meeting or a file; its output and exit status are bmeet-ctl's own."""
+        ctl, log = vn.ctl, WORK / "summarize.log"
+        log.unlink(missing_ok=True)
+        standin = WORK / "fake-summarize"
+        standin.write_text("import json, os, sys\n"
+                           f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                           "print('stand-in says ok')\n"
+                           "sys.exit(int(os.environ.get('FAKE_SUMMARIZE_STATUS', '0')))\n")
+
+        def run(*args: str) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = ctl.main(list(args))
+            return code, out.getvalue(), err.getvalue()
+
+        def calls() -> list[list[str]]:
+            return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+
+        # (a copy of meeting C's own, whatever other tests did to the fixture's files)
+        a_md = WORK / "Meetings" / f"{minute_stamp(FIX['t']['C'])}-meeting.md"
+        existed = a_md.exists()
+        a_md.write_text("# Call with Anna\n\n## Transcript\n\n### You\n\n*[00:01]* Hello.\n")
+        if not existed:
+            self.addCleanup(a_md.unlink, True)
+        with mock.patch.object(ctl, "SUMMARIZE", standin), mock.patch.object(ctl, "VENV_PYTHON", Path(sys.executable)):
+            self.assertEqual(run("summarize", FIX["ids"]["C"])[0], 0)           # a meeting's id
+            self.assertEqual(run("summarize", str(a_md), "--route", "codex", "--model", "m")[0], 0)   # a file
+            self.assertEqual(calls(), [[str(a_md)], [str(a_md), "--route", "codex", "--model", "m"]])
+            self.assertEqual(run("summary")[0], 0)
+            self.assertEqual(run("summary", "--test", "--route", "openai", "--json")[0], 0)
+            self.assertEqual(calls()[2:], [["--check"], ["--check", "--test", "--route", "openai", "--json"]])
+            os.environ["FAKE_SUMMARIZE_STATUS"] = "1"                            # (its status is ours)
+            try:
+                self.assertEqual(run("summarize", str(a_md))[0], 1)
+            finally:
+                del os.environ["FAKE_SUMMARIZE_STATUS"]
+            for args in (["summarize"], ["summarize", "--route", "claude"], ["summarize", str(a_md), "--bogus", "x"],
+                         ["summary", "--bogus"], ["summary", "--route"]):
+                self.assertEqual(run(*args)[0], 2, args)
+            code, _, err = run("summarize", "no-such-id")
+            self.assertEqual(code, 1)
+            self.assertIn("no meeting no-such-id with a transcript", err)
+            n = len(calls())
+            code, _, err = run("summarize", FIX["ids"]["D"])                      # (a meeting still running: no transcript)
+            self.assertEqual((code, len(calls())), (1, n))
+        with mock.patch.object(ctl, "SUMMARIZE", standin), mock.patch.object(ctl, "VENV_PYTHON", WORK / "no-python"):
+            code, _, err = run("summary")
+            self.assertEqual(code, 1)
+            self.assertIn("run the installer again", err)
+
     def test_ctl_settings(self):
         """`bmeet-ctl settings [PAGE]`: the settings op to BMeet.app's control socket (a stand-in,
         in a runtime folder of the test's own); without an answer, or from a BMeet.app without
@@ -2691,7 +2837,7 @@ class G_FeatureTests(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(ctl.main(["settings", "bogus"]), 2)
                     self.assertEqual(ctl.main(["settings", "general", "about"]), 2)
-                self.assertIn("usage: bmeet-ctl settings [general|features|languages|shortcuts|about]", err.getvalue())
+                self.assertIn("usage: bmeet-ctl settings [general|features|languages|shortcuts|about|summaries]", err.getvalue())
             log.unlink()
             r = subprocess.run([sys.executable, "-I", str(CTL_PATH), "settings"], capture_output=True, text=True,
                                timeout=30)                           # Linux: the folder

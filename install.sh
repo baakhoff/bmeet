@@ -198,7 +198,8 @@ main() {
     fi
     echo "  OpenVINO GenAI + numpy (the first run downloads ~200 MB)"
     "$venv/bin/python" -m pip install --quiet --disable-pip-version-check --upgrade pip
-    "$venv/bin/python" -m pip install --quiet --disable-pip-version-check -r "$src/transcribe/requirements.txt"
+    "$venv/bin/python" -m pip install --quiet --disable-pip-version-check -r "$src/transcribe/requirements.txt" \
+        -r "$src/bmeet/summarize/requirements.txt"   # (the summary tool's SDKs)
     # (with OpenVINO's telemetry module blocked, as npu-transcribe does: importing
     # openvino would otherwise count as consent and send a usage event)
     "$venv/bin/python" -I -c 'import sys; sys.modules["openvino_telemetry"] = None
@@ -328,6 +329,9 @@ with open(sys.argv[2], "wb") as f:
 
     say "File transcription (npu-transcribe + Dolphin menu)"
     NPU_MODELS_DIR="$MODELS_DIR" bash "$src/transcribe/install-user.sh" --venv "$venv"
+
+    say "BMeet summaries (bmeet-summarize)"
+    bash "$src/bmeet/summarize/install-user.sh" --venv "$venv"
 
     say "BMeet app"
     bash "$src/bmeet/app/install-user.sh"

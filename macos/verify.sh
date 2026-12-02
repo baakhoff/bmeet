@@ -36,7 +36,14 @@ if [ "$(head -n1 "$config/speakers" 2>/dev/null)" != off ]; then
 else
     note "telling speakers apart is off: meetings are labelled You / Remote (~/.config/bmeet/speakers)"
 fi
-check "commands in ~/.local/bin" "test -x '$HOME/.local/bin/npu-transcribe' && test -x '$HOME/.local/bin/bmeet-ctl'"
+check "commands in ~/.local/bin" "test -x '$HOME/.local/bin/npu-transcribe' && test -x '$HOME/.local/bin/bmeet-ctl' && test -x '$HOME/.local/bin/bmeet-summarize'"
+check "summary tool (the Anthropic and OpenAI SDKs)" "'$py' -I -c 'import anthropic, openai'" "run the installer again"
+summary_route="$(head -n1 "$config/summary" 2>/dev/null || echo off)"
+if [ "$summary_route" = off ] || [ -z "$summary_route" ]; then
+    note "summaries are off (Settings -> Summaries)"
+else
+    check "summaries through $summary_route are ready" "'$HOME/.local/bin/bmeet-summarize' --check --json | grep -q '\"ready\": true'" "see Settings -> Summaries"
+fi
 status="$("$HOME/.local/bin/bmeet-ctl" status 2>/dev/null)"
 if echo "$status" | grep -q '"daemon": "active"'; then ok "BMeet.app is running"; else bad "BMeet.app is not running - open it from ~/Applications"; fi
 answer="$(printf '{"op": "status"}\n' | nc -U "$(getconf DARWIN_USER_TEMP_DIR)bmeet/agent.sock" 2>/dev/null)"

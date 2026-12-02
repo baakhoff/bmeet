@@ -2,7 +2,10 @@
 // anything: no menu bar icon, no window on the screen (the Settings window is built and drawn
 // off screen), no dictation panel, no notification, no question from macOS. None touches the
 // real settings: each needs BMEET_RUNTIME_ROOT and XDG_CONFIG_HOME (a test's own folders), and
-// --control-check also BMEET_PYTHON (a stand-in for BMeet's Python, so nothing records). Only
+// --control-check also BMEET_PYTHON (a stand-in for BMeet's Python, so nothing records). None runs
+// a summary, opens Terminal or a web page, or reads or writes the Keychain: Settings → Summaries asks
+// bmeet-summarize through BMEET_SUMMARIZE, a stand-in that only answers (without one, nothing runs),
+// and Sign In… and Get … only write down what they would have opened. Only
 // --hotkey-check registers shortcuts with macOS, and only ones nobody uses (⌃⌥⇧⌘ with F13–F20),
 // for a moment: the running BMeet keeps its own.
 
@@ -22,6 +25,8 @@ enum Checks {
                      shortcuts (JSON). ACT: page:P feature:F live speakers voices answer:yes|no
                      language:CODE dictation-language:CODE hold search:TEXT shortcut:ACTION=KEYS|delete|esc
                      restore-shortcuts interface:system|en|ru unload:MINUTES login update-check
+                     summary:off|claude|codex|anthropic|openai summary-model:TEXT summary-auto
+                     summary-key:TEXT summary-remove summary-test summary-sign-in summary-get
                BMeet --talk-check EVENT...
                      push to talk without keys: presses and releases of the dictation shortcuts
                      as BMeet handles them, then one JSON line per event (needs BMEET_PYTHON, a
@@ -139,7 +144,7 @@ enum Checks {
         } else if let p = SettingsWindow.Page(rawValue: which) {
             pages = [p]
         } else {
-            complain("no page \(which): general, features, languages, shortcuts, about or all")
+            complain("no page \(which): general, features, languages, shortcuts, summaries, about or all")
             return 2
         }
         let app = AppDelegate(checking: true)
@@ -159,6 +164,28 @@ enum Checks {
                     ("up to date", { window.updateForCheck = .init(checked: Date()) }),
                     ("never", { window.updateForCheck = .init() }),
                 ]
+            } else if page == .summaries {
+                func state(_ route: String, program: String? = nil, signedIn: Bool? = nil, key: Bool? = nil, ready: Bool = false,
+                           account: String? = nil, model: String = "default", detail: String = "") -> () -> Void {
+                    {
+                        Settings.set("summary", route)
+                        var s = SummaryState(route: route)
+                        (s.program, s.signedIn, s.key, s.ready, s.account, s.model, s.detail) = (program, signedIn, key, ready, account, model, detail)
+                        window.summaryForCheck = s
+                    }
+                }
+                let long = "the model claude-opus-5-5 was not found (404): check the name in Settings → Summaries or leave it empty for the default"
+                variants = [("off", state("off")),
+                            ("claude ready", state("claude", program: "/opt/homebrew/bin/claude", signedIn: true, ready: true,
+                                                   account: "anna@example.com (max)")),
+                            ("claude not signed in", state("claude", program: "/Users/someone/.local/bin/claude", signedIn: false)),
+                            ("claude missing", state("claude")),
+                            ("codex ready", state("codex", program: "/opt/homebrew/bin/codex", signedIn: true, ready: true,
+                                                  account: "Logged in using ChatGPT")),
+                            ("codex failing", state("codex", program: "/usr/local/bin/codex", signedIn: true, detail: long)),
+                            ("anthropic key saved", state("anthropic", key: true, ready: true, model: "claude-opus-5-5")),
+                            ("openai no key", state("openai", key: false, model: "gpt-6.2-astra")),
+                            ("openai failing", state("openai", key: true, model: "gpt-6.2-astra", detail: long))]
             } else if page == .shortcuts {
                 variants = [("", { window.notesForCheck = nil }),
                             ("off", { window.notesForCheck = L("Off on the Features page") }),
@@ -182,7 +209,7 @@ enum Checks {
                      "window_height": Int(window.window.frame.height), "too_wide": wide, "cut": cut,
                      "untranslated": untranslated, "title": window.window.title,
                      "toolbar": (window.window.toolbar?.items ?? []).map(\.label), "texts": texts(in: content), "ok": ok])
-                if let picture, variant.isEmpty || variant == "up to date" {
+                if let picture, variant.isEmpty || variant == "up to date" || variant == "claude not signed in" {
                     draw(window.window, to: "\(picture)/settings-\(page.rawValue)-\(Interface.language).png")
                 }
             }
@@ -356,6 +383,29 @@ enum Checks {
             case "hold":
                 window.select(.shortcuts)
                 window.holdBox.performClick(nil)
+            case "summary":
+                window.select(.summaries)
+                guard let item = window.summaryPopup.itemArray.first(where: { $0.representedObject as? String == arg }) else {
+                    complain("no summary route \(arg)")
+                    return 2
+                }
+                window.summaryPopup.select(item)
+                window.summaryPopup.sendAction(window.summaryPopup.action, to: window.summaryPopup.target)
+            case "summary-model":
+                window.select(.summaries)
+                window.summaryModelField.stringValue = arg
+                window.summaryModelField.sendAction(window.summaryModelField.action, to: window.summaryModelField.target)
+            case "summary-auto":
+                window.select(.summaries)
+                window.summaryAutoBox.performClick(nil)
+            case "summary-key":
+                window.select(.summaries)
+                window.summaryKeyField.stringValue = arg
+                window.summarySave.performClick(nil)
+            case "summary-remove", "summary-test", "summary-sign-in", "summary-get":
+                window.select(.summaries)
+                (name == "summary-remove" ? window.summaryRemove : name == "summary-test" ? window.summaryTest
+                    : name == "summary-sign-in" ? window.summarySignIn : window.summaryGet).performClick(nil)
             case "answer":
                 SettingsWindow.answers.append(arg == "yes")
             case "login", "update-check":
@@ -422,6 +472,14 @@ enum Checks {
              "rows": Array(window.rows.prefix(6)), "lang": Interface.language, "recording": window.recorders.values.contains(where: \.isRecording),
              "unload": window.unloadPopup.titleOfSelectedItem ?? "", "dictation_language": Settings.language,
              "hold": window.holdBox.state == .on,
+             "summary": ["route": window.summaryPopup.selectedItem?.representedObject as? String ?? "",
+                         "status": window.summaryStatus.stringValue, "test": window.summaryTestResult.stringValue,
+                         "key_field": window.summaryKeyField.stringValue, "key_placeholder": window.summaryKeyField.placeholderString ?? "",
+                         "model": window.summaryModelField.stringValue, "model_placeholder": window.summaryModelField.placeholderString ?? "",
+                         "auto": window.summaryAutoBox.state == .on, "sign_in": SettingsWindow.signIns,
+                         "opened": SettingsWindow.opened, "popup": window.summaryPopup.itemTitles,
+                         "sign_in_shown": !window.summarySignIn.isHidden, "get_shown": !window.summaryGet.isHidden,
+                         "get_title": window.summaryGet.title, "key_shown": !window.summaryKeyField.isHiddenOrHasHiddenAncestor],
              "texts": texts(in: window.window.contentView ?? NSView()),
              "disabled": disabledButtons(in: window.window.contentView ?? NSView())])
         return 0

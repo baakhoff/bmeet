@@ -74,6 +74,7 @@ VOICES_DIR = DATA / "bmeet/voices"
 SRC = bmeetmac.ROOT
 PYTHON = sys.executable
 TRANSCRIBE = Path(os.environ.get("BMEET_TRANSCRIBE") or SRC / "transcribe/npu-transcribe")   # (tests: a stand-in)
+SUMMARIZE = Path(os.environ.get("BMEET_SUMMARIZE") or SRC / "bmeet/summarize/bmeet-summarize")   # (tests: a stand-in)
 RAMDISK_MB = 2048            # ~8 h of meeting audio (two tracks, 230 MB per hour)
 LIVE_WAIT = 60               # seconds the live transcript may take for its last phrases
 PROG = "bmeet-meeting"
@@ -245,6 +246,19 @@ def run_unit(argv: list[str]) -> int:
     if read_first_line(pid_file) == str(os.getpid()):
         pid_file.unlink(missing_ok=True)
     return code
+
+
+def summarize_auto(file: Path | None) -> None:
+    """The transcript in `file` is final: start its summary (`bmeet-summarize --auto`, which does
+    nothing unless summaries are on, and runs detached). Nothing here waits for it or fails
+    because of it. With summaries off (the default) not even the program is started."""
+    if file is None or read_first_line(CONFIG / "summary", "off").lower() == "off":
+        return
+    try:
+        subprocess.Popen([PYTHON, "-I", str(SUMMARIZE), "--auto", str(file)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        log(f"the summary could not be started: {exc}")
 
 
 # --------------------------------------------------------------------------- the RAM disk
@@ -503,6 +517,7 @@ def stop() -> int:
         if saved:
             notify(tr("Meeting transcript saved"), f"{file}{where}")
             print(file)
+            summarize_auto(file)    # (no speaker pass: this is the final transcript)
         elif text or file is None:
             notify(tr("Meeting transcript NOT saved"), tr("BMeet could not write in {folder}: {why}", folder=OUT_DIR,
                                                           why=why), ok=False)
@@ -577,6 +592,7 @@ def speakers_ended(name: str, file: Path, status: int | None) -> int:
                    why + " " + tr("The transcript stays as it was written during the meeting: {file}", file=file), ok=False)
     if name:
         subprocess.run(["rm", "-rf", str(AUDIO_ROOT / name)], check=False)
+    summarize_auto(file)   # (whatever the pass's status: a failed one still leaves a transcript)
     return 0
 
 

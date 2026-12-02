@@ -183,6 +183,57 @@ class Toggle(unittest.TestCase):
         self.assertEqual((self.tmp / "run/voxtype/meeting-toggle.started").read_text().strip(),
                          "2026-10-15_1135-2")
 
+    def install_summarize(self) -> None:
+        """A bmeet-summarize in ~/.local/bin that only logs how it was called."""
+        f = self.tmp / "home/.local/bin/bmeet-summarize"
+        f.write_text('#!/bin/bash\nprintf "%s\\n" "$(python3 -c \'import json,sys; print(json.dumps(sys.argv[1:]))\' '
+                     'bmeet-summarize "$@")" >> "$STUBS_LOG"\n')
+        f.chmod(0o755)
+
+    def test_summary_after_the_speaker_pass_whatever_its_end(self):
+        self.install_summarize()
+        (self.tmp / "config/bmeet/summary").write_text("claude\n")
+        self.toggle("start")
+        out = self.toggle("stop", at=NOW + 600)
+        md = Path(out.strip())
+        (call,) = self.units("bmeet-speakers-2026-10-15_1135")
+        posts = [c for c in call if c.startswith("ExecStopPost=")]
+        # the audio is removed first, then the summary is started (a failed pass ends the unit too)
+        self.assertEqual(len(posts), 2, call)
+        self.assertTrue(posts[0].startswith("ExecStopPost=/usr/bin/rm -rf "))
+        self.assertEqual(shlex.split(posts[1].split("=", 1)[1]),
+                         ["-" + str(self.tmp / "home/.local/bin/bmeet-summarize"), "--auto", str(md)])
+        self.assertEqual(self.calls("bmeet-summarize"), [])                 # (not before the pass is over)
+        subprocess.run([posts[1].split("=", 1)[1][1:].split(" --auto")[0], "--auto", str(md)],
+                       check=True, env=self.env)                          # (what systemd runs, as it runs it)
+        self.assertEqual(self.calls("bmeet-summarize"), [["--auto", str(md)]])
+
+    def test_summary_at_once_without_a_speaker_pass(self):
+        self.install_summarize()
+        (self.tmp / "config/bmeet/summary").write_text("anthropic\n")
+        (self.tmp / "config/bmeet/speakers").write_text("off\n")
+        self.toggle("start")
+        out = self.toggle("stop", at=NOW + 600)
+        self.assertEqual(self.units("bmeet-speakers-2026-10-15_1135"), [])
+        self.assertEqual(self.calls("bmeet-summarize"), [["--auto", out.strip()]])
+
+    def test_no_summary_while_summaries_are_off(self):
+        self.install_summarize()
+        for setting in (None, "off"):
+            if setting:
+                (self.tmp / "config/bmeet/summary").write_text(setting + "\n")
+            self.toggle("start")
+            self.toggle("stop", at=NOW + 60)
+            (call,) = self.units("bmeet-speakers-2026-10-15_1135")
+            self.assertEqual([c for c in call if "summarize" in c], [])
+            (self.tmp / "calls.log").write_text("")
+            shutil.rmtree(self.audio / "2026-10-15_1135")
+            (self.tmp / "units/bmeet-speakers-2026-10-15_1135.service").unlink()
+        (self.tmp / "config/bmeet/speakers").write_text("off\n")
+        self.toggle("start", at=NOW + 3600)
+        self.toggle("stop", at=NOW + 3660)
+        self.assertEqual(self.calls("bmeet-summarize"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

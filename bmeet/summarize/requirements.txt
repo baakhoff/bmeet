@@ -1,0 +1,5 @@
+# The summary tool's own Python packages (bmeet-summarize; both installers put them in
+# ~/.local/share/bmeet/venv). The official SDKs of the two API routes; the Claude and Codex
+# routes need no package. Pinned to the versions the tests ran with (docs/summaries.md).
+anthropic==2.14.0
+openai==3.60.0

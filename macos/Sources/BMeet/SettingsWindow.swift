@@ -10,7 +10,7 @@ import AppKit
 final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate,
                             NSSearchFieldDelegate {
     enum Page: String, CaseIterable {
-        case general, features, languages, shortcuts, about
+        case general, features, languages, shortcuts, summaries, about
 
         var title: String {
             switch self {
@@ -18,6 +18,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
             case .features: return L("Features")
             case .languages: return L("Languages")
             case .shortcuts: return L("Shortcuts")
+            case .summaries: return L("Summaries")
             case .about: return L("About")
             }
         }
@@ -28,6 +29,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
             case .features: return "switch.2"
             case .languages: return "globe"
             case .shortcuts: return "keyboard"
+            case .summaries: return "text.alignleft"
             case .about: return "info.circle"
             }
         }
@@ -77,6 +79,27 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     private(set) var holdBox = NSButton()
     /// A check: every shortcut's note shows this text (the longest a row can get).
     var notesForCheck: String?
+    // Summaries
+    private(set) var summaryPopup = NSPopUpButton()
+    private var summaryRouteNote = NSTextField()
+    private(set) var summaryStatus = NSTextField()
+    private(set) var summarySignIn = NSButton()
+    private(set) var summaryGet = NSButton()
+    private(set) var summaryKeyField = NSSecureTextField()
+    private(set) var summarySave = NSButton()
+    private(set) var summaryRemove = NSButton()
+    private(set) var summaryModelField = NSTextField()
+    private(set) var summaryAutoBox = NSButton()
+    private(set) var summaryTest = NSButton()
+    private(set) var summaryTestResult = NSTextField()
+    private var summaryRows: [NSGridRow] = []
+    /// What the tool last said about the route on show, and the check's own stand-in for it.
+    private(set) var summaryState = SummaryState()
+    var summaryForCheck: SummaryState?
+    private var summaryAsked = 0
+    /// A check: the Terminal windows Sign In… would have opened, and the pages Get … would have shown.
+    static var signIns: [String] = []
+    static var opened: [String] = []
     // About
     private var updateText = NSTextField()
     private var updateButton = NSButton()
@@ -165,6 +188,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         case .features: fillFeatures()
         case .languages: fillLanguages()
         case .shortcuts: fillShortcuts()
+        case .summaries: fillSummaries()
         case .about: fillAboutPage()
         }
     }
@@ -206,7 +230,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
 
     private func build() {
         pages = [.general: buildGeneral(), .features: buildFeatures(), .languages: buildLanguages(),
-                 .shortcuts: buildShortcuts(), .about: buildAbout()]
+                 .shortcuts: buildShortcuts(), .summaries: buildSummaries(), .about: buildAbout()]
     }
 
     private func stack(_ views: [NSView], spacing: CGFloat = 8) -> NSStackView {
@@ -777,6 +801,267 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         fillShortcuts()
     }
 
+    // MARK: Summaries
+
+    private static let installPages = ["claude": "https://code.claude.com/docs/en/setup", "codex": "https://developers.openai.com/codex/cli"]
+
+    private func summaryRouteTitle(_ route: String) -> String {
+        switch route {
+        case "claude": return L("Claude (your Claude subscription, through Claude Code)")
+        case "codex": return L("ChatGPT (your ChatGPT subscription, through Codex)")
+        case "anthropic": return L("Anthropic API key")
+        case "openai": return L("OpenAI API key")
+        default: return L("Off")
+        }
+    }
+
+    private func summaryRouteText(_ route: String) -> String {
+        switch route {
+        case "claude": return L("BMeet runs the Claude Code you installed and signed in to, with no tools and none of your own settings or memory. It never reads your login.")
+        case "codex": return L("BMeet runs the Codex you installed and signed in to with your ChatGPT account, in its most restricted mode. It never reads your login.")
+        case "anthropic": return L("BMeet sends the meeting's text to Anthropic's API with your own key.")
+        case "openai": return L("BMeet sends the meeting's text to OpenAI's API with your own key.")
+        default: return L("BMeet makes no summaries and sends nothing anywhere.")
+        }
+    }
+
+    private func buildSummaries() -> NSView {
+        let labels = [L("Connect with:"), L("Status:"), L("API key:"), L("Model:")]
+        let first = ceil(labels.map { rowLabel($0).intrinsicContentSize.width }.max() ?? 0)
+        let second = SettingsWindow.width - first - 10
+
+        summaryPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        for route in Settings.summaryRoutes {
+            summaryPopup.addItem(withTitle: summaryRouteTitle(route))
+            summaryPopup.lastItem?.representedObject = route
+        }
+        summaryPopup.target = self
+        summaryPopup.action = #selector(summaryRouteChanged)
+        summaryRouteNote = caption("", width: second)
+
+        summaryStatus = NSTextField(wrappingLabelWithString: "")
+        summaryStatus.preferredMaxLayoutWidth = second
+        summaryStatus.translatesAutoresizingMaskIntoConstraints = false
+        summaryStatus.widthAnchor.constraint(equalToConstant: second).isActive = true
+        summaryStatus.isSelectable = true
+        summarySignIn = button(L("Sign In…"), #selector(summarySignInClicked))
+        summaryGet = button(L("Get Claude Code…"), #selector(summaryGetClicked))
+        let again = button(L("Check Again"), #selector(summaryCheckAgain))
+        let statusButtons = NSStackView(views: [summarySignIn, summaryGet, again])
+        statusButtons.spacing = 8
+        let statusBox = NSStackView(views: [summaryStatus, statusButtons])
+        statusBox.orientation = .vertical
+        statusBox.alignment = .leading
+        statusBox.spacing = 6
+
+        summaryKeyField = NSSecureTextField()
+        summaryKeyField.target = self
+        summaryKeyField.action = #selector(summarySaveKey)
+        summaryKeyField.translatesAutoresizingMaskIntoConstraints = false
+        summaryKeyField.widthAnchor.constraint(equalToConstant: 190).isActive = true
+        summarySave = button(L("Save"), #selector(summarySaveKey))
+        summaryRemove = button(L("Remove"), #selector(summaryRemoveKey))
+        let keyRow = NSStackView(views: [summaryKeyField, summarySave, summaryRemove])
+        keyRow.spacing = 8
+        let keyNote = caption(L("Press Return to save it. It is kept in your Keychain, never in a file of BMeet's, and shown here only as saved."), width: second)
+
+        summaryModelField = NSTextField()
+        summaryModelField.target = self
+        summaryModelField.action = #selector(summaryModelChanged)
+        summaryModelField.translatesAutoresizingMaskIntoConstraints = false
+        summaryModelField.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        let modelNote = caption(L("Optional: leave it empty for the default. Choosing another way to connect clears it."), width: second)
+
+        summaryAutoBox = checkbox(L("Summarise each meeting by itself"), #selector(summaryAutoChanged))
+        let autoNote = indent(caption(L("When a meeting's transcript is final, BMeet puts its summary above it. The BMeet window and bmeet-ctl summarize make one whenever you ask."), width: second - 20))
+
+        summaryTest = button(L("Test Connection"), #selector(summaryTestClicked))
+        summaryTestResult = NSTextField(wrappingLabelWithString: "")
+        summaryTestResult.preferredMaxLayoutWidth = second
+        summaryTestResult.translatesAutoresizingMaskIntoConstraints = false
+        summaryTestResult.widthAnchor.constraint(equalToConstant: second).isActive = true
+        summaryTestResult.isSelectable = true
+
+        let (grid, rows) = form([
+            (labels[0], summaryPopup), (nil, summaryRouteNote),
+            (labels[1], statusBox),
+            (labels[2], keyRow), (nil, keyNote),
+            (labels[3], summaryModelField), (nil, modelNote),
+            (nil, nil),
+            (nil, summaryAutoBox), (nil, autoNote),
+            (nil, summaryTest), (nil, summaryTestResult),
+        ])
+        summaryRows = rows
+        let line = separator()
+        let privacy = caption(L("A summary sends the meeting's text to Anthropic or OpenAI, depending on how you connect. The audio and the voices never leave this Mac, and nothing is sent while this is off."), width: SettingsWindow.width)
+        privacy.textColor = .labelColor
+        let s = stack([grid, line, privacy], spacing: 10)
+        return s
+    }
+
+    private func fillSummaries() {
+        let route = Settings.summary
+        if let item = summaryPopup.itemArray.first(where: { $0.representedObject as? String == route }) { summaryPopup.select(item) }
+        summaryRouteNote.stringValue = summaryRouteText(route)
+        summaryModelField.stringValue = Settings.summaryModel
+        summaryAutoBox.state = Settings.summaryAuto ? .on : .off
+        let api = route == "anthropic" || route == "openai"
+        let cli = route == "claude" || route == "codex"
+        let on = route != "off"
+        // rows: 0 route, 1 its note, 2 status, 3 key, 4 key note, 5 model, 6 model note, 7 rule, 8 auto, 9 its note, 10 test, 11 its result
+        for (i, row) in summaryRows.enumerated() {
+            switch i {
+            case 2: row.isHidden = !on
+            case 3, 4: row.isHidden = !api
+            case 5, 6, 7, 8, 9, 10, 11: row.isHidden = !on
+            default: break
+            }
+        }
+        summarySignIn.isHidden = !cli
+        summaryGet.isHidden = !cli
+        summaryGet.title = route == "codex" ? L("Get Codex…") : L("Get Claude Code…")
+        summaryTestResult.stringValue = ""
+        refreshSummary()
+    }
+
+    /// Asks the tool how the route stands (nothing is sent), and shows it.
+    private func refreshSummary() {
+        let route = Settings.summary
+        summaryAsked += 1
+        let asked = summaryAsked
+        if let forced = summaryForCheck {
+            showSummary(forced)
+            return
+        }
+        guard route != "off" else { return showSummary(SummaryState()) }
+        summaryStatus.stringValue = L("Checking…")
+        SummaryTool.check(route: route, test: false) { [weak self] state in
+            guard let self, asked == self.summaryAsked else { return }
+            self.showSummary(state)
+        }
+    }
+
+    private func showSummary(_ state: SummaryState) {
+        summaryState = state
+        let route = state.route
+        let name = route == "codex" ? "Codex" : "Claude Code"
+        var lines: [String] = []
+        if state.failed {
+            lines = [state.detail]
+        } else if route == "claude" || route == "codex" {
+            lines.append(state.program.map { L("%@ is installed: %@", name, ($0 as NSString).abbreviatingWithTildeInPath) } ?? L("%@ is not installed", name))
+            if state.program != nil {
+                lines.append(state.signedIn == true
+                             ? "✓ " + (state.account.map { L("Signed in as %@", $0) } ?? L("Signed in"))
+                             : L("Not signed in"))
+                if state.signedIn == true && !state.ready { lines.append(state.detail) }
+            }
+        } else if route == "anthropic" || route == "openai" {
+            lines.append(state.key == true ? "✓ " + L("A key is saved in your Keychain") : L("No key saved yet"))
+            if state.key == true && !state.ready { lines.append(state.detail) }
+        }
+        if state.ready && !state.failed { lines.append(L("Ready. The default model is %@.", state.model == "default" ? L("the program's own") : state.model)) }
+        summaryStatus.stringValue = lines.joined(separator: "\n")
+        let api = route == "anthropic" || route == "openai"
+        if api {
+            summaryKeyField.stringValue = ""
+            summaryKeyField.placeholderString = state.key == true ? L("Key saved") : L("Paste your key")
+            summaryRemove.isEnabled = state.key == true
+            summarySave.isEnabled = true
+        }
+        summaryModelField.placeholderString = state.model == "default" || state.model.isEmpty ? L("Default") : state.model
+        summaryGet.isHidden = !(route == "claude" || route == "codex") || state.program != nil
+        summarySignIn.isEnabled = state.program != nil
+        summarySignIn.isHidden = !(route == "claude" || route == "codex") || state.program == nil || state.signedIn == true
+        summaryTest.isEnabled = state.ready || state.failed == false && (state.program != nil || state.key == true)
+    }
+
+    @objc private func summaryRouteChanged() {
+        let route = summaryPopup.selectedItem?.representedObject as? String ?? "off"
+        guard route != Settings.summary else { return }
+        Settings.set("summary", route)
+        Settings.set("summary-model", "")   // (a model belongs to its route)
+        app.settingsChanged()
+        fillSummaries()
+    }
+
+    @objc private func summaryModelChanged() {
+        Settings.set("summary-model", summaryModelField.stringValue.trimmingCharacters(in: .whitespaces))
+        app.settingsChanged()
+    }
+
+    @objc private func summaryAutoChanged() {
+        Settings.set("summary-auto", summaryAutoBox.state == .on ? "on" : "off")
+        app.settingsChanged()
+    }
+
+    @objc private func summaryCheckAgain() {
+        summaryTestResult.stringValue = ""
+        refreshSummary()
+    }
+
+    @objc private func summarySaveKey() {
+        let route = Settings.summary
+        let key = summaryKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard route == "anthropic" || route == "openai", !key.isEmpty else { return }
+        summaryKeyField.stringValue = ""   // (at once: the key is in the tool's hands, not in this field)
+        SummaryTool.setKey(route: route, key: key) { [weak self] problem in
+            guard let self else { return }
+            self.summaryTestResult.stringValue = problem.map { "✗ " + $0 } ?? ""
+            self.refreshSummary()
+        }
+    }
+
+    @objc private func summaryRemoveKey() {
+        let route = Settings.summary
+        guard route == "anthropic" || route == "openai" else { return }
+        SummaryTool.removeKey(route: route) { [weak self] problem in
+            guard let self else { return }
+            self.summaryTestResult.stringValue = problem.map { "✗ " + $0 } ?? ""
+            self.refreshSummary()
+        }
+    }
+
+    @objc private func summaryTestClicked() {
+        let route = Settings.summary
+        guard route != "off" else { return }
+        summaryTestResult.stringValue = L("Testing…")
+        summaryTest.isEnabled = false
+        SummaryTool.check(route: route, test: true) { [weak self] state in
+            guard let self else { return }
+            self.summaryTestResult.stringValue = (state.ready ? "✓ " : "✗ ") + state.detail
+            self.summaryTest.isEnabled = true
+        }
+    }
+
+    /// Sign In…: Terminal, with the program's own sign-in (the user's own action; a check only notes it).
+    @objc private func summarySignInClicked() {
+        let route = Settings.summary
+        guard route == "claude" || route == "codex", let program = summaryState.program else { return }
+        let command = route == "claude" ? "\(shellQuoted(program)) auth login" : "\(shellQuoted(program)) login"
+        if SettingsWindow.offScreen {
+            SettingsWindow.signIns.append(command)
+            return
+        }
+        let script = Paths.cache.appendingPathComponent("sign-in.command")
+        try? FileManager.default.createDirectory(at: Paths.cache, withIntermediateDirectories: true)
+        let text = "#!/bin/bash\nclear\n\(command)\necho\nread -r -n 1 -s -p 'Press any key to close this window.'\n"
+        guard (try? text.write(to: script, atomically: true, encoding: .utf8)) != nil else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        NSWorkspace.shared.open(script)
+    }
+
+    @objc private func summaryGetClicked() {
+        guard let page = SettingsWindow.installPages[Settings.summary] else { return }
+        if SettingsWindow.offScreen {
+            SettingsWindow.opened.append(page)
+            return
+        }
+        if let url = URL(string: page) { NSWorkspace.shared.open(url) }
+    }
+
+    private func shellQuoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
     // MARK: About
 
     private func buildAbout() -> NSView {
@@ -793,7 +1078,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         version.textColor = .secondaryLabelColor
         version.isSelectable = true
         let textWidth = SettingsWindow.width - 64 - 14
-        let what = caption(L("Dictation, meeting transcripts and file transcription on this Mac's Neural Engine. What you say stays on this Mac."), width: textWidth)
+        let what = caption(L("Dictation, meeting transcripts and file transcription on this Mac's Neural Engine. What you say stays on this Mac unless you turn on summaries."), width: textWidth)
         what.textColor = .labelColor
         what.font = .systemFont(ofSize: NSFont.systemFontSize)
         let texts = NSStackView(views: [name, version, what])

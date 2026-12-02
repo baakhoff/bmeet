@@ -2602,6 +2602,17 @@ class G0_RenameTests(unittest.TestCase):
         self.assertIsNone(vn.retitle_bytes(b"No title line\n# Late\n", "New"))
         self.assertIsNone(vn.retitle_bytes(b"#Old\n", "New"))
 
+    def test_lines_that_end_in_a_lone_cr_are_kept(self):
+        """md_title() reads a lone CR as a line end, so such a file is found by its title; its
+        rename once kept only the new first line and dropped the rest."""
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        body = b"\r\r## Transcript\r\r### You\r\r[00:01] Hello\r"
+        path = self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md", b"# Old" + body)
+        self.assertEqual(vn.md_title(str(path)), "Old")
+        self.rename("a", "New")
+        self.assertEqual(self.errors, [])
+        self.assertEqual(path.read_bytes(), b"# New" + body)
+
     def test_a_file_without_a_title_line_is_left_alone(self):
         t = epoch(2026, 11, 30, 9, 0, 5)
         path = self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md", b"no heading\n\ntext\n")

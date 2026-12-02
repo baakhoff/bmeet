@@ -548,11 +548,13 @@ def clean_title(text: str) -> str:
 
 def retitle_bytes(data: bytes, title: str) -> bytes | None:
     """A transcript's bytes with its first line, "# Title", replaced and everything else kept
-    byte for byte (that line's own line ending too); None when it has no such line."""
-    first, newline, rest = data.partition(b"\n")
+    byte for byte (that line's own line ending too); None when it has no such line. A line ends
+    at a CR as well as at an LF, as md_title() reads it: a file whose lines end in a lone CR is
+    one line to an LF alone, and would have been cut to its title."""
+    first = re.match(rb"[^\r\n]*", data)[0]
     if not first.startswith(b"# "):
         return None
-    return b"# " + title.encode("utf-8") + (b"\r" if first.endswith(b"\r") else b"") + newline + rest
+    return b"# " + title.encode("utf-8") + data[len(first):]
 
 
 def read_bytes(path: str | Path) -> bytes | None:

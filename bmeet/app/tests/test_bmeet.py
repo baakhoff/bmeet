@@ -2889,9 +2889,11 @@ class G0_RenameTests(unittest.TestCase):
         self.assertEqual(ctl.meeting_titles(), {"b": "B"})
         self.assertEqual(sorted(p.name for p in self.record.parent.iterdir()), [self.record.name])
         self.assertEqual(os.stat(self.record).st_mode & 0o077, 0)            # (yours alone)
-        for broken in ("not json", "[1, 2]", '{"titles": [1]}', '{"titles": {"a": 5, "b": "  ", "c": "ok"}}'):
+        for broken in ("not json", "[1, 2]", '{"titles": [1]}', '{"titles": {"c": "no version"}}',
+                       '{"version": 2, "titles": {"c": "ok"}}',
+                       '{"version": 1, "titles": {"a": 5, "b": "  ", "c": "ok"}}'):
             self.record.write_text(broken)
-            self.assertEqual(ctl.meeting_titles(), {"c": "ok"} if "ok" in broken else {}, broken)
+            self.assertEqual(ctl.meeting_titles(), {"c": "ok"} if broken.startswith('{"version": 1') else {}, broken)
         self.record.write_text("not json")                                   # a record that cannot be read is kept
         ctl.set_meeting_title("a", "A")
         self.assertEqual(self.record.with_name(self.record.name + ".bad").read_text(), "not json")
@@ -2901,6 +2903,78 @@ class G0_RenameTests(unittest.TestCase):
         self.add("m", "Index title", epoch(2026, 11, 30, 9, 0, 5))
         self.page.reload()
         self.assertEqual(self.page.meetings["m"].title, "Index title")
+
+    def test_a_just_stopped_meeting_and_a_pass_the_poll_has_not_seen_yet(self):
+        """Between the stop and the pass's marker the index has no end for the meeting; and the
+        window's poll can be a second behind the marker: neither may let a rename through, as the
+        pass would write the old title back."""
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        path = self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md")
+        self.add("saving", "Just stopped", t + 3600, ended=False)
+        self.pick("saving")
+        self.assertFalse(self.page.act_rename.isEnabled())
+        self.assertEqual(self.page.act_rename.toolTip(), "Wait until the meeting is saved")
+        self.pick("a")
+        self.assertTrue(self.page.act_rename.isEnabled())
+        self.page.ask_title = lambda m: "New"       # (the window's poll has seen no marker; the folder has one)
+        with mock.patch.object(vn.ctl, "speakers_pending", return_value=[str(path)]):
+            self.page.act_rename.trigger()
+        self.assertEqual(self.errors, [("Could not rename the meeting", "Wait until the speakers are told apart")])
+        self.assertEqual((path.read_text(), self.record.exists()), ("# Old\n\ntext\n", False))
+
+    def test_a_title_is_text_not_markup(self):
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md")
+        self.rename("a", "Budget <draft> & <b>plan</b>")
+        self.assertEqual(self.errors, [])
+        m = self.pick("a")
+        self.assertEqual(self.page.title.textFormat(), vn.Qt.TextFormat.PlainText)
+        self.assertEqual(self.page.title.text(), "Budget <draft> & <b>plan</b>")
+        asked = []                                                           # the delete question too
+        with mock.patch.object(vn.QMessageBox, "exec", lambda box: asked.append((box.textFormat(), box.text()))):
+            self.assertEqual(self.page.ask_delete(m), (False, False))
+        self.assertEqual(asked[0][0], vn.Qt.TextFormat.PlainText)
+        self.assertIn("“Budget <draft> & <b>plan</b>”", asked[0][1])
+        # a lone surrogate (pasted; it cannot be written to a file) becomes a "?", and nothing breaks
+        self.assertEqual(vn.clean_title("a\ud800b"), "a?b")
+        self.page.ask_title = lambda m: "Bad \udc00 title"
+        self.page.rename()                       # (called, not triggered: an exception here fails the test)
+        self.assertEqual(self.errors, [])
+        self.assertEqual(self.page.meetings["a"].title, "Bad ? title")
+        self.assertEqual(Path(self.page.meetings["a"].md_path).read_text().splitlines()[0], "# Bad ? title")
+
+    def test_a_record_that_is_not_ours_is_never_written_over(self):
+        ctl = vn.ctl
+        self.record.parent.mkdir(parents=True, exist_ok=True)
+        bad = self.record.with_name(self.record.name + ".bad")
+        future = '{"version": 2, "titles": {"a": "From the future"}}'
+        self.record.write_text(future)
+        self.assertEqual(ctl.meeting_titles(), {})                           # (not read as version 1)
+        ctl.set_meeting_title("b", "B")
+        self.assertEqual(bad.read_text(), future)                            # (kept before it was replaced)
+        self.assertEqual(ctl.meeting_titles(), {"b": "B"})
+        bad.unlink()
+        self.record.write_text('{"version": 1, "titles": {"a": 5, "c": "ok"}}')   # an entry that is not a title
+        ctl.set_meeting_title("b", "B")
+        self.assertEqual(bad.read_text(), '{"version": 1, "titles": {"a": 5, "c": "ok"}}')
+        self.assertEqual(ctl.meeting_titles(), {"b": "B", "c": "ok"})
+        bad.unlink()
+        ctl.set_meeting_title("d", "D")                                      # a good record makes no .bad
+        self.assertFalse(bad.exists())
+        # one that cannot be opened is not written over, and the rename says so
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        path = self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md")
+        os.chmod(self.record, 0)
+        try:
+            if os.access(self.record, os.R_OK):
+                self.skipTest("this user can read a file with no permissions")
+            self.rename("a", "New")
+            self.assertEqual(len(self.errors), 1)
+            self.assertIn("could not be saved", self.errors[0][1])
+            self.assertEqual(path.read_text(), "# Old\n\ntext\n")
+        finally:
+            os.chmod(self.record, 0o600)
+        self.assertEqual(ctl.meeting_titles(), {"b": "B", "c": "ok", "d": "D"})
 
     def test_russian(self):
         t = epoch(2026, 11, 30, 9, 0, 5)

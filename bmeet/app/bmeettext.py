@@ -682,6 +682,7 @@ RU: dict[str, str | tuple[str, str, str]] = {
         "Изменить название этой встречи; файлы сохранят свои имена",
     "Rename meeting": "Переименовать встречу",
     "Stop the meeting before renaming it": "Остановите встречу, чтобы переименовать ее",
+    "Wait until the meeting is saved": "Подождите, пока встреча сохранится",
     "Could not rename the meeting": "Не удалось переименовать встречу",
     "{file} cannot be read": "{file} не удается прочитать",
     "A meeting needs a title.": "У встречи должно быть название.",

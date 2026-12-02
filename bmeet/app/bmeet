@@ -542,6 +542,7 @@ TITLE_MAX = 200   # characters of a meeting's title
 def clean_title(text: str) -> str:
     """A title as typed, made fit for a `# Title` line: line breaks, tabs and other control
     characters become a space, runs of spaces one, the ends are trimmed. "" for nothing."""
+    text = text.encode("utf-8", "replace").decode("utf-8")   # (a lone surrogate cannot be written to a file)
     return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", text).split())
 
 
@@ -1483,6 +1484,7 @@ class ListDetailPage(QWidget):
         self.tree.currentItemChanged.connect(lambda *_: self.show_current())
 
         self.title = QLabel()
+        self.title.setTextFormat(Qt.TextFormat.PlainText)   # (a title you typed: "<draft>" is not markup)
         f = self.title.font()
         f.setPointSizeF(f.pointSizeF() * 1.25)
         f.setBold(True)
@@ -1938,13 +1940,15 @@ class MeetingsPage(ListDetailPage):
             text += "\n" + tr("Live: transcribed as people talk; in italics, what is still being said")
         return text
 
-    def pass_running(self, m: Meeting) -> bool:
+    def pass_running(self, m: Meeting, pending: set[str] | None = None) -> bool:
         """Is the speaker pass working on this meeting? (bmeet-ctl's speakers_pending: the
-        transcripts being replaced, or start stamps from markers that name none)"""
+        transcripts being replaced, or start stamps from markers that name none; `pending`:
+        a fresher look than the window's last poll)"""
         if self.is_live(m):  # (its pass starts when it stops)
             return False
-        names = {Path(p).name for p in self.speakers_pending}  # (one folder: names are enough)
-        if m.md_path and Path(m.md_path).name in names or m.stamps() & self.speakers_pending:
+        pending = self.speakers_pending if pending is None else pending
+        names = {Path(p).name for p in pending}  # (one folder: names are enough)
+        if m.md_path and Path(m.md_path).name in names or m.stamps() & pending:
             return True
         # no copy yet (the export failed): it may be the one the pass is going to write
         return bool(not m.md_path and m.ended_at and m.stamps() & {n[:15] for n in names})
@@ -1976,10 +1980,12 @@ class MeetingsPage(ListDetailPage):
                                             tr("Make a summary of this meeting and put it above the transcript")))
         self.update_rename_action(m)   # (greyed for the same reasons: it rewrites the file the pass or the summary writes)
 
-    def update_rename_action(self, m: Meeting) -> None:
+    def update_rename_action(self, m: Meeting, pending: set[str] | None = None) -> None:
         if self.is_live(m):
             why = tr("Stop the meeting before renaming it")
-        elif self.pass_running(m):
+        elif m.ended_at is None:   # (just stopped: its transcript is being saved, and its speaker pass not yet marked)
+            why = tr("Wait until the meeting is saved")
+        elif self.pass_running(m, pending):
             why = tr("Wait until the speakers are told apart")
         elif m.md_path and m.md_path in self.summarising:
             why = tr("Summarising…")
@@ -2015,7 +2021,14 @@ class MeetingsPage(ListDetailPage):
             self.main.error_box(tr("Could not rename the meeting"),
                                 tr("The title is too long: at most {n} characters.", n=TITLE_MAX))
             return
-        self.update_rename_action(m)   # (the dialog was open for a while: has a speaker pass started?)
+        # (the dialog was open for a while: has a speaker pass started? The window's last poll may be a
+        # second old, so look at the markers now)
+        fresh = set(self.speakers_pending)
+        try:
+            fresh |= set(ctl.speakers_pending()) if ctl is not None else set()
+        except Exception as exc:
+            debug("speakers pending:", exc)
+        self.update_rename_action(m, fresh)
         if not self.act_rename.isEnabled():
             self.main.error_box(tr("Could not rename the meeting"), self.act_rename.toolTip())
             return
@@ -2325,6 +2338,7 @@ class MeetingsPage(ListDetailPage):
         """(delete?, also trash the Markdown copy?)"""
         box = QMessageBox(QMessageBox.Icon.Warning, tr("Delete meeting"),
                           tr("Delete “{title}” ({date})?", title=m.title, date=fmt_date(m.started_at)), parent=self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
         box.setInformativeText(tr("The meeting and its transcript are removed from {engine}'s "
                                   "database. This cannot be undone.", engine=ENGINE))
         cb = None

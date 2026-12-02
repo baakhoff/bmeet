@@ -64,7 +64,6 @@ $XDG_RUNTIME_DIR/bmeet (your temp folder; see macos/bmeetmac.py), the meetings f
 ~/.config/bmeet/language, and sends its actions to BMeet.app. It runs on BMeet's venv Python there.
 """
 
-import contextlib
 import json
 import os
 import re
@@ -302,29 +301,35 @@ def db() -> sqlite3.Connection | None:
     return con
 
 
-def meeting_titles() -> dict[str, str]:
-    """{meeting id: the title you gave it} (missing or unreadable file: none)."""
+def read_titles_record() -> tuple[dict[str, str], bool] | None:
+    """(the record's titles, whether every entry of the record is one of them): ({}, True) when
+    there is no record, None when there is one that cannot be read as version 1 (not JSON,
+    another version or shape, no permission)."""
     try:
         data = json.loads(TITLES_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, True
     except (OSError, ValueError):
-        return {}
-    titles = data.get("titles") if isinstance(data, dict) else None
+        return None
+    titles = data.get("titles") if isinstance(data, dict) and data.get("version") == 1 else None
     if not isinstance(titles, dict):
-        return {}
-    return {str(k): v for k, v in titles.items() if isinstance(v, str) and v.strip()}
+        return None
+    kept = {str(k): v for k, v in titles.items() if isinstance(v, str) and v.strip()}
+    return kept, len(kept) == len(titles)
+
+
+def meeting_titles() -> dict[str, str]:
+    """{meeting id: the title you gave it} (no record, or one that cannot be read: none)."""
+    return (read_titles_record() or ({}, True))[0]
 
 
 def save_meeting_titles(titles: dict[str, str]) -> None:
     """Replace the record, atomically (a temporary file next to it, then a rename). A record that
-    cannot be read is kept next to it as .bad, not silently written over."""
+    cannot be read in full (a damaged one, another version's, one with entries that are not
+    titles) is first kept next to it as .bad; one that cannot even be opened is not written over."""
     TITLES_FILE.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        json.loads(TITLES_FILE.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError):
-        with contextlib.suppress(OSError):
-            shutil.copyfile(TITLES_FILE, TITLES_FILE.with_name(TITLES_FILE.name + ".bad"))
+    if not (read_titles_record() or (None, False))[1]:
+        shutil.copyfile(TITLES_FILE, TITLES_FILE.with_name(TITLES_FILE.name + ".bad"))   # (raises: not written over)
     fd, tmp = tempfile.mkstemp(prefix=f".{TITLES_FILE.name}.", dir=TITLES_FILE.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:

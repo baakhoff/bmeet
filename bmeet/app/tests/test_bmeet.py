@@ -23,6 +23,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import fcntl
+import gc
 import importlib.machinery
 import importlib.util
 import io
@@ -220,6 +221,8 @@ sys.modules[_loader.name] = vn  # dataclasses look the module up
 _loader.exec_module(vn)
 QApplication = vn.QApplication
 app = QApplication.instance() or QApplication(["bmeet-test"])
+from PyQt6 import sip  # noqa: E402
+from PyQt6.QtCore import QEvent  # noqa: E402
 if sys.platform == "darwin":
     # Qt's moveToTrash puts files into your own Trash on a Mac (Linux's goes to $XDG_DATA_HOME/Trash,
     # here the work dir): keep the tests' files out of it, in the place the tests look.
@@ -947,8 +950,7 @@ class B_WindowTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.win.force_quit = True
-        cls.win.close()
+        close_window(cls.win)
 
     def setUp(self):
         self.errors.clear()
@@ -1014,7 +1016,7 @@ class B_WindowTests(unittest.TestCase):
             sh = detached[-1]
             self.assertEqual(sh[:2], ["/bin/sh", "-c"])
             self.assertEqual(sh[4:], [str(os.getpid()), sys.executable, str(vn.CTL_PATH), w2.page()])
-            w2.deleteLater()
+            close_window(w2)
         finally:
             vn.run_detached, vn.open_url, vn.__version__ = orig
             cache.unlink(missing_ok=True)
@@ -1657,8 +1659,29 @@ class B_WindowTests(unittest.TestCase):
         self.assertEqual(w2.page(), "files")
         self.assertEqual(w2.transcribe_page.options()["engine"], "small")  # saved by start_ready
         self.assertTrue(w2.transcribe_page.log_toggle.isChecked())
-        w2.force_quit = True
-        w2.close()
+        close_window(w2)
+
+    def test_41_a_closed_window_is_gone_with_its_timers_and_commands(self):
+        """close_window() deletes the window. One that lived on after its test kept its timers,
+        which started commands (the update check); when one ended after Python's garbage
+        collector had cleared its handlers, the tests crashed (2026-12-01)."""
+        w = new_window()
+        ended = []
+        proc = vn.run_command(w.meetings_page, [sys.executable, "-I", "-c", "import time; time.sleep(30)"],
+                              lambda code, out, err: ended.append(code))
+        self.assertTrue(proc.waitForStarted(5000))
+        pid = proc.processId()
+        timers = [t for t in w.findChildren(vn.QTimer) if t.isActive()]
+        self.assertTrue(timers)                                  # (its poll, at least)
+        close_window(w)
+        self.assertTrue(sip.isdeleted(w))
+        self.assertTrue(all(sip.isdeleted(t) for t in timers))
+        self.assertEqual(ended, [-1])                            # stopped as it closed, its handler called once
+        with self.assertRaises(ProcessLookupError):              # (and reaped)
+            os.kill(pid, 0)
+        gc.collect()
+        wait_until(lambda: False, 0.3)                           # nothing of it is left to run
+        self.assertEqual(ended, [-1])
 
 
 # ============================================================================ single instance
@@ -1877,8 +1900,7 @@ class D_RealTranscribeTests(unittest.TestCase):
             self.assertEqual(win.files_page.item_for(win.files_page.current_key()).text(4), "Done")
         finally:
             vn.TRANSCRIBE = orig
-            win.force_quit = True
-            win.close()
+            close_window(win)
 
 
 # ============================================================================ settings files, helpers
@@ -1913,9 +1935,16 @@ def new_window() -> vn.MainWindow:
 
 
 def close_window(w: vn.MainWindow) -> None:
+    """Close a test's window and delete it at once, with its timers and anything it still runs.
+    deleteLater() alone never deletes it here: no event loop runs outside app.exec(), and it hands
+    the window to Qt, so Python does not delete it either. Such a window lived on after its test,
+    its timers still starting commands (the update check, three seconds after it opened); once
+    Python's garbage collector had cleared their handlers, a command that ended called one, and
+    the tests crashed (SIGSEGV, 2026-12-01)."""
     w.force_quit = True
     w.close()
     w.deleteLater()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
     app.processEvents()
     vn.texts.use("en")
 

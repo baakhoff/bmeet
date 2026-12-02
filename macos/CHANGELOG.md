@@ -7,7 +7,7 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.11.0] - 2026-12-02
 
 ### Added
 - **Meeting summaries through Claude, Codex or an API key, set up in Settings → Summaries (off until you turn them on):** once a meeting's transcript is final (after the speaker pass, however it ended, or at stop with speakers off), BMeet puts a summary above it (overview, decisions, action items, open questions, in the transcript's language), made by your Claude subscription (through the Claude Code you installed and signed in to), your ChatGPT subscription (through Codex) or an Anthropic or OpenAI API key. The page shows whether the program is found and signed in (*Sign In…* opens Terminal with the program's own login), saves an API key to the Keychain (shown afterwards only as saved; BMeet.app never reads or writes the Keychain itself: `bmeet-summarize` does, through `/usr/bin/security`), picks the model, turns *Summarise each meeting by itself* on or off and tests the connection. `summary`, `summary-model` and `summary-auto` are the files; the BMeet window has *Summarise* / *Summarise Again*, and `bmeet-ctl summarize` and `bmeet-ctl summary` work from Terminal. The Claude route runs `claude --safe-mode` with no tools and no saved session, so none of your `CLAUDE.md`, memory or hooks reaches the prompt. **This is the one thing BMeet sends off your Mac: the transcript's text, to Anthropic or OpenAI, and only when you turn it on** ([docs/summaries.md](https://github.com/baakhoff/bmeet/blob/main/docs/summaries.md)).
@@ -189,7 +189,8 @@ curl -fsSL https://raw.githubusercontent.com/baakhoff/bmeet/main/install.sh | ba
   - bmeet-ctl's commands to BMeet.app.
 - **The app's tests on a Mac:** they run there too (`BMEET_PLATFORM=linux` runs the Linux window with its fake voxtype), and keep their files out of your own Trash.
 
-[Unreleased]: https://github.com/baakhoff/bmeet/compare/macos-v0.10.0...main
+[Unreleased]: https://github.com/baakhoff/bmeet/compare/macos-v0.11.0...main
+[0.11.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.11.0
 [0.10.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.10.0
 [0.9.1]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.9.1
 [0.9.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.9.0

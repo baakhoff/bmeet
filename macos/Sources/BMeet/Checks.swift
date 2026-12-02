@@ -1,6 +1,6 @@
 // BMeet's check modes, run from the command line by macos/tests/test_settings.py. None shows
-// anything: no menu bar icon, no window on the screen (the Settings window is built and drawn
-// off screen), no dictation panel, no notification, no question from macOS. None touches the
+// anything: no menu bar icon, no window on the screen (the Settings window and the dictation
+// panel are built and drawn off screen), no notification, no question from macOS. None touches the
 // real settings: each needs BMEET_RUNTIME_ROOT and XDG_CONFIG_HOME (a test's own folders), and
 // --control-check also BMEET_PYTHON (a stand-in for BMeet's Python, so nothing records). None runs
 // a summary, opens Terminal or a web page, or reads or writes the Keychain: Settings → Summaries asks
@@ -34,6 +34,13 @@ enum Checks {
                      up:ACTION (a release that never comes) mic:yes|no (answers the question)
                      settle switch:on|off dictation:on|off modifiers:FLAGS,FLAGS,... (what the
                      paste sees at each look: ctrl+option, option, none)
+               BMeet --panel-check ITEM... [--lang en|ru] [--picture DIR] [--appearance light|dark]
+                     the dictation panel at the bottom of the screen, off screen, as it shows the
+                     words while you speak: its frame, the words it shows and in how many lines, the
+                     texts cut short (JSON; exit 1 if it leaves the screen, takes more than two lines,
+                     cuts a text short or loses the newest word). ITEM: words:TEXT draft:TEXT
+                     live:on|off transcribing screen:W,H (the screen's visible size in points;
+                     1440,875 without it) before:TEXT (words the same panel showed first)
                BMeet --control-check
                      the control socket in $BMEET_RUNTIME_ROOT/bmeet, headless: one JSON line per op
                BMeet --hotkey-check
@@ -65,11 +72,12 @@ enum Checks {
             case "--help", "-h":
                 print(usage)
                 return .exit(0)
-            case "--settings-check", "--menu-check", "--settings-act", "--control-check", "--hotkey-check", "--talk-check":
+            case "--settings-check", "--menu-check", "--settings-act", "--control-check", "--hotkey-check", "--talk-check",
+                 "--panel-check":
                 guard mode == nil else { complain("one check at a time"); return .exit(2) }
                 mode = arg
                 if arg == "--settings-check" { guard let v = value(arg) else { return .exit(2) }; page = v }
-                if arg == "--settings-act" || arg == "--talk-check" { while let a = args.first, !a.hasPrefix("--") { acts.append(a); args.removeFirst() } }
+                if arg == "--settings-act" || arg == "--talk-check" || arg == "--panel-check" { while let a = args.first, !a.hasPrefix("--") { acts.append(a); args.removeFirst() } }
             case "--lang":
                 guard let v = value(arg), Interface.languages.contains(where: { $0.code == v }) else {
                     complain("--lang is en or ru")
@@ -120,6 +128,7 @@ enum Checks {
         case "--settings-act": return .exit(settingsAct(acts))
         case "--hotkey-check": return .exit(hotkeyCheck())
         case "--talk-check": return .exit(talkCheck(acts))
+        case "--panel-check": return .exit(panelCheck(acts, picture: picture))
         default: return .app(checking: true)
         }
     }
@@ -273,6 +282,56 @@ enum Checks {
             return found
         }
         return found + view.subviews.flatMap(texts)
+    }
+
+    // MARK: the dictation panel
+
+    /// The dictation panel as it would show these words, laid out off screen and never shown.
+    private static func panelCheck(_ items: [String], picture: String?) -> Int32 {
+        var final = "", draft = "", live = true, listening = true, before: String?
+        var visible = NSRect(x: 0, y: 0, width: 1440, height: 875)
+        for item in items {
+            let parts = item.split(separator: ":", maxSplits: 1).map(String.init)
+            let value = parts.count > 1 ? parts[1] : ""
+            switch parts.first ?? "" {
+            case "words": final = value
+            case "draft": draft = value
+            case "before": before = value
+            case "live" where ["on", "off"].contains(value): live = value == "on"
+            case "transcribing" where parts.count == 1: listening = false
+            case "screen":
+                let size = value.split(separator: ",").compactMap { Double($0) }
+                guard size.count == 2, size.allSatisfy({ $0 >= 200 && $0 <= 10_000 }) else {
+                    complain("screen:W,H is the screen's visible size in points")
+                    return 2
+                }
+                visible = NSRect(x: 0, y: 0, width: size[0], height: size[1])
+            default:
+                complain("no panel item \(item): words:TEXT draft:TEXT live:on|off transcribing screen:W,H before:TEXT")
+                return 2
+            }
+        }
+        let panel = DictationPanel()
+        // (show sets the first line and, in a check, stops there: it never makes the window)
+        panel.show(final: final, draft: draft, listening: listening, live: live, language: Settings.language)
+        // The panel is made once and kept: what it showed before (earlier in the dictation, or the
+        // last one) must leave nothing behind in how it lays out these words.
+        if let before { _ = panel.layOut(final: before, draft: "", live: true, in: visible) }
+        let laid = panel.layOut(final: final, draft: draft, live: live, in: visible)
+        // the words it shows: all of them, or "…" and their end
+        let words = live ? final + (draft.isEmpty ? "" : (final.isEmpty ? "" : " ") + draft) : ""
+        let keepsNewest = laid.shown == words || (laid.shown.hasPrefix("…") && words.hasSuffix(laid.shown.dropFirst()))
+        let inside = visible.contains(laid.frame)
+        let resized = laid.frame != laid.asked
+        out(["frame": [laid.frame.minX, laid.frame.minY, laid.frame.width, laid.frame.height],
+             "asked": [laid.asked.minX, laid.asked.minY, laid.asked.width, laid.asked.height], "resized": resized,
+             "visible": [visible.width, visible.height], "inside": inside, "shown": laid.shown,
+             "lines": laid.lines, "cut": laid.cut, "status": panel.statusText, "newest_shown": keepsNewest])
+        if let picture, let window = panel.windowForCheck {
+            try? FileManager.default.createDirectory(atPath: picture, withIntermediateDirectories: true)
+            draw(window, to: URL(fileURLWithPath: picture).appendingPathComponent("panel.png").path)
+        }
+        return inside && !resized && laid.lines <= DictationPanel.lines && laid.cut.isEmpty && keepsNewest ? 0 : 1
     }
 
     // MARK: the menu

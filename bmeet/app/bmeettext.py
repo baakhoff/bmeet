@@ -676,4 +676,21 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "Could not make the summary": "Не удалось составить резюме",
     "The summary still uses the old names: Summarise Again updates it.":
         "В резюме остались прежние имена: «Составить резюме заново» обновит его.",
+    # -- rename a meeting
+    "Rename…": "Переименовать…",
+    "Change this meeting's title; the files keep their names":
+        "Изменить название этой встречи; файлы сохранят свои имена",
+    "Rename meeting": "Переименовать встречу",
+    "Stop the meeting before renaming it": "Остановите встречу, чтобы переименовать ее",
+    "Wait until the meeting is saved": "Подождите, пока встреча сохранится",
+    "Could not rename the meeting": "Не удалось переименовать встречу",
+    "{file} cannot be read": "{file} не удается прочитать",
+    "A meeting needs a title.": "У встречи должно быть название.",
+    "The title is too long: at most {n} characters.": "Название слишком длинное: не больше {n} символов.",
+    "Renamed to “{title}”": "Встреча переименована: «{title}»",
+    "bmeet-ctl is missing, so the new title cannot be kept":
+        "Нет bmeet-ctl, поэтому новое название не сохранить",
+    "The new title could not be saved: {why}": "Не удалось сохранить новое название: {why}",
+    "{file} changed while you were renaming. Nothing was changed.":
+        "{file} изменился, пока вы переименовывали. Ничего не изменено.",
 }

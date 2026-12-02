@@ -39,7 +39,7 @@ It is off until you do. The audio and the voices never leave the computer.
 - By hand: *Summarise* / *Summarise Again* in the BMeet window's meeting page (greyed, with the
   reason, while summaries are off, a speaker pass runs or a summary is being made), and
   `bmeet-ctl summarize ID|FILE`. After *Name speakers…* the summary still has the old names: the
-  window says so, and *Summarise Again* updates it.
+  window says so, and *Summarise Again* updates it. A meeting renamed in the window keeps its new title through both: the title line is not part of what a summary changes.
 
 ## Set it up
 

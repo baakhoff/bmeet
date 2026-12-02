@@ -26,6 +26,7 @@ window, in English or Russian: see [docs/macos.md](docs/macos.md).
   - A few minutes later it is replaced by one where the other side is split by voice: **You**, **Person 1**, **Person 2**, … Each line sits under whoever said it, in the order it was said, and the speech your microphone picked up from your speakers is left out. A 1-hour Russian meeting takes about 1 minute on a Core Ultra 7 258V (other languages, with Whisper: ~7 minutes).
   - The audio is held in RAM only until that is done, then deleted. It never reaches the disk.
   - **Tidy text:** fillers (э-э, а-а, хмм, um), stutters and doubled words are left out (`npu-transcribe --verbatim` keeps them).
+  - **Title:** *Rename…* in the app (or F2) changes a meeting's title, "Meeting 2026-11-30 14:37" until you do. The transcript's first line changes with it and nothing else in the file does; the files keep their date-time names. Not while the meeting records or is being saved, its speakers are being told apart, or the app is making its summary ([docs/voxtype.md](docs/voxtype.md#meeting-mode)).
   - **Names:** *Name speakers…* in the app turns *Person 1* into *Viktor*. If you let it remember voices, later meetings call Viktor by name on their own.
   - **Muted means muted:** with the small Chrome extension loaded, what you say while muted in Google Meet or a Slack huddle is left out of the transcript (see [Chrome extension](#chrome-extension)).
 - **Meeting summaries, off until you turn them on:** once a transcript is final, BMeet can add a summary above it (overview, decisions, action items, open questions, in the meeting's language), made by the AI you already pay for: your Claude subscription (through the Claude Code you installed), your ChatGPT subscription (through Codex) or an Anthropic or OpenAI API key. On a Mac, Settings → Summaries sets it up; the window's *Summarise* does one on request. It is the one feature that sends something off your computer: the transcript's text, and only then ([docs/summaries.md](docs/summaries.md), [Privacy](#privacy)).
@@ -207,7 +208,7 @@ bash ~/.local/share/bmeet/src/uninstall.sh
 ```
 
 - **What it removes:** everything the installer added, including the packages it installed, unless they were there before.
-- **What it keeps:** your meeting transcripts, transcripts next to your files, and the Whisper and speaker models. Add `--purge` to also delete the models and caches. Intel's NPU driver also stays.
+- **What it keeps:** your meeting transcripts and the titles you gave them (`~/.local/share/bmeet/meeting-titles.json`), transcripts next to your files, and the Whisper and speaker models. Add `--purge` to also delete the models and caches. Intel's NPU driver also stays.
 
 ## How it fits together
 

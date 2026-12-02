@@ -7,7 +7,8 @@
 #
 # Always deleted, as on Linux: the remembered voices (~/.local/share/bmeet/voices), and
 # remembering them is turned off. Never deleted: meeting transcripts (~/Documents/Meetings, the
-# meeting index in ~/.local/share/bmeet/meetings), transcripts next to your media files, the
+# meeting index in ~/.local/share/bmeet/meetings, the titles you gave them in
+# ~/.local/share/bmeet/meeting-titles.json), transcripts next to your media files, the
 # transcription history and your other settings (~/.config/bmeet). macOS's permissions for BMeet
 # (Microphone, System Audio Recording, Accessibility) stay listed in System Settings until you
 # remove them. Homebrew's python@3.13 and ffmpeg and Apple's Command Line Tools stay installed.
@@ -25,7 +26,7 @@ for a in "$@"; do
     case "$a" in
         --purge) purge=1 ;;
         --keep-system) ;;
-        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
         *) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -62,7 +63,7 @@ say "Chrome extension's helper"
 [ -f "$src/bmeet/chrome/install-user.sh" ] && { bash "$src/bmeet/chrome/install-user.sh" --uninstall || true; }
 
 say "Commands, program files, Python environment"
-for f in npu-transcribe bmeet-ctl bmeet bmeet-chrome-host; do
+for f in npu-transcribe bmeet-ctl bmeet-summarize bmeet bmeet-chrome-host; do
     if [ -f "$HOME/.local/bin/$f" ] && grep -q "BMeet" "$HOME/.local/bin/$f" 2>/dev/null; then
         rm -f "$HOME/.local/bin/$f"
     fi

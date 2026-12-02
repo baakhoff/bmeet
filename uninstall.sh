@@ -7,8 +7,9 @@
 #   --purge         also delete the Whisper and speaker models (~/.local/share/npu-models),
 #                   the NPU compile cache and the download cache
 #
-# Never deleted: meeting transcripts (~/Documents/Meetings, voxtype's meetings database),
-# transcripts written next to your media files, and the transcription history.
+# Never deleted: meeting transcripts (~/Documents/Meetings, voxtype's meetings database) and the
+# titles you gave them (~/.local/share/bmeet/meeting-titles.json), transcripts written next to
+# your media files, and the transcription history.
 set -euo pipefail
 
 src="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -37,6 +38,8 @@ bash "$src/bmeet/plasmoid/install-user.sh" --uninstall || true
 say "BMeet app"
 bash "$src/bmeet/app/install-user.sh" --uninstall || true
 [ -f "$src/bmeet/chrome/install-user.sh" ] && { bash "$src/bmeet/chrome/install-user.sh" --uninstall || true; }
+say "bmeet-summarize"
+bash "$src/bmeet/summarize/install-user.sh" --uninstall || true
 say "npu-transcribe"
 bash "$src/transcribe/install-user.sh" --uninstall || true
 say "voxtype (per-user)"
@@ -66,8 +69,11 @@ fi
 
 say "Program files"
 if [ "$src" = "$root/src" ]; then
-    rm -rf "$root"
+    # (all but the titles you gave your meetings: their transcripts stay, and so do their names)
+    find "$root" -mindepth 1 -maxdepth 1 ! -name meeting-titles.json -exec rm -rf {} +
+    rmdir "$root" 2>/dev/null || true
     echo "  removed $root"
+    [ ! -e "$root/meeting-titles.json" ] || echo "  kept $root/meeting-titles.json (the titles you gave your meetings)"
 else
     rm -rf "$root/venv" "$root/src" "$root/voices"   # (voices: remembered voice fingerprints)
     rmdir "$root" 2>/dev/null || true

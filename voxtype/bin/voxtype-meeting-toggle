@@ -23,6 +23,10 @@
 # recorded for the speaker pass, which splits it by voice: You, Person 1, Person 2, ...
 # (Until the pass replaces it, the transcript has everyone under Room: the live one.)
 #
+# Summary (BMeet, off until ~/.config/bmeet/summary names a route): once the transcript is final,
+# `bmeet-summarize --auto FILE` makes the meeting's summary (docs/summaries.md): after the speaker
+# pass, whatever way it ended (the unit's ExecStopPost), or at once when there is none.
+#
 # Bound to Meta+Alt+M (voxtype-meeting.desktop) and Meta+Alt+Shift+M (in person,
 # voxtype-meeting-in-person.desktop); see docs/voxtype.md.
 #   voxtype-meeting-toggle [--in-person]             toggle
@@ -39,6 +43,7 @@ BIN_DIR="$HOME/.local/bin"
 SPEAKERS_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/bmeet/speakers"
 REMEMBER_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/bmeet/remember-voices"
 LIVE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/bmeet/live-transcript"
+SUMMARY_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/bmeet/summary"
 VOICES_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/bmeet/voices"
 AUDIO_ROOT="${XDG_RUNTIME_DIR:-/tmp}/bmeet/meeting-audio"
 MEETING_DB="${BMEET_MEETING_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/voxtype/meetings/index.db}"
@@ -51,6 +56,17 @@ notify() {  # best effort; never fail the toggle because of a notification
 
 meeting_state() {  # first line of the daemon's state file: recording|paused|idle
     head -n1 "$STATE_FILE" 2>/dev/null || echo idle
+}
+
+summary_on() {  # a way to make summaries is chosen (the file says anything but off), and installed
+    local route
+    route="$(head -n1 "$SUMMARY_FILE" 2>/dev/null | tr -d '[:space:]')"
+    [ -n "$route" ] && [ "$route" != off ] && [ -x "$BIN_DIR/bmeet-summarize" ]
+}
+
+summarize_auto() {  # $1 the final transcript: bmeet-summarize --auto starts its summary, detached
+    summary_on || return 0
+    "$BIN_DIR/bmeet-summarize" --auto "$1" >/dev/null 2>&1 || true
 }
 
 speakers_on() {
@@ -149,23 +165,32 @@ live_copy() {  # $1 recording name, $2 the Markdown copy: the live transcript in
 speaker_pass() {  # $1 recording name, $2 the Markdown copy to replace
     local dir="$AUDIO_ROOT/$1"
     systemctl --user stop "$REC_UNIT.service" 2>/dev/null || true  # (it also ends on "idle")
-    [ -d "$dir" ] || return 0
-    if ! compgen -G "$dir/part-*.wav" >/dev/null; then  # nothing recorded
-        rm -rf "$dir"
+    if [ ! -d "$dir" ]; then  # no speaker pass: this transcript is the final one
+        summarize_auto "$2"
         return 0
     fi
-    local voices=()
+    if ! compgen -G "$dir/part-*.wav" >/dev/null; then  # nothing recorded
+        rm -rf "$dir"
+        summarize_auto "$2"
+        return 0
+    fi
+    local voices=() summary=()
     [ "$(head -n1 "$REMEMBER_FILE" 2>/dev/null)" = on ] && voices=(--voices "$VOICES_DIR")
+    # (the pass's unit ends, however it ends: done, failed, stopped; then the summary is started)
+    if summary_on; then
+        summary=(-p "ExecStopPost=-$BIN_DIR/bmeet-summarize --auto \"$2\"")
+    fi
     # ExecStopPost deletes the audio however the pass ends (done, failed, stopped, logout).
     # The marker tells bmeet-ctl (and so the app) that the pass is running, and which
     # transcript it is going to replace.
     printf '%s\n' "$2" > "$dir/speaker-pass"
     if systemd-run --user --quiet --collect --unit="bmeet-speakers-$1" -p Nice=10 \
-            -p "ExecStopPost=/usr/bin/rm -rf $dir" \
+            -p "ExecStopPost=/usr/bin/rm -rf $dir" "${summary[@]}" \
             "$BIN_DIR/npu-transcribe" --meeting "$dir" --output "$2" "${voices[@]}" --notify; then
         return 0
     fi
     rm -rf "$dir"
+    summarize_auto "$2"
     notify "Speakers not told apart" "Could not start npu-transcribe; the transcript has You/Remote only" dialog-warning
 }
 

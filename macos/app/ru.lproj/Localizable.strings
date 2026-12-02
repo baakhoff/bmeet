@@ -80,28 +80,6 @@
 "Could not look for updates" = "Не удалось проверить обновления";
 "bmeet-ctl did not answer" = "bmeet-ctl не ответил";
 
-/* The island around the camera: the short text beside the camera, then the island open */
-/* after a language's name: Английский · в буфер обмена */
-"to the clipboard" = "в буфер обмена";
-"Online meeting" = "Онлайн-встреча";
-"In-person meeting" = "Очная встреча";
-"Paused. Nothing is recorded until you resume." = "Пауза. Пока вы не продолжите, ничего не записывается.";
-"Recording your microphone. The voices are told apart when you stop." = "Записывается ваш микрофон. Голоса будут различены, когда вы остановите встречу.";
-"Recording your microphone and what your Mac plays." = "Записываются ваш микрофон и звук Mac.";
-"Speakers" = "Собеседники";
-"The transcript is updated in a few minutes." = "Расшифровка обновится через несколько минут.";
-"Saved" = "Сохранено";
-"Transcript saved" = "Расшифровка сохранена";
-"Failed" = "Сбой";
-"Speakers not told apart" = "Собеседники не различены";
-"The transcript stays as it was written during the meeting." = "Расшифровка останется такой, какой была записана во время встречи.";
-/* the island's buttons */
-"Stop" = "Стоп";
-"Pause" = "Пауза";
-"Resume" = "Продолжить";
-"Open" = "Открыть";
-"OK" = "ОК";
-
 /* Settings: the pages */
 "General" = "Основные";
 "Features" = "Функции";
@@ -151,11 +129,6 @@
 "Later meetings call the people you named by their names. BMeet keeps a voice fingerprint of each: biometric data about other people, so turn it on only where that is fine. Turning it off forgets them all." = "В следующих встречах названные вами люди получают свои имена. BMeet хранит отпечаток голоса каждого, а это биометрические данные других людей: включайте это, только где это допустимо. Если выключить, BMeet забудет все голоса.";
 "File transcription" = "Расшифровка файлов";
 "Turns audio and video files into text: Transcribe a File… in the menu, the BMeet window and Finder's Quick Actions." = "Превращает аудио- и видеофайлы в текст: «Расшифровать файл…» в меню, окно BMeet и Быстрые действия в Finder.";
-/* the dictation's caption where the island around the camera shows */
-"Speak, and the text is pasted where you were typing or put on the clipboard. Around the camera, BMeet shows that it listens." = "Говорите, и текст вставится туда, где вы печатали, или попадет в буфер обмена. Что BMeet слушает, видно вокруг камеры.";
-"Show BMeet around the camera" = "Показывать BMeet вокруг камеры";
-"Dictation and meetings show around the camera; click there for their controls." = "Диктовка и встречи видны вокруг камеры; нажмите туда, чтобы управлять ими.";
-"This Mac's screen has no camera housing." = "На экране этого Mac нет выреза для камеры.";
 "A feature that is off leaves BMeet's menu and shortcuts. The transcripts you have stay in the BMeet window." = "Выключенная функция исчезает из меню BMeet и сочетаний клавиш. Готовые расшифровки остаются в окне BMeet.";
 "Remember voices?" = "Запоминать голоса?";
 "BMeet will keep a voice fingerprint of each person in your meetings, 192 numbers from which no audio or words can be recovered, and later meetings call the people you named by their names. Fingerprints are biometric data about other people: turn this on only where that is fine." = "BMeet будет хранить отпечаток голоса каждого участника ваших встреч, 192 числа, по которым нельзя восстановить ни звук, ни слова, и в следующих встречах названные вами люди получат свои имена. Отпечатки голоса — биометрические данные других людей: включайте это, только где это допустимо.";
@@ -192,7 +165,7 @@
 
 /* Settings → About */
 "Version %@" = "Версия %@";
-"Dictation, meeting transcripts and file transcription on this Mac's Neural Engine. What you say stays on this Mac." = "Диктовка, расшифровка встреч и файлов на Neural Engine этого Mac. Сказанное вами остается на этом Mac.";
+"Dictation, meeting transcripts and file transcription on this Mac's Neural Engine. What you say stays on this Mac unless you turn on summaries." = "Диктовка, расшифровка встреч и файлов на Neural Engine этого Mac. Сказанное вами остается на этом Mac, если вы не включите резюме.";
 "Check Now" = "Проверить";
 "Update…" = "Обновить…";
 "What's New" = "Что нового";
@@ -218,3 +191,48 @@
 "Automatic: BMeet listens to the first seconds of each dictation and picks one of the languages that are on." = "Автоматически: BMeet слушает первые секунды каждой диктовки и выбирает один из включенных языков.";
 "Hold the dictation shortcut to talk" = "Удерживать сочетание диктовки, пока говорите";
 "Hold it while you speak and let go to stop and paste. A short press still starts a dictation, and the next press stops it." = "Удерживайте его, пока говорите, и отпустите, чтобы остановить диктовку и вставить текст. Короткое нажатие, как и раньше, начинает диктовку, а следующее заканчивает диктовку.";
+
+/* Settings: Summaries */
+"Summaries" = "Резюме";
+"Claude (your Claude subscription, through Claude Code)" = "Claude (ваша подписка Claude, через Claude Code)";
+"ChatGPT (your ChatGPT subscription, through Codex)" = "ChatGPT (ваша подписка ChatGPT, через Codex)";
+"Anthropic API key" = "Ключ API Anthropic";
+"OpenAI API key" = "Ключ API OpenAI";
+"BMeet runs the Claude Code you installed and signed in to, with no tools and none of your own settings or memory. It never reads your login." = "BMeet запускает установленный вами Claude Code, в который вы вошли, без инструментов и без ваших настроек и памяти. Ваш вход BMeet никогда не читает.";
+"BMeet runs the Codex you installed and signed in to with your ChatGPT account, in its most restricted mode. It never reads your login." = "BMeet запускает установленный вами Codex, в который вы вошли своим аккаунтом ChatGPT, в самом ограниченном режиме. Ваш вход BMeet никогда не читает.";
+"BMeet sends the meeting's text to Anthropic's API with your own key." = "BMeet отправляет текст встречи в API Anthropic с вашим ключом.";
+"BMeet sends the meeting's text to OpenAI's API with your own key." = "BMeet отправляет текст встречи в API OpenAI с вашим ключом.";
+"BMeet makes no summaries and sends nothing anywhere." = "BMeet не составляет резюме и ничего никуда не отправляет.";
+"Connect with:" = "Подключение:";
+"Status:" = "Состояние:";
+"API key:" = "Ключ API:";
+"Model:" = "Модель:";
+"Sign In…" = "Войти…";
+"Get Claude Code…" = "Скачать Claude Code…";
+"Get Codex…" = "Скачать Codex…";
+"Check Again" = "Проверить снова";
+"Save" = "Сохранить";
+"Remove" = "Удалить";
+"Press Return to save it. It is kept in your Keychain, never in a file of BMeet's, and shown here only as saved." = "Нажмите Return, чтобы сохранить его. Он хранится в вашей Связке ключей, а не в файле BMeet, и показывается здесь только как сохраненный.";
+"Optional: leave it empty for the default. Choosing another way to connect clears it." = "Не обязательно: оставьте пустым, чтобы использовалась модель по умолчанию. При выборе другого способа подключения поле очищается.";
+"Summarise each meeting by itself" = "Составлять резюме каждой встречи автоматически";
+"When a meeting's transcript is final, BMeet puts its summary above it. The BMeet window and bmeet-ctl summarize make one whenever you ask." = "Когда расшифровка встречи готова, BMeet помещает резюме над ней. Окно BMeet и команда bmeet-ctl summarize составляют резюме, когда вы попросите.";
+"Test Connection" = "Проверить соединение";
+"A summary sends the meeting's text to Anthropic or OpenAI, depending on how you connect. The audio and the voices never leave this Mac, and nothing is sent while this is off." = "Для резюме текст встречи отправляется в Anthropic или OpenAI, в зависимости от способа подключения. Аудио и голоса никогда не покидают этот Mac, а пока резюме выключены, ничего не отправляется.";
+"Checking…" = "Проверяем…";
+"%@ is installed: %@" = "%@ установлен: %@";
+"%@ is not installed" = "%@ не установлен";
+"Signed in as %@" = "Вход выполнен: %@";
+"Signed in" = "Вход выполнен";
+"Not signed in" = "Вход не выполнен";
+"A key is saved in your Keychain" = "Ключ сохранен в вашей Связке ключей";
+"No key saved yet" = "Ключ еще не сохранен";
+"Ready. The default model is %@." = "Готово к работе. Модель по умолчанию: %@.";
+"the program's own" = "собственная модель программы";
+"Key saved" = "Ключ сохранен";
+"Paste your key" = "Вставьте ключ";
+"Default" = "По умолчанию";
+"Testing…" = "Проверяем соединение…";
+"BMeet could not run its summary tool: run the installer again" = "BMeet не смог запустить свою программу резюме: запустите установщик еще раз";
+"The key could not be saved" = "Ключ не удалось сохранить";
+"The key could not be removed" = "Ключ не удалось удалить";

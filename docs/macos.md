@@ -85,7 +85,13 @@ BMeet lives in the menu bar: a microphone. It turns red while you dictate or a m
 
 A feature turned off in Settings → Features is gone from the menu and its shortcuts are free for other apps; the menu shows only what is on (with everything off, its first line says so). A meeting that runs can always be stopped from the menu, even with meetings turned off.
 
-While you dictate, a small panel at the bottom of the screen shows the words as you say them. It is underlined while a word may still change, and it floats over full-screen apps too. It never takes the keyboard focus, so the text goes where you were typing. When you stop, BMeet puts the text on the clipboard, presses ⌘V, and gives you your clipboard back. `~/.config/bmeet/live-dictation` saying `off` hides the words (the panel then only shows *Listening…*). On a Mac whose screen has a camera housing, the island around the camera shows all of this instead while it is on, and the panel stays hidden ([below](#around-the-camera)).
+While you dictate, a small panel at the bottom of the screen shows the words as you say them. It is underlined while a word may still change, and it floats over full-screen apps too. It keeps its width and two lines of words: in a long dictation the newest words stay in view and the earlier ones give way to "…" (all of them are pasted). It never takes the keyboard focus, so the text goes where you were typing. When you stop, BMeet puts the text on the clipboard, presses ⌘V, and gives you your clipboard back. `~/.config/bmeet/live-dictation` saying `off` hides the words (the panel then only shows *Listening…*).
+
+### Renaming a meeting
+
+*Rename…* in the BMeet window's Meetings page (also in the list's context menu, and **F2**) asks for a new title, prefilled with the current one. The title is tidied (line breaks, tabs and runs of spaces become one space; at most 200 characters; it cannot be empty) and shows in the list, the meeting's header, the search, the delete question and the file names the export suggests. The transcript's own first line, `# Title`, changes with it, and the same line in its `-speakers.md` next to it; everything else in the file is kept byte for byte (Meeting Info, summary, speakers, text, line endings). It is written atomically, and if the file changed while the dialog was open nothing is changed and the window says so. The files keep their date-time names (`2026-11-30_1437-meeting.md`): BMeet finds a meeting's file by that name, and by the title when two meetings started in the same minute, which is why the title in the file and the title BMeet shows have to be the same.
+
+BMeet keeps the title in a record of its own, `~/.local/share/bmeet/meeting-titles.json` (`{"version": 1, "titles": {meeting id: title}}`, written atomically and readable only by you), and it wins over the title in the meeting index, which BMeet does not change. `bmeet-ctl` reads the same record, so its list (`bmeet-ctl recent`, the menu's *Recent Transcripts*) and its choice of file agree with the window. Deleting the meeting in the window drops its entry. *Rename…* is greyed out, with the reason, while the meeting is recording or just stopped and being saved, while its speaker pass runs (the pass writes the file when it ends) and while a summary is being made from the window; it also looks again at the speaker pass when you press *OK*, as one may have started while the dialog was open. A title you type is shown as text, never as markup, and a lone character that cannot be saved becomes a “?”. A summary that starts by itself after the pass does not tell the window: a rename that lands meanwhile wins, and the summary says so and can be made again. A meeting with no Markdown copy has no file to change: only the record changes. A record that cannot be read as version 1 (damaged, or written by another version) is shown as no titles and, before the next rename replaces it, kept next to it as `meeting-titles.json.bad`; one that cannot be opened is not written over, and the rename says so. The uninstaller keeps the record, as it keeps the transcripts. There is no `bmeet-ctl rename`, and renaming does not rename the files.
 
 ### Hold to talk
 
@@ -97,34 +103,6 @@ The two dictation shortcuts work two ways on the same key. A press starts a dict
 - **A release BMeet never hears** (it let go of the shortcuts while you held the key, for example while Settings → Shortcuts records one) leaves the dictation running as after a tap, and the next press after it is a press again.
 - **The switch:** *Hold the dictation shortcut to talk* in Settings → Shortcuts, `~/.config/bmeet/push-to-talk`, `on` (the default) or `off`. Off, letting go does nothing, as before; it is read each time a key is let go. It is greyed while dictation is off.
 - **Linux** is not touched: KDE's global shortcuts give no release event.
-
-### Around the camera
-
-On a Mac whose screen has a camera housing at the top, BMeet shows what it is doing around it, the way an iPhone shows a call or a timer in its Dynamic Island. macOS has no API for this (Apple's Live Activities are not available on the Mac), so BMeet draws its own: a black shape joined to the housing, its corners rounded to the housing's height.
-
-![Every state of the island, closed and open, on a dark menu bar](macos-island-dark.png)
-
-*The island in each state, closed and open, at the geometry of a MacBook Pro M5 Pro (a housing 70 × 47.5 points in a screen of 1800 × 1182). These are BMeet's own drawing, made off screen by `BMeet --island-check all --picture DIR`, not screenshots. The same on a light menu bar: [macos-island-light.png](macos-island-light.png); in Russian: [macos-island-ru.png](macos-island-ru.png).*
-
-| What BMeet does | Closed: beside the housing | Open: a click on it |
-|---|---|---|
-| nothing | nothing: the housing stays as it is | – |
-| you dictate | a pulsing red dot and the language (*EN*; *AUTO*, *АВТО* in Russian, until *Automatic* has picked one, then *RU*). With *Show the words while you speak* on, it opens downward with the words as you say them, underlined while they may still change | *Listening…*, the language, the words, **Stop** and **Cancel** |
-| it transcribes your last words | a spinner and the language | *Transcribing…*, **Cancel** |
-| an online meeting records | a red dot and the meeting's time | what is recorded, **Pause** and **Stop** |
-| an in-person meeting records | a sign of two people and the time | the same |
-| a meeting is paused | a pause sign and the time | **Resume** and **Stop** |
-| the speaker pass works after a meeting | a spinner and *Speakers* | *Telling speakers apart…*, **Open** (the transcript as it is now) |
-| a transcript was saved | a check mark and *Saved*; it closes by itself 5 seconds later, unless it is open or under the mouse | its file name and **Open** |
-| something failed | a warning sign and *Failed*, until you have opened it and closed it again | what went wrong, **OK**, and **Open** when there is a transcript |
-
-- **One at a time:** a dictation first, then a meeting that records, then a failure, then the speaker pass, then *Saved*. A new meeting ends the last one's *Saved*.
-- **Saved and failed:** *Saved* comes when a speaker pass ends and its transcript has no line saying the voices were not told apart, and when a meeting stops with speakers off and bmeet-meeting says where it saved the transcript. *Failed* comes when that line is there (*Speakers not told apart*), and for a notification of BMeet's that says something failed while a meeting records, stops or has its speakers told apart, or within 30 seconds after one recorded: a meeting not started, a transcript not saved, a recorder that stopped unexpectedly. It shows the notification's title and text. While a file transcription that BMeet started (Finder's services) runs, no notification counts, as it may be the file's. One started from the BMeet window is not told apart yet: if it fails in that time, its failure shows too. A failure that comes while the island cannot show (turned off, the lid closed) is not kept for later: the notification has said it.
-- **Never the keyboard focus:** it never becomes the active window and never activates BMeet, so dictated text still goes where you were typing, and **Stop** pastes there. Clicks outside its shape go through to the menu bar and the apps below.
-- **Closing it:** a click outside it, a second click on it, or Esc. BMeet holds Esc only while the island is open (a shortcut of its own, so it needs no keyboard focus); while it is open, Esc closes it instead of reaching the app in front, and as soon as it closes, Esc is the apps' again.
-- **Motion:** it widens and opens on a spring and grows a little under the mouse, to show it can be clicked. With *Reduce motion* on (System Settings → Accessibility → Display), it fades instead.
-- **Where:** above the menu bar, over full-screen apps, on every Space, on the screen with the housing (the built-in display with its lid open), whichever screen has the menu bar. BMeet measures the housing from macOS (the screen's safe area at the top and the two areas beside the housing), so it follows any housing: a wide, low notch of an older MacBook as well. When a display is added or removed or the resolution changes, it measures again. With the lid closed, on a Mac without a housing, or with the island turned off (Settings → Features → *Show BMeet around the camera*, `~/.config/bmeet/island`), there is no island, and the dictation panel at the bottom of the screen shows the words as before.
-- **Not in it:** file transcriptions and updates. The menu bar icon stays as it is.
 
 ### How it looks
 
@@ -139,7 +117,6 @@ On a Mac whose screen has a camera housing at the top, BMeet shows what it is do
   - *Transcribe a File* offers the engine: *Automatic* (GigaAM v3 for Russian), *GigaAM v3*, *Whisper turbo*, *Whisper small* ([npu-transcribe.md](npu-transcribe.md)).
 - **The menu bar:** each item has an SF Symbol, and the shortcuts show the Mac way, from the same `hotkeys` file. The first line shows the state with a colored dot.
 - **The dictation panel:** a red dot pulses while BMeet listens, next to the language (*AUTO* with *Automatic* until it has picked one, then that language).
-- **The island:** black like the housing and joined to it, with SF Symbols and the system's red, green and yellow for the states ([Around the camera](#around-the-camera)).
 - **The Settings window:** a toolbar with five pages, as in Apple's own apps (below).
 
 ![… and in dark mode](macos-window-dark.png)
@@ -153,9 +130,10 @@ On a Mac whose screen has a camera housing at the top, BMeet shows what it is do
 | Page | What is on it |
 |---|---|
 | **General** | *Language*: BMeet's interface language, *System*, *English* or *Русский* (`interface-language`). *Start BMeet at login* (`start-at-login`). *Check for updates automatically* (`update-check`). *Free memory after*: right after use, 1, 5 (the default), 15, 30 or 60 minutes (`unload-after`): how long a speech model stays in memory after its last use; loading Whisper turbo again takes a few seconds, and a few minutes the first time after an update, while macOS compiles it. *Pasting*: whether macOS lets BMeet paste (Accessibility), with *Allow Pasting…* (shown while dictation is on). *Open in Finder* for the settings folder |
-| **Features** | Switches for **dictation** (`dictation`, with *Show the words while you speak*, `live-dictation`, under it while dictation is on), **online meetings** (`meetings`), **in-person meetings** (`in-person-meetings`), *Tell speakers apart* (`speakers`), *Remember voices* (`remember-voices`), **file transcription** (`file-transcription`) and *Show BMeet around the camera* (`island`, [the island](#around-the-camera)), each with a line on what it does. On a Mac whose screen has no camera housing, the last one is greyed and its line says so. Dictation's line says where BMeet shows that it listens: around the camera, or in the panel at the bottom of the screen |
+| **Features** | Switches for **dictation** (`dictation`, with *Show the words while you speak*, `live-dictation`, under it while dictation is on), **online meetings** (`meetings`), **in-person meetings** (`in-person-meetings`), *Tell speakers apart* (`speakers`), *Remember voices* (`remember-voices`) and **file transcription** (`file-transcription`), each with a line on what it does |
 | **Languages** | The dictation language, chosen among the ones that are on (`language`), with *Automatic* first once two or more are on, and every language Whisper knows with a switch (`languages`), searchable by name or code, names in the interface language, the ones on first. At least one stays on; when the current one is turned off, the first one left takes its place. A note says that Russian goes to GigaAM v3 (or to Whisper, without it), and, with two or more languages on, what *Automatic* does (below) |
 | **Shortcuts** | *Hold the dictation shortcut to talk* (`push-to-talk`, [hold to talk](#hold-to-talk)), with a line on what it does. Each of the five shortcuts, changed by clicking it and pressing the new keys (⌃, ⌥ or ⌘ with a letter, a digit or Space, or an F key alone); ⌫ turns one off, Esc keeps it, *Restore Defaults* (`hotkeys`). Keys that another of BMeet's shortcuts has are refused; a shortcut another app holds says *Taken by another app*. The shortcuts of a feature that is off are greyed: *Off on the Features page* |
+| **Summaries** | How meeting summaries are made (`summary`): *Off* (the default), *Claude* (your subscription, through the Claude Code you installed), *ChatGPT* (your subscription, through Codex), *Anthropic API key* or *OpenAI API key*, with a line on what each does. For Claude and ChatGPT: whether the program is found (and where) and signed in (as whom, as the program says), *Sign In…* (Terminal runs `claude auth login` or `codex login`: your own action) and, while it is missing, *Get Claude Code…* / *Get Codex…* (the official install page). For the API routes: a secure field, saved to the Keychain on Return or *Save* and afterwards shown only as *Key saved*, with *Remove*. *Model* (`summary-model`, optional; the placeholder shows the default; another route clears it), *Summarise each meeting by itself* (`summary-auto`), *Test Connection* (one tiny made-up prompt, and whether an answer came back), and a line on privacy. The page follows `summary` when it changes elsewhere ([docs/summaries.md](summaries.md), [picture](macos-settings-summaries.png)) |
 | **About** | The version, whether a newer release is out with **Check Now** or **Update…** (as the menu's update items), *What's New* (the new release's notes, else this changelog), the models installed and their licences (Whisper and WhisperKit: MIT; GigaAM v3: MIT; Nemotron 3 Diarization: OpenMDW-1.1; TitaNet-small: CC-BY-4.0; BMeet: MIT), github.com/baakhoff/bmeet and *Open Log Folder* |
 
 **A feature that is off** is gone everywhere in BMeet.app, and comes back when it is turned on:
@@ -182,9 +160,11 @@ The meetings and files transcribed before stay in the BMeet window and in *Recen
 | `unload-after` | minutes, 0–60 (default 5): how long a process that waits for work keeps a model after its last use; `0`: right after each use. BMeet.app ends its speech engine after that long without a dictation ([Memory](#memory)) |
 | `live-dictation` | `on` (default on a Mac) or `off`: the words while you speak |
 | `push-to-talk` | `on` (default) / `off`: holding a dictation shortcut records while it is held and letting go stops and pastes ([Hold to talk](#hold-to-talk)); off, a release does nothing |
-| `island` | `on` (default) / `off`: BMeet around the camera housing, on a Mac that has one ([Around the camera](#around-the-camera)); off, the dictation panel at the bottom of the screen shows the words |
 | `speakers` | `on` / `off`: tell meeting speakers apart (Person 1, Person 2, …) |
 | `remember-voices` | `on` / `off` (default): as on Linux; also set in the window's *Name speakers…* |
+| `summary` | `off` (default), `claude`, `codex`, `anthropic` or `openai`: how meeting summaries are made. **The only setting that sends something off the Mac**: with a route chosen, each finished transcript's text goes to Anthropic or OpenAI ([docs/summaries.md](summaries.md)) |
+| `summary-model` | a model name for that route; empty (default): the route's own. Choosing another route in Settings empties it |
+| `summary-auto` | `on` (default) / `off`: summarise each meeting by itself once its transcript is final (after the speaker pass, or at stop with speakers off) |
 | `start-at-login` | `on` / `off` |
 | `update-check` | `on` (default) / `off`: the daily look for a newer release |
 | `hotkeys` | the shortcuts that differ from the defaults, one per line: `dictate = ctrl+option+h`, `dictate-clipboard`, `language`, `meeting`, `meeting-in-person`; modifiers `ctrl`, `option`, `cmd`, `shift`, a key `a`–`z`, `0`–`9`, `space` or `f1`–`f20`; `none` turns one off. Settings → Shortcuts writes it |
@@ -194,7 +174,7 @@ The meetings and files transcribed before stay in the BMeet window and in *Recen
 ```
  ⌃⌥H / menu ──┐
  ⌃⌥M / menu ──┼─> BMeet.app (menu bar, Swift) ─┬─> npu-transcribe --dictate ──> bmeet-record raw (microphone)
- bmeet-ctl ───┘   agent.sock                   │       text events -> the island or the panel; ⌘V at the end
+ bmeet-ctl ───┘   agent.sock                   │       text events -> the panel; ⌘V at the end
                                                └─> bmeet-meeting start|stop (Python)
                                                      ├─ RAM disk on $XDG_RUNTIME_DIR/bmeet/meeting-audio
                                                      ├─ bmeet-record meeting DIR   (mic + Core Audio tap of the system audio)
@@ -215,7 +195,7 @@ The meetings and files transcribed before stay in the BMeet window and in *Recen
 | `$XDG_RUNTIME_DIR` (tmpfs) | macOS has no such variable: `macos/bmeetmac.py` points it at your user's temp folder, the same for every process. The meeting audio goes to a RAM disk that bmeet-meeting mounts there (hidden from Finder) and detaches when no recording is left: it never reaches the disk |
 | systemd user units | bmeet-meeting's "units": detached processes with pid files in `$XDG_RUNTIME_DIR/bmeet/units`, and what to run when each ends |
 | KDE shortcuts, the panel widget | BMeet.app's shortcuts (Carbon hot keys: no Input Monitoring permission) and its menu bar icon |
-| ydotool / wl-copy, KWin's input method | the clipboard, ⌘V (CGEvent; Accessibility), and the island around the camera or the panel at the bottom of the screen |
+| ydotool / wl-copy, KWin's input method | the clipboard, ⌘V (CGEvent; Accessibility), and the panel at the bottom of the screen |
 | Dolphin service menu | BMeet.app's Services (Finder → Quick Actions / Services) |
 | notify-send | BMeet.app's notifications (`bmeetmac.notify`) |
 | The app on the system PyQt6 | the same app on the venv's PyQt6, inside `BMeet.app/Contents/Helpers/BMeet Window.app`: `macos/window/launcher.c` runs Python inside that bundle, so macOS shows *BMeet* with its icon, not *Python* |
@@ -242,7 +222,7 @@ Whisper is the slow part. A 30 s window takes about 1 s in the encoder and ~30 t
 
 ### Automatic dictation language
 
-With *Automatic* (`language` says `auto`, offered with two or more languages on) BMeet picks the language for each dictation by itself, one language for the whole dictation. It records at once and transcribes nothing until the language is known. Once the dictation holds 1.5 s of sound (or when you stop, if that comes first) it asks Whisper which of your languages is spoken, among those only, and from then on the model for that language (GigaAM for Russian, Whisper otherwise) hears the dictation from its first word: nothing said before the decision is lost. The panel and the island show *AUTO* until then, and the language it picked after (*RU*).
+With *Automatic* (`language` says `auto`, offered with two or more languages on) BMeet picks the language for each dictation by itself, one language for the whole dictation. It records at once and transcribes nothing until the language is known. Once the dictation holds 1.5 s of sound (or when you stop, if that comes first) it asks Whisper which of your languages is spoken, among those only, and from then on the model for that language (GigaAM for Russian, Whisper otherwise) hears the dictation from its first word: nothing said before the decision is lost. The panel shows *AUTO* until then, and the language it picked after (*RU*).
 
 - **Not sure:** when the winner has less than 60 % among your languages (a cough, one short word), or the detection fails, BMeet takes the language of your last dictation that was sure (kept while BMeet.app runs, else the first of your languages). A dictation with no sound at all ends empty.
 - **What it costs:** one detection per dictation, ~0.5 s on the Neural Engine, run while you keep talking. Both models stay loaded while you dictate and after, until `unload-after` or memory pressure releases them ([Memory](#memory)).
@@ -275,8 +255,7 @@ BMeet keeps a model loaded only while it may be needed soon. One setting says ho
 
 ## Differences from Linux
 
-- **No text into the field while you speak:** on Linux BMeet can be KWin's input method. On a Mac the words show in the island around the camera, or in the floating panel, and are pasted when you stop.
-- **The island around the camera** is the Mac's alone: Linux has the panel widget instead.
+- **No text into the field while you speak:** on Linux BMeet can be KWin's input method. On a Mac the words show in the floating panel and are pasted when you stop.
 - **No pyannote fallback** for telling voices apart. The Mac install always has Nemotron, and ONNX Runtime, which pyannote would need, crashes next to Core ML in one process.
 - **One Whisper model:** dictation uses Whisper turbo, like files and meetings; Linux's voxtype uses Whisper small. It is fast enough on the Neural Engine, and it is already loaded.
 - **The meeting audio is always recorded while a meeting runs** (in RAM): there is no voxtype that transcribes it itself. With `speakers` off it is deleted as soon as the live transcript is done, instead of after the speaker pass.
@@ -290,7 +269,6 @@ macos/.build/release/bmeet-whisper transcribe talk.f32 --words   # raw float32 1
 QT_QPA_PLATFORM=offscreen ~/.local/share/bmeet/venv/bin/python -I bmeet/app/tests/test_bmeet.py   # the app's tests
 ~/.local/share/bmeet/venv/bin/python -I macos/tests/test_macos.py                               # the Mac parts
 python3 -I macos/tests/test_settings.py                                                        # BMeet.app's Settings window
-python3 -I macos/tests/test_island.py                                                          # the island around the camera
 python3 -I macos/tools/check-strings.py                                                        # BMeet.app's Russian texts
 ```
 
@@ -310,13 +288,6 @@ python3 -I macos/tools/check-strings.py                                         
   - `--control-check`: the control socket with a stand-in for BMeet's Python, so nothing records: the `settings` op, and `dictate` and `meeting` refusing what is off;
   - `--hotkey-check`: shortcuts registered with macOS again as the switches change, with ⌃⌥⇧⌘ and F13–F20 only, which nobody uses.
   - `--talk-check EVENT...`: hold to talk without keys. It needs a stand-in for BMeet's Python (like `--control-check`), calls BMeet's handlers of the dictation shortcuts for the scripted presses and releases on a clock the script sets (`at:SECONDS press:ACTION release:ACTION up:ACTION`), answers the microphone question when told (`mic:yes|no`), and prints the dictation's phase after each event. `modifiers:FLAGS,...` runs the paste's wait for the modifier keys with the keys the script says it sees at each look. No key is pressed or posted, nothing is pasted and the clipboard is not touched. The tests: tap, hold, repeats, a release before the microphone answers, the switch, the clipboard shortcut, a release that never comes, and the wait (up at once, up later, never up). Not tested by a check, because it needs real keys: that Carbon delivers the release, whether it delivers it when ⌃⌥ go up before H, and the paste into an app.
-- `macos/tests/test_island.py` drives `--island-check`, and the checks above with a housing given:
-  - Every check takes `--screen W,H --housing X,W,H` (points, X from the screen's left edge): the screen and camera housing its island has. Without them a check has no housing, never this Mac's; `--screen real` measures this Mac's screens.
-  - `--island-check STATE|all [--open] [--act ACT...]`: the island laid out off screen, one JSON line each: its frame, its texts, its controls, and whether it is right: centred on the housing, at least as wide and as tall, on the screen, no text cut short, outside its shape or under the camera, every text translated. `all` is every state, closed and open. The acts are what the mouse and Esc do: `click` (at a point on the island), `outside` (a click outside its shape, which must go through), `escape`, `hover`, `leave`, `button:pause` and the other controls, which print what they asked BMeet to do. Then the ways it goes, each as BMeet takes it: `end` (BMeet shows what it knows again, which after a state alone is nothing), `island-off` and `island-on` (the switch's file, then BMeet following the settings), `no-housing` (the screens change and the housing is gone).
-  - `--island-check status --status FILE...`: what BMeet makes of `bmeet-ctl status` answers in turn, with `"notify"` (the notifications that came after one) and `"written"` (the transcript a stop printed), and the acts after the last.
-  - `--picture DIR` with `--appearance light|dark` draws each state into PNGs at twice the size, on a menu bar of that look, and with `all` a sheet of them (`docs/macos-island-*.png` are these).
-  - The tests: this Mac's housing (70 × 47.5 points in 1800 × 1182) and an older notch (185 × 32 in 1512 × 982); no island without a housing or with the switch off, and the dictation panel instead (through `--control-check` and a dictation with the stand-in engine); the Features page's row; the clicks, Esc and the controls, and Esc let go however the open island goes; the states BMeet derives from the status.
-  - Not tested by a check, because nothing is shown: how the island looks and moves on the real screen, whether it lines up with the real housing to the pixel, whether clicks reach it above the menu bar, full-screen apps and Spaces, and *Saved* closing by itself (its timer runs only on the screen).
 - The native parts build with the Command Line Tools alone (`swift build`). WhisperKit is pinned in `macos/Package.resolved`.
 
 ## Troubleshooting

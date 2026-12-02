@@ -33,6 +33,7 @@ through bmeet-ctl to BMeet.app, and exports and deletes through bmeet-meeting.
 from __future__ import annotations
 
 import collections
+import contextlib
 import fcntl
 import html
 import importlib.machinery
@@ -512,7 +513,8 @@ def load_meetings(db_path: Path | None = None, md_dir: Path | None = None) -> li
                            "ORDER BY started_at DESC").fetchall()
     finally:
         con.close()
-    meetings = [Meeting(id=str(r[0]), title=(r[1] or "").strip() or "Meeting",
+    given = meeting_titles()   # (what you renamed meetings to: the index's title is the first one)
+    meetings = [Meeting(id=str(r[0]), title=given.get(str(r[0])) or (r[1] or "").strip() or "Meeting",
                         started_at=int(r[2] or 0), ended_at=r[3], duration_secs=r[4],
                         status=str(r[5] or ""), chunk_count=int(r[6] or 0), storage_path=r[7],
                         model=r[8]) for r in rows]
@@ -521,6 +523,70 @@ def load_meetings(db_path: Path | None = None, md_dir: Path | None = None) -> li
     for m in meetings:
         m.md_sig = stat_sig(m.md_path) if m.md_path else None
     return meetings
+
+
+def meeting_titles() -> dict[str, str]:
+    """{meeting id: the title you gave it}: BMeet's own record (bmeet-ctl's TITLES_FILE), which
+    wins over the index's title, as voxtype's index is not ours to write."""
+    if ctl is not None and hasattr(ctl, "meeting_titles"):
+        try:
+            return ctl.meeting_titles()
+        except Exception as exc:
+            debug("meeting titles:", exc)
+    return {}
+
+
+TITLE_MAX = 200   # characters of a meeting's title
+
+
+def clean_title(text: str) -> str:
+    """A title as typed, made fit for a `# Title` line: line breaks, tabs and other control
+    characters become a space, runs of spaces one, the ends are trimmed. "" for nothing."""
+    text = text.encode("utf-8", "replace").decode("utf-8")   # (a lone surrogate cannot be written to a file)
+    return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", text).split())
+
+
+def retitle_bytes(data: bytes, title: str) -> bytes | None:
+    """A transcript's bytes with its first line, "# Title", replaced and everything else kept
+    byte for byte (that line's own line ending too); None when it has no such line. A line ends
+    at a CR as well as at an LF, as md_title() reads it: a file whose lines end in a lone CR is
+    one line to an LF alone, and would have been cut to its title."""
+    first = re.match(rb"[^\r\n]*", data)[0]
+    if not first.startswith(b"# "):
+        return None
+    return b"# " + title.encode("utf-8") + data[len(first):]
+
+
+def read_bytes(path: str | Path) -> bytes | None:
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def write_bytes_atomic(path: Path, data: bytes) -> None:
+    """`data` into `path`: a temporary file in the same folder (same permissions), then a rename."""
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, path.stat().st_mode & 0o777)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def meeting_md_files(m: Meeting) -> list[str]:
+    """The meeting's Markdown copy, and the speaker pass's X-speakers.md next to it, if any."""
+    if not m.md_path:
+        return []
+    twin = m.md_path[:-3] + "-speakers.md"
+    return [m.md_path] + ([twin] if m.md_path.endswith(".md") and not m.md_path.endswith("-speakers.md")
+                          and os.path.isfile(twin) else [])
 
 
 def export_cmd(meeting_id: str, fmt: str = "markdown", output: str | None = None) -> list[str]:
@@ -551,6 +617,8 @@ def md_meeting(text: str) -> tuple[str, dict[str, str], list[tuple[str, str, str
             section = line[3:].strip()
         elif section == "Meeting Info" and (m := MD_INFO.match(line)):
             info[m[1]] = m[2]
+        elif section == "Summary":
+            continue   # (bmeet-summarize's section: what a model wrote, never a paragraph of the transcript)
         elif m := MD_OLD_LINE.match(line):
             paragraphs.append((m[1], m[2], m[3]))
         elif section == "Transcript" and line.startswith("### "):
@@ -619,6 +687,22 @@ SPEAKERS_LINE = "- **Speakers:** "
 # meeting): there "You" is a voice like the others, and you can name yourself (You).
 SPLIT_MIC_LINE = "- **Microphone:** split by voice"
 YOU = "You"
+
+
+SUMMARY_FILE = CONFIG_DIR / "summary"   # off, claude, codex, anthropic or openai (bmeet-summarize)
+
+
+def summaries_on() -> bool:
+    """Is a way to make summaries chosen? (~/.config/bmeet/summary, read each time it is asked)"""
+    try:
+        return SUMMARY_FILE.read_text().split()[0].lower() in ("claude", "codex", "anthropic", "openai")
+    except (OSError, IndexError):
+        return False
+
+
+def has_summary(text: str | None) -> bool:
+    """Does a meeting transcript have bmeet-summarize's `## Summary` section?"""
+    return bool(text) and any(line.rstrip() == "## Summary" for line in text.splitlines())
 
 
 def remember_voices_on() -> bool:
@@ -1402,6 +1486,7 @@ class ListDetailPage(QWidget):
         self.tree.currentItemChanged.connect(lambda *_: self.show_current())
 
         self.title = QLabel()
+        self.title.setTextFormat(Qt.TextFormat.PlainText)   # (a title you typed: "<draft>" is not markup)
         f = self.title.font()
         f.setPointSizeF(f.pointSizeF() * 1.25)
         f.setBold(True)
@@ -1452,7 +1537,7 @@ class ListDetailPage(QWidget):
 
     # -- helpers for subclasses
     def add_action(self, icon_name: str, text: str, slot, tip: str = "",
-                   shortcut: QKeySequence.StandardKey | None = None) -> QAction:
+                   shortcut: QKeySequence.StandardKey | str | None = None) -> QAction:
         act = QAction(icon(icon_name), text, self)
         act.setToolTip(tip or text)
         act.triggered.connect(slot)
@@ -1551,6 +1636,35 @@ class ListDetailPage(QWidget):
         if self.current_text:
             QGuiApplication.clipboard().setText(self.current_text)
             self.main.message(tr("Copied the transcript to the clipboard"))
+
+
+class RenameMeetingDialog(QDialog):
+    """A meeting's new title, prefilled with the current one (selected)."""
+
+    def __init__(self, parent: QWidget, title: str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(tr("Rename meeting"))
+        self.setMinimumWidth(420)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(tr("Title")))
+        self.edit = QLineEdit(title)
+        self.edit.setMaxLength(TITLE_MAX)
+        self.edit.setClearButtonEnabled(True)
+        self.edit.selectAll()
+        layout.addWidget(self.edit)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        standard_texts(self.buttons)
+        layout.addWidget(self.buttons)
+        self.edit.textChanged.connect(self._changed)
+        self._changed()
+
+    def _changed(self) -> None:
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(bool(clean_title(self.edit.text())))
+
+    def value(self) -> str:
+        return self.edit.text()
 
 
 class NameSpeakersDialog(QDialog):
@@ -1727,9 +1841,14 @@ class MeetingsPage(ListDetailPage):
                                           tr("Save the transcript as Markdown, plain text or JSON"))
         self.act_folder = self.add_action("document-open-folder", tr("Open folder"), self.open_folder,
                                           tr("Show the Markdown copy in the file manager"))
+        self.act_rename = self.add_action("edit-rename", tr("Rename…"), self.rename,
+                                          tr("Change this meeting's title; the files keep their names"), "F2")
         self.act_names = self.add_action("im-user", tr("Name speakers…"), self.name_speakers,
                                          tr("Put names on Person 1, Person 2, …; optionally recognise "
                                             "them by voice in later meetings"))
+        self.summarising: set[str] = set()        # the Markdown copies a summary is being made for
+        self.act_summary = self.add_action("document-edit", tr("Summarise"), self.summarise,
+                                           tr("Make a summary of this meeting and put it above the transcript"))
         self.act_delete = self.add_action("edit-delete", tr("Delete…"), self.delete,
                                           tr("Delete this meeting from {engine}", engine=ENGINE),
                                           QKeySequence.StandardKey.Delete)
@@ -1823,13 +1942,15 @@ class MeetingsPage(ListDetailPage):
             text += "\n" + tr("Live: transcribed as people talk; in italics, what is still being said")
         return text
 
-    def pass_running(self, m: Meeting) -> bool:
+    def pass_running(self, m: Meeting, pending: set[str] | None = None) -> bool:
         """Is the speaker pass working on this meeting? (bmeet-ctl's speakers_pending: the
-        transcripts being replaced, or start stamps from markers that name none)"""
+        transcripts being replaced, or start stamps from markers that name none; `pending`:
+        a fresher look than the window's last poll)"""
         if self.is_live(m):  # (its pass starts when it stops)
             return False
-        names = {Path(p).name for p in self.speakers_pending}  # (one folder: names are enough)
-        if m.md_path and Path(m.md_path).name in names or m.stamps() & self.speakers_pending:
+        pending = self.speakers_pending if pending is None else pending
+        names = {Path(p).name for p in pending}  # (one folder: names are enough)
+        if m.md_path and Path(m.md_path).name in names or m.stamps() & pending:
             return True
         # no copy yet (the export failed): it may be the one the pass is going to write
         return bool(not m.md_path and m.ended_at and m.stamps() & {n[:15] for n in names})
@@ -1839,6 +1960,139 @@ class MeetingsPage(ListDetailPage):
         if m := self.current():
             self.meta.setText(self.meta_text(m))
             self.update_names_action(m)
+            self.update_summary_action(m)
+
+    def update_summary_action(self, m: Meeting) -> None:
+        """Summarise / Summarise Again: greyed, with why, while a summary cannot be made now."""
+        again = has_summary(self.texts.get(m.md_path))
+        self.act_summary.setText(tr("Summarise Again") if again else tr("Summarise"))
+        if m.md_path in self.summarising:
+            why = tr("Summarising…")
+        elif self.is_live(m) or self.pass_running(m):
+            why = tr("Wait until the speakers are told apart")
+        elif not m.md_path:
+            why = tr("Only a meeting with a transcript can be summarised")
+        elif not summaries_on():
+            why = (tr("Summaries are off: choose how to connect in Settings → Summaries") if MAC else
+                   tr("Summaries are off: set up ~/.config/bmeet/summary (docs/summaries.md)"))
+        else:
+            why = ""
+        self.act_summary.setEnabled(not why)
+        self.act_summary.setToolTip(why or (tr("Replace the summary above the transcript with a new one") if again else
+                                            tr("Make a summary of this meeting and put it above the transcript")))
+        self.update_rename_action(m)   # (greyed for the same reasons: it rewrites the file the pass or the summary writes)
+
+    def update_rename_action(self, m: Meeting, pending: set[str] | None = None) -> None:
+        if self.is_live(m):
+            why = tr("Stop the meeting before renaming it")
+        elif m.ended_at is None:   # (just stopped: its transcript is being saved, and its speaker pass not yet marked)
+            why = tr("Wait until the meeting is saved")
+        elif self.pass_running(m, pending):
+            why = tr("Wait until the speakers are told apart")
+        elif m.md_path and m.md_path in self.summarising:
+            why = tr("Summarising…")
+        else:
+            why = ""
+        self.act_rename.setEnabled(not why)
+        self.act_rename.setToolTip(why or tr("Change this meeting's title; the files keep their names"))
+
+    def ask_title(self, m: Meeting) -> str | None:
+        """The new title typed in the dialog, or None if cancelled."""
+        dlg = RenameMeetingDialog(self, m.title)
+        return dlg.value() if dlg.exec() == QDialog.DialogCode.Accepted else None
+
+    def rename(self) -> None:
+        m = self.current()
+        if m is None or not self.act_rename.isEnabled():
+            return
+        before = {path: read_bytes(path) for path in meeting_md_files(m)}
+        if unreadable := [p for p, data in before.items() if data is None]:
+            self.main.error_box(tr("Could not rename the meeting"),
+                                tr("{file} cannot be read", file=Path(unreadable[0]).name))
+            return
+        asked = self.ask_title(m)
+        if asked is None:
+            return
+        title = clean_title(asked)
+        if title == m.title:
+            return
+        if not title:
+            self.main.error_box(tr("Could not rename the meeting"), tr("A meeting needs a title."))
+            return
+        if len(title) > TITLE_MAX:
+            self.main.error_box(tr("Could not rename the meeting"),
+                                tr("The title is too long: at most {n} characters.", n=TITLE_MAX))
+            return
+        # (the dialog was open for a while: has a speaker pass started? The window's last poll may be a
+        # second old, so look at the markers now)
+        fresh = set(self.speakers_pending)
+        try:
+            fresh |= set(ctl.speakers_pending()) if ctl is not None else set()
+        except Exception as exc:
+            debug("speakers pending:", exc)
+        self.update_rename_action(m, fresh)
+        if not self.act_rename.isEnabled():
+            self.main.error_box(tr("Could not rename the meeting"), self.act_rename.toolTip())
+            return
+        if why := self.apply_title(m, title, before):
+            self.main.error_box(tr("Could not rename the meeting"), why)
+            return
+        self.main.message(tr("Renamed to “{title}”", title=title))
+        self.reload()
+
+    def apply_title(self, m: Meeting, title: str, before: dict[str, bytes]) -> str | None:
+        """Give meeting m `title`: BMeet's record, then the first line of its Markdown copy (and
+        of its -speakers.md), everything else in them kept byte for byte. `before`: the bytes of
+        each file as they were when you started; one that differs now is left alone, and nothing
+        changes. None when done, else why not. A file that fails to be written puts the others and
+        the record back as they were."""
+        if ctl is None or not hasattr(ctl, "set_meeting_title"):
+            return tr("bmeet-ctl is missing, so the new title cannot be kept")
+        writes = {}
+        for path, data in before.items():
+            if read_bytes(path) != data:
+                return tr("{file} changed while you were renaming. Nothing was changed.", file=Path(path).name)
+            if (new := retitle_bytes(data, title)) is not None and new != data:
+                writes[path] = new
+        previous = meeting_titles().get(m.id)
+        try:   # (the record first: it can be put back, and the files are matched by it)
+            ctl.set_meeting_title(m.id, title)
+        except OSError as exc:
+            return tr("The new title could not be saved: {why}", why=exc)
+        done, failed = [], ""
+        try:
+            for failed, new in writes.items():
+                write_bytes_atomic(Path(failed), new)
+                done.append(failed)
+        except OSError as exc:
+            for path in done:
+                with contextlib.suppress(OSError):
+                    write_bytes_atomic(Path(path), before[path])
+            with contextlib.suppress(OSError):
+                ctl.set_meeting_title(m.id, previous)
+            return tr("{file} cannot be written: {why}", file=Path(failed).name, why=exc)
+        return None
+
+    def summarise(self) -> None:
+        m = self.current()
+        if m is None or not m.md_path or not self.act_summary.isEnabled():
+            return
+        path = m.md_path
+        self.summarising.add(path)
+        self.update_summary_action(m)
+        self.main.message(tr("Summarising… this can take a minute"), 60_000)
+
+        def done(code: int, _out: str, err: str) -> None:
+            self.summarising.discard(path)
+            if code == 0:
+                self.main.message(tr("Summary added to the transcript"))
+                self.reload()
+            else:
+                self.main.error_box(tr("Could not make the summary"), err.strip().removeprefix("bmeet-summarize: ")
+                                    or tr("{engine} exited with status {code}", engine="bmeet-ctl", code=code))
+            if (cur := self.current()) is not None:
+                self.update_summary_action(cur)
+        run_command(self, [sys.executable, "-I", str(CTL_PATH), "summarize", path], done, timeout_ms=20 * 60_000)
 
     def update_names_action(self, m: Meeting) -> None:
         busy = self.is_live(m) or self.pass_running(m)
@@ -1885,9 +2139,11 @@ class MeetingsPage(ListDetailPage):
             return
         remembered = remember_named(m.md_path, names) if remember else []
         renamed = ", ".join(f"{a} → {b}" for a, b in names.items())
-        self.main.message(tr("Renamed {names}; {people} will be recognised in later meetings",
-                             names=renamed, people=", ".join(remembered)) if remembered
-                          else tr("Renamed {names}", names=renamed))
+        note = tr("Renamed {names}; {people} will be recognised in later meetings",
+                  names=renamed, people=", ".join(remembered)) if remembered else tr("Renamed {names}", names=renamed)
+        if has_summary(text):   # (the summary says Person 1 where the transcript now says Anna)
+            note += " " + tr("The summary still uses the old names: Summarise Again updates it.")
+        self.main.message(note)
         self.reload()
 
     def show_detail(self, key: str) -> None:
@@ -1899,6 +2155,7 @@ class MeetingsPage(ListDetailPage):
         self.meta.setText(self.meta_text(m))
         self.act_refresh.setVisible(live or not m.md_path)
         self.update_names_action(m)
+        self.update_summary_action(m)
         self.act_delete.setEnabled(not live)
         self.act_delete.setToolTip(tr("Stop the meeting before deleting it") if live
                                    else tr("Delete this meeting from {engine}", engine=ENGINE))
@@ -1978,6 +2235,8 @@ class MeetingsPage(ListDetailPage):
     def _show_text(self, text: str) -> None:
         self.current_text = text
         self.act_copy.setEnabled(bool(text.strip()))
+        if (m := self.current()) is not None:   # (a summary that lands changes the button: Summarise Again)
+            self.update_summary_action(m)
         self.view.show_markdown(text if text.strip() else tr("*(the transcript is empty)*"))
 
     # -- search: title + Markdown copy, else the exported transcript (fetched on demand)
@@ -2081,6 +2340,7 @@ class MeetingsPage(ListDetailPage):
         """(delete?, also trash the Markdown copy?)"""
         box = QMessageBox(QMessageBox.Icon.Warning, tr("Delete meeting"),
                           tr("Delete “{title}” ({date})?", title=m.title, date=fmt_date(m.started_at)), parent=self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
         box.setInformativeText(tr("The meeting and its transcript are removed from {engine}'s "
                                   "database. This cannot be undone.", engine=ENGINE))
         cb = None
@@ -2108,6 +2368,9 @@ class MeetingsPage(ListDetailPage):
                                     or tr("{engine} exited with status {code}", engine=ENGINE, code=code))
                 return
             self.export_cache.pop(m.id, None)
+            if ctl is not None and hasattr(ctl, "set_meeting_title"):   # (the title you gave it goes too)
+                with contextlib.suppress(OSError):
+                    ctl.set_meeting_title(m.id, None)
             if m.md_path:  # its voice fingerprints, if any (remembered names stay)
                 meeting_voices_path(m.md_path).unlink(missing_ok=True)
             text = tr("Deleted “{title}”", title=m.title)
@@ -3366,6 +3629,7 @@ class MainWindow(QMainWindow):
         shown = self.meetings_page.current()
         sigs = {"meetings": (stat_sig(MEETING_DB), stat_sig(f"{MEETING_DB}-wal"), stat_sig(MEETING_MD_DIR),
                              stat_sig(MEETING_DB.parent) if MAC else None,   # (copies saved there: load_meetings)
+                             stat_sig(getattr(ctl, "TITLES_FILE", "")),       # (the titles you gave)
                              # the open transcript, also when it is edited in place
                              stat_sig(shown.md_path) if shown and shown.md_path else None),
                 "files": (stat_sig(FILE_HISTORY),)}

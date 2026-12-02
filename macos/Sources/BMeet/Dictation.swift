@@ -9,8 +9,7 @@
 //
 // While you speak, a small panel at the bottom of the screen shows the words (underlined while
 // they may still change); it never takes the keyboard focus, so the text goes where you were
-// typing. Where the island around the camera shows (Island.swift), it shows them instead, and the
-// panel stays hidden. When you stop, the text is pasted there (the clipboard, then ⌘V; your clipboard is
+// typing. When you stop, the text is pasted there (the clipboard, then ⌘V; your clipboard is
 // put back once the app has read it), or only copied with the clipboard shortcut. Pasting needs
 // the Accessibility permission for BMeet: without it the text stays on the clipboard.
 
@@ -28,11 +27,6 @@ final class Dictation {
     var onChange: (State) -> Void = { _ in }
     var notify: (String, String) -> Void = { _, _ in }
 
-    /// The island shows the words now, not the panel (AppDelegate: the island shows on this Mac).
-    var useIsland: () -> Bool = { false }
-    /// The words changed (the island shows them).
-    var onWords: () -> Void = {}
-
     private var engine: Process?
     private var input: FileHandle?
     private var generation = 0      // which engine's output counts (a new engine: not the last one's)
@@ -45,11 +39,10 @@ final class Dictation {
     private var idleTimer: Timer?
     private var maxTimer: Timer?
     private let panel = DictationPanel()
-    /// The words so far: final, and the draft after them that may still change.
-    private(set) var final = ""
-    private(set) var draft = ""
+    private var final = ""
+    private var draft = ""
     /// This dictation's own language: what Settings said when it started, and for "auto" ("AUTO"
-    /// shows) the one the engine picked as soon as it said so. The panel and the island read this.
+    /// shows) the one the engine picked as soon as it said so. The panel shows it.
     private(set) var language = Settings.language
     /// The language of your last dictation that was sure (a language you chose, or one the engine was
     /// sure of), for the engine to take when it is not sure (kept while BMeet.app runs).
@@ -60,24 +53,11 @@ final class Dictation {
     /// How often the panel was shown (or would have been, in a check).
     var panelShown: Int { panel.shown }
 
+    /// The panel's first line, e.g. "LISTENING…  ·  AUTO" (a check).
+    var panelStatus: String { panel.statusText }
+
     /// The engine runs (a check).
     var hasEngine: Bool { engine?.isRunning == true }
-
-    /// The words where they go now: the island, or the panel at the bottom of the screen.
-    private func display() {
-        if useIsland() {
-            panel.hide()
-        } else {
-            panel.show(final: final, draft: draft, listening: state == .recording, live: Settings.liveText, language: language)
-        }
-        onWords()
-    }
-
-    /// The island came or went (its switch, the screens): the words move to where they go now.
-    func redisplay() {
-        guard state != .idle else { return }
-        display()
-    }
 
     private func writeState() {
         Paths.write(state.rawValue, to: Paths.runtime.appendingPathComponent("state"))
@@ -133,7 +113,7 @@ final class Dictation {
         }
         send(["start": start])
         state = .recording
-        display()
+        panel.show(final: "", draft: "", listening: true, live: Settings.liveText, language: language)
         idleTimer?.invalidate()
         maxTimer?.invalidate()
         maxTimer = Timer.scheduledTimer(withTimeInterval: MAX_DICTATION, repeats: false) { [weak self] _ in self?.stop() }
@@ -145,7 +125,7 @@ final class Dictation {
         maxTimer?.invalidate()
         send(["stop": [:]])
         state = .transcribing
-        display()
+        panel.show(final: final, draft: draft, listening: false, live: Settings.liveText, language: language)
     }
 
     func cancel() {
@@ -282,13 +262,17 @@ final class Dictation {
         } else if let picked = ev["language"] as? String, ev["detected"] != nil {
             language = picked
             if ev["sure"] as? Bool == true { Dictation.lastLanguage = picked }
-            if state != .idle { display() }
+            if state != .idle {
+                panel.show(final: final, draft: draft, listening: state == .recording, live: Settings.liveText, language: language)
+            }
         } else if ev["cancelled"] != nil {
             finish()
         } else if let f = ev["final"] as? String {
             final = f
             draft = ev["draft"] as? String ?? ""
-            if state != .idle { display() }
+            if state != .idle {
+                panel.show(final: final, draft: draft, listening: state == .recording, live: Settings.liveText, language: language)
+            }
         }
     }
 
@@ -424,14 +408,26 @@ final class PasteText: NSObject, NSPasteboardItemDataProvider {
     }
 }
 
-/// The panel at the bottom of the screen: the words as you say them, where the island around the
-/// camera does not show. It floats over every app and desktop (full-screen ones too), ignores the
-/// mouse and never becomes the key window.
+/// The panel at the bottom of the screen: the words as you say them. It floats over every app
+/// and desktop (full-screen ones too), ignores the mouse and never becomes the key window.
+///
+/// Its size is set here, never by the words: it is as wide as the screen allows (680 points at
+/// most) and as tall as its first line, with two lines of words under it once there are words. A
+/// long dictation shows its newest words, the earlier ones giving way to "…" (once, the words'
+/// label made the panel as wide as the whole dictation on one line, past the screen's right edge).
 final class DictationPanel {
     private var window: NSPanel?
     private let label = NSTextField(labelWithString: "")
     private let status = NSTextField(labelWithString: "")
     private let dot = NSView()
+    /// The layout with the words under the first line, and the one with the first line alone.
+    private var withWords: [NSLayoutConstraint] = []
+    private var statusOnly: [NSLayoutConstraint] = []
+
+    private static let font = NSFont.systemFont(ofSize: 15)
+    /// The lines of words the panel shows; earlier words make way for the newest.
+    static let lines = 2
+    private static let widest: CGFloat = 680
 
     private func make() -> NSPanel {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 64),
@@ -459,10 +455,15 @@ final class DictationPanel {
         dot.layer?.cornerRadius = 5
         status.font = .systemFont(ofSize: 10, weight: .semibold)
         status.textColor = .secondaryLabelColor
-        label.font = .systemFont(ofSize: 15)
-        label.lineBreakMode = .byTruncatingHead
-        label.maximumNumberOfLines = 2
+        label.font = DictationPanel.font
+        // The words wrap at the panel's width (place() sets it as the label's preferred width), and
+        // the label never asks for more: without a preferred width a label asks for its whole text
+        // on one line, more strongly than a window keeps its size, and the window grew to the right.
+        label.cell?.wraps = true
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = DictationPanel.lines
         label.cell?.truncatesLastVisibleLine = true
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         for v in [dot, status, label] {
             v.translatesAutoresizingMaskIntoConstraints = false
             effect.addSubview(v)
@@ -476,22 +477,29 @@ final class DictationPanel {
             label.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 16),
             label.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -16),
             label.topAnchor.constraint(equalTo: status.bottomAnchor, constant: 4),
-            label.bottomAnchor.constraint(lessThanOrEqualTo: effect.bottomAnchor, constant: -10),
         ])
+        // (the label keeps the height of all its lines, so the panel does not jump as words come)
+        withWords = [label.heightAnchor.constraint(equalToConstant: DictationPanel.height(of: DictationPanel.lines)),
+                     label.bottomAnchor.constraint(equalTo: effect.bottomAnchor, constant: -10)]
+        statusOnly = [dot.centerYAnchor.constraint(equalTo: effect.bottomAnchor, constant: -18)]
+        NSLayoutConstraint.activate(statusOnly)
         return panel
     }
 
     /// A check never shows it: it only counts how often it would have been shown.
     static var offScreen = false
     private(set) var shown = 0
+    /// The panel's first line as it was last set (a check reads it; in a check the panel is never made).
+    private(set) var statusText = ""
 
     func show(final: String, draft: String, listening: Bool, live: Bool, language: String) {
         shown += 1
+        let text = listening ? L("Listening…") : L("Transcribing…")
+        statusText = text.uppercased(with: Interface.locale) + "  ·  " + Interface.shortLanguage(language)
         if DictationPanel.offScreen { return }
         let panel = window ?? make()
         window = panel
-        let text = listening ? L("Listening…") : L("Transcribing…")
-        status.stringValue = text.uppercased(with: Interface.locale) + "  ·  " + Interface.shortLanguage(language)
+        status.stringValue = statusText
         dot.layer?.backgroundColor = (listening ? NSColor.systemRed : NSColor.systemOrange).cgColor
         // (a slow pulse while it listens, as macOS's own recording indicators do)
         if listening, dot.layer?.animation(forKey: "pulse") == nil {
@@ -505,27 +513,136 @@ final class DictationPanel {
         } else if !listening {
             dot.layer?.removeAnimation(forKey: "pulse")
         }
+        place(panel, words: words(final: final, draft: draft, live: live), in: NSScreen.main?.visibleFrame)
+        panel.orderFrontRegardless()
+    }
+
+    /// The words as the panel shows them: the final ones, then the draft, underlined, that may
+    /// still change (none without live text).
+    private func words(final: String, draft: String, live: Bool) -> NSAttributedString {
         let shown = NSMutableAttributedString()
         if live {
-            shown.append(NSAttributedString(string: final, attributes: [.foregroundColor: NSColor.labelColor]))
+            shown.append(NSAttributedString(string: final, attributes: [.font: DictationPanel.font, .foregroundColor: NSColor.labelColor]))
             if !draft.isEmpty {
                 shown.append(NSAttributedString(string: (final.isEmpty ? "" : " ") + draft, attributes: [
+                    .font: DictationPanel.font,
                     .foregroundColor: NSColor.secondaryLabelColor,
                     .underlineStyle: NSUnderlineStyle.single.rawValue,
                 ]))
             }
         }
+        return shown
+    }
+
+    /// The newest words in the panel, and the panel's size and place at the bottom of `visible`
+    /// (the screen's visible frame; without a screen it keeps its frame). Returns the frame set.
+    @discardableResult
+    private func place(_ panel: NSPanel, words: NSAttributedString, in visible: NSRect?) -> NSRect {
+        let width = visible.map { min(DictationPanel.widest, $0.width - 80) } ?? panel.frame.width
+        let room = width - 32   // (the label's insets, as in make())
+        let shown = DictationPanel.newest(words, width: room, lines: DictationPanel.lines)
+        label.preferredMaxLayoutWidth = room
         label.attributedStringValue = shown
         label.isHidden = shown.length == 0
-        let height: CGFloat = shown.length == 0 ? 36 : 74
-        if let screen = NSScreen.main {
-            let width = min(680, screen.visibleFrame.width - 80)
-            let frame = NSRect(x: screen.visibleFrame.midX - width / 2, y: screen.visibleFrame.minY + 48,
-                               width: width, height: height)
-            panel.setFrame(frame, display: true)
-        }
-        panel.orderFrontRegardless()
+        NSLayoutConstraint.deactivate(shown.length == 0 ? withWords : statusOnly)
+        NSLayoutConstraint.activate(shown.length == 0 ? statusOnly : withWords)
+        guard let visible else { return panel.frame }
+        let height = ceil(panel.contentView?.fittingSize.height ?? 36)
+        let frame = NSRect(x: visible.midX - width / 2, y: visible.minY + 48, width: width, height: height)
+        panel.setFrame(frame, display: true)
+        return frame
     }
+
+    /// The end of `words` that fits in `lines` lines `width` wide. When it all does not fit,
+    /// whole words go from the start and "…" takes their place, so the newest words always show;
+    /// a single word too long for the lines keeps its last characters.
+    static func newest(_ words: NSAttributedString, width: CGFloat, lines: Int) -> NSAttributedString {
+        let limit = height(of: lines) + 0.5
+        guard words.length > 0, measure(words, width: width) > limit else { return words }
+        let text = words.string as NSString
+        func from(_ start: Int) -> NSAttributedString {
+            var look = words.attributes(at: start, effectiveRange: nil)
+            look[.underlineStyle] = nil   // (the "…" stands for words gone, not for a draft)
+            let cut = NSMutableAttributedString(string: "…", attributes: look)
+            cut.append(words.attributedSubstring(from: NSRange(location: start, length: text.length - start)))
+            return cut
+        }
+        func fits(_ start: Int) -> Bool { measure(from(start), width: width) <= limit }
+        // The earliest word start that fits: a later one leaves fewer words, never more lines. Only
+        // the last 600 characters are tried, far more than the panel's lines hold.
+        let spaces = CharacterSet.whitespacesAndNewlines
+        func space(_ at: Int) -> Bool { UnicodeScalar(text.character(at: at)).map(spaces.contains) ?? false }
+        // (a mark or a joiner right after a space belongs to the space's character: no word starts
+        // there, or "…" would take the mark and the character would be cut in two)
+        let starts = (max(1, text.length - 600)..<text.length).filter {
+            space($0 - 1) && !space($0) && text.rangeOfComposedCharacterSequence(at: $0).location == $0
+        }
+        var low = 0, high = starts.count - 1, best: Int?
+        while low <= high {
+            let mid = (low + high) / 2
+            if fits(starts[mid]) { best = starts[mid]; high = mid - 1 } else { low = mid + 1 }
+        }
+        if let best { return from(best) }
+        // No word start fits: one long word, cut between characters (never inside one).
+        var lo = max(0, text.length - 600), hi = text.length - 1
+        var at = text.rangeOfComposedCharacterSequence(at: hi).location
+        while lo <= hi {
+            let one = text.rangeOfComposedCharacterSequence(at: (lo + hi) / 2)
+            if fits(one.location) { at = one.location; hi = one.location - 1 } else { lo = one.location + one.length }
+        }
+        return from(at)
+    }
+
+    /// The cell the panel's text is measured with: the kind of cell its label lays text out with.
+    private static let measuring: NSTextFieldCell = {
+        let cell = NSTextFieldCell(textCell: "")
+        cell.font = font
+        cell.wraps = true
+        cell.lineBreakMode = .byWordWrapping
+        return cell
+    }()
+
+    /// How tall `text` is, wrapped at `width`, as the panel's label lays it out.
+    private static func measure(_ text: NSAttributedString, width: CGFloat) -> CGFloat {
+        measuring.attributedStringValue = text
+        return measuring.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 100_000)).height
+    }
+
+    /// How tall `lines` lines of the panel's words are.
+    static func height(of lines: Int) -> CGFloat {
+        let sample = Array(repeating: "Ag", count: max(lines, 1)).joined(separator: "\n")
+        return ceil(measure(NSAttributedString(string: sample, attributes: [.font: font]), width: 10_000))
+    }
+
+    /// The panel as `show` lays it out for these words on a screen whose visible frame is
+    /// `visible`, never put on the screen (a check): the frame `show` sets and the frame the
+    /// window has once laid out (they differ when the layout resized the window), the words it
+    /// shows and in how many lines, and the texts cut short.
+    func layOut(final: String, draft: String, live: Bool, in visible: NSRect)
+        -> (asked: NSRect, frame: NSRect, shown: String, lines: Int, cut: [String]) {
+        let panel = window ?? make()
+        window = panel
+        status.stringValue = statusText
+        let asked = place(panel, words: words(final: final, draft: draft, live: live), in: visible)
+        panel.layoutIfNeeded()   // (what the window does before it draws: here it once grew)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let shown = label.isHidden ? NSAttributedString() : label.attributedStringValue
+        var lines = 0
+        var cut = panel.contentView.map(Checks.cutOffTexts) ?? []
+        if shown.length > 0, let cell = label.cell {
+            func count(_ tall: CGFloat) -> Int { (1...50).first { tall <= DictationPanel.height(of: $0) + 0.5 } ?? 51 }
+            // the lines the label draws (its own cell, as it is set up), and the lines the words need
+            let bounds = NSRect(x: 0, y: 0, width: label.frame.width, height: 100_000)
+            lines = count(min(cell.cellSize(forBounds: bounds).height, label.frame.height + 0.5))
+            if count(DictationPanel.measure(shown, width: label.frame.width)) > lines, !cut.contains(shown.string) {
+                cut.append(shown.string)   // (the label cuts them short: a line truncated, or lines left out)
+            }
+        }
+        return (asked, panel.frame, shown.string, lines, cut)
+    }
+
+    /// The window a check laid out (to draw a picture of it).
+    var windowForCheck: NSWindow? { window }
 
     func hide() { window?.orderOut(nil) }
 }

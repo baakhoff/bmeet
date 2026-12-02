@@ -14,9 +14,15 @@ panel widget and app. Stdlib only, runs on the system python3.
   bmeet-ctl meeting start|stop|toggle|pause|resume [--in-person]
                                        (--in-person: microphone only, split by voice)
   bmeet-ctl open [meetings|files|transcribe] [--id ID] [--file PATH]   open the app
-  bmeet-ctl settings [general|features|languages|shortcuts|about]
+  bmeet-ctl settings [general|features|languages|shortcuts|about|summaries]
                                        BMeet's Settings window on that page (BMeet.app's, on a Mac);
                                        on Linux, or when BMeet.app does not answer: ~/.config/bmeet
+  bmeet-ctl summarize ID|FILE [--route R] [--model M]
+                                       make the meeting's summary now (bmeet-summarize: a `## Summary`
+                                       section in its Markdown copy); ID: a meeting's id, FILE: a transcript
+  bmeet-ctl summary [--test] [--route R] [--json]
+                                       is the summary route ready (installed, signed in, key saved)?
+                                       --test sends one tiny made-up prompt to see an answer come back
   bmeet-ctl update [-- OPTIONS]        install the newest release for this system: its installer,
                                        with the options BMeet was installed with (and OPTIONS)
   bmeet-ctl update --check [--json]    only look for a newer release (asks GitHub)
@@ -33,7 +39,8 @@ $XDG_RUNTIME_DIR/bmeet/meeting-audio/*/{speaker-pass,live.md},
 ~/.config/voxtype/config.toml, ~/.config/bmeet/languages (the languages
 `lang toggle` cycles through, e.g. "en de"; on a Mac with two or more, "auto" comes first), the feature switches and interface-language in
 ~/.config/bmeet, ~/.local/share/voxtype/meetings/index.db,
-~/Documents/Meetings/*.md, ~/.local/share/npu-transcribe/history.jsonl.
+~/Documents/Meetings/*.md, ~/.local/share/npu-transcribe/history.jsonl,
+~/.local/share/bmeet/meeting-titles.json (the titles you gave your meetings).
 Actions that can take long (meeting stop waits for the last chunk) run detached.
 
 Updates: each system has its own releases on GitHub (tags vX.Y.Z for Linux, macos-vX.Y.Z for
@@ -65,6 +72,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from pathlib import Path
@@ -95,6 +103,9 @@ LANGUAGES_FILE = XDG_CONFIG / "bmeet/languages"
 LANG_CODE = re.compile(r"^[a-z]{2,3}$")  # Whisper language codes ("en", "haw", ...)
 MEETING_DB = Path(os.environ.get("BMEET_MEETING_DB")
                   or HOME / (".local/share/bmeet/meetings/index.db" if MAC else ".local/share/voxtype/meetings/index.db"))
+# The titles you gave your meetings (the window's Rename…): {meeting id: title}, BMeet's own record,
+# as neither voxtype's index (Linux) nor the meeting folders' names are ours to change.
+TITLES_FILE = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "bmeet/meeting-titles.json"
 MAC_LANGUAGE = XDG_CONFIG / "bmeet/language"   # macOS: the dictation language (voxtype's config on Linux)
 MEETING = Path(__file__).resolve().parents[1] / "macos/bmeet-meeting"   # macOS: the meeting runner
 MEETING_MD_DIR = Path(os.environ.get("VOXTYPE_MEETING_DIR", HOME / "Documents/Meetings"))
@@ -121,7 +132,12 @@ INSTALL_OPTIONS = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
 FEATURES = {"dictation": "dictation", "meetings": "meetings", "in_person_meetings": "in-person-meetings",
             "file_transcription": "file-transcription"}
 TURNED_OFF = 3   # the exit status of a command refused because its feature is off
-SETTINGS_PAGES = ("general", "features", "languages", "shortcuts", "about")   # BMeet.app's Settings window
+SETTINGS_PAGES = ("general", "features", "languages", "shortcuts", "about", "summaries")   # BMeet.app's Settings window
+# Summaries (bmeet/summarize/bmeet-summarize): run with BMeet's venv Python, which has the SDKs of the API routes
+# (bmeet-ctl itself runs on the system's Python on Linux, without them).
+SUMMARIZE = Path(os.environ.get("BMEET_SUMMARIZE") or Path(__file__).resolve().parent / "summarize/bmeet-summarize")
+VENV_PYTHON = Path(os.environ.get("BMEET_PYTHON")
+                   or Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "bmeet/venv/bin/python")
 
 
 def read_first_line(path: Path, default: str = "") -> str:
@@ -285,6 +301,60 @@ def db() -> sqlite3.Connection | None:
     return con
 
 
+def read_titles_record() -> tuple[dict[str, str], bool] | None:
+    """(the record's titles, whether every entry of the record is one of them): ({}, True) when
+    there is no record, None when there is one that cannot be read as version 1 (not JSON,
+    another version or shape, no permission)."""
+    try:
+        data = json.loads(TITLES_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, True
+    except (OSError, ValueError):
+        return None
+    titles = data.get("titles") if isinstance(data, dict) and data.get("version") == 1 else None
+    if not isinstance(titles, dict):
+        return None
+    kept = {str(k): v for k, v in titles.items() if isinstance(v, str) and v.strip()}
+    return kept, len(kept) == len(titles)
+
+
+def meeting_titles() -> dict[str, str]:
+    """{meeting id: the title you gave it} (no record, or one that cannot be read: none)."""
+    return (read_titles_record() or ({}, True))[0]
+
+
+def save_meeting_titles(titles: dict[str, str]) -> None:
+    """Replace the record, atomically (a temporary file next to it, then a rename). A record that
+    cannot be read in full (a damaged one, another version's, one with entries that are not
+    titles) is first kept next to it as .bad; one that cannot even be opened is not written over."""
+    TITLES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if not (read_titles_record() or (None, False))[1]:
+        shutil.copyfile(TITLES_FILE, TITLES_FILE.with_name(TITLES_FILE.name + ".bad"))   # (raises: not written over)
+    fd, tmp = tempfile.mkstemp(prefix=f".{TITLES_FILE.name}.", dir=TITLES_FILE.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "titles": titles}, f, ensure_ascii=False, indent=1, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, TITLES_FILE)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def set_meeting_title(meeting_id: str, title: str | None) -> None:
+    """Keep `title` for the meeting; None: forget it (the index's title is shown again)."""
+    titles = meeting_titles()
+    if title is None:
+        if meeting_id not in titles:
+            return
+        del titles[meeting_id]
+    else:
+        titles[meeting_id] = title
+    save_meeting_titles(titles)
+
+
 def meeting_md(started_at: int, title: str = "") -> str | None:
     """The Markdown copy of one meeting (pair_mds)."""
     return pair_mds([(None, started_at, title)]).get(None)
@@ -431,9 +501,11 @@ def recent(limit: int) -> list[dict]:
                              f"AND id NOT IN ({','.join('?' * len(rows))})",
                              [rows[-1]["started_at"] - 120] + [r["id"] for r in rows]).fetchall() if rows else []
         con.close()
-        paths = pair_mds([(r["id"], r["started_at"], r["title"] or "", r["ended_at"]) for r in rows + before])
+        given = meeting_titles()
+        paths = pair_mds([(r["id"], r["started_at"], given.get(r["id"]) or r["title"] or "", r["ended_at"])
+                          for r in rows + before])
         for r in rows:
-            items.append({"kind": "meeting", "id": r["id"], "title": r["title"] or "Meeting",
+            items.append({"kind": "meeting", "id": r["id"], "title": given.get(r["id"]) or r["title"] or "Meeting",
                           "time": r["started_at"], "duration": r["duration_secs"],
                           "status": r["status"], "path": paths.get(r["id"])})
     try:
@@ -578,6 +650,74 @@ def mac_main(cmd: str, args: list[str]) -> int | None:
             return 2
         return 0 if to_app({"op": "open", "args": window}) else 1
     return None
+
+
+def run_summarizer(args: list[str]) -> int:
+    """bmeet-summarize ARGS with BMeet's Python; its output and exit status are ours."""
+    if not os.access(VENV_PYTHON, os.X_OK) or not SUMMARIZE.is_file():
+        print(f"bmeet-ctl: summaries need BMeet's Python environment ({VENV_PYTHON}) and {SUMMARIZE}: "
+              "run the installer again", file=sys.stderr)
+        return 1
+    try:
+        return subprocess.call([str(VENV_PYTHON), "-I", str(SUMMARIZE), *args])
+    except OSError as exc:
+        print(f"bmeet-ctl: cannot run bmeet-summarize: {exc}", file=sys.stderr)
+        return 1
+
+
+def transcript_file(target: str) -> Path | None:
+    """FILE as it is, or the Markdown copy of the meeting with that id."""
+    path = Path(target).expanduser()
+    if path.is_file():
+        return path
+    con = db()
+    if con is None:
+        return None
+    try:
+        row = con.execute("SELECT id, title, started_at, ended_at FROM meetings WHERE id = ?", (target,)).fetchone()
+        saved = None
+        try:   # (macOS's index records the copy; voxtype's has no such column)
+            saved = con.execute("SELECT md_path FROM meetings WHERE id = ?", (target,)).fetchone()
+        except sqlite3.Error:
+            pass
+    finally:
+        con.close()
+    if row is None:
+        return None
+    if saved and saved[0] and Path(saved[0]).is_file():
+        return Path(saved[0])
+    title = meeting_titles().get(row["id"]) or row["title"] or ""
+    found = pair_mds([(row["id"], row["started_at"], title, row["ended_at"])]).get(row["id"])
+    return Path(found) if found else None
+
+
+def summarize_main(args: list[str]) -> int:
+    usage = "usage: bmeet-ctl summarize ID|FILE [--route R] [--model M]"
+    target, rest = (args[0], args[1:]) if args and not args[0].startswith("-") else (None, [])
+    if target is None or len(rest) % 2 or any(rest[i] not in ("--route", "--model") for i in range(0, len(rest), 2)):
+        print(usage, file=sys.stderr)
+        return 2
+    path = transcript_file(target)
+    if path is None:
+        print(f"bmeet-ctl: no meeting {target} with a transcript (give its id, or the Markdown file)", file=sys.stderr)
+        return 1
+    return run_summarizer([str(path), *rest])
+
+
+def summary_main(args: list[str]) -> int:
+    i, ok = 0, True
+    while i < len(args):
+        if args[i] in ("--test", "--json"):
+            i += 1
+        elif args[i] == "--route" and i + 1 < len(args):
+            i += 2
+        else:
+            ok = False
+            break
+    if not ok:
+        print("usage: bmeet-ctl summary [--test] [--route R] [--json]", file=sys.stderr)
+        return 2
+    return run_summarizer(["--check", *args])
 
 
 def open_settings(args: list[str]) -> int:
@@ -845,6 +985,10 @@ def main(argv: list[str]) -> int:
         detached(str(APP), *args)
     elif cmd == "settings":
         return open_settings(args)
+    elif cmd == "summarize":
+        return summarize_main(args)
+    elif cmd == "summary":
+        return summary_main(args)
     elif cmd == "update":
         return update_main(args)
     elif cmd in ("version", "--version"):

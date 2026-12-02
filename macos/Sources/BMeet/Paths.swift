@@ -33,6 +33,7 @@ enum Paths {
     static var ctl: URL { src.appendingPathComponent("bmeet/bmeet-ctl") }
     static var meeting: URL { src.appendingPathComponent("macos/bmeet-meeting") }
     static var transcribe: URL { src.appendingPathComponent("transcribe/npu-transcribe") }
+    static var summarize: URL { src.appendingPathComponent("bmeet/summarize/bmeet-summarize") }
     static var windowApp: URL {
         Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/BMeet Window.app")
     }
@@ -101,13 +102,22 @@ enum Settings {
     static var rememberVoices: Bool { word("remember-voices", default: "off") == "on" }
     /// Hold a dictation shortcut to talk, let go to stop (PushToTalk.swift): "on" (the default) or "off".
     static var pushToTalk: Bool { word("push-to-talk", default: "on") != "off" }
-    /// BMeet around the camera housing (Island.swift): "on" (the default) or "off".
-    static var island: Bool { word("island", default: "on") != "off" }
     /// "system" (the default), "en" or "ru"; anything else counts as "system".
     static var interfaceLanguage: String {
         let value = word("interface-language", default: "system").lowercased()
         return Interface.languages.contains { $0.code == value } ? value : "system"
     }
+    /// How meeting summaries are made (bmeet-summarize): "off" (the default), "claude", "codex", "anthropic"
+    /// or "openai"; anything else counts as "off". The API keys are not here: they are in the Keychain.
+    static let summaryRoutes = ["off", "claude", "codex", "anthropic", "openai"]
+    static var summary: String {
+        let value = word("summary", default: "off").lowercased()
+        return summaryRoutes.contains(value) ? value : "off"
+    }
+    /// The model of that route, "" for its own default.
+    static var summaryModel: String { word("summary-model", default: "") }
+    /// Summarise each meeting once its transcript is final: "on" (the default) or "off".
+    static var summaryAuto: Bool { word("summary-auto", default: "on").lowercased() != "off" }
     /// Minutes a process that waits for work keeps a model after its last use (0: none), 5 by default.
     /// A number outside 0-60 counts as the nearest end, as npu-transcribe and bmeet-whisper read it.
     static var unloadAfter: Int {
@@ -138,9 +148,9 @@ enum Settings {
         var languages: [String] = []
         var language = ""
         var liveText = true, speakers = true, rememberVoices = false, startAtLogin = true, updateCheck = true
-        var island = true
         var pushToTalk = true
         var unloadAfter = 5
+        var summary = "off", summaryModel = "", summaryAuto = true
 
         static func read() -> Snapshot {
             var s = Snapshot()
@@ -154,9 +164,11 @@ enum Settings {
             s.rememberVoices = Settings.rememberVoices
             s.startAtLogin = Settings.startAtLogin
             s.updateCheck = Settings.updateCheck
-            s.island = Settings.island
             s.pushToTalk = Settings.pushToTalk
             s.unloadAfter = Settings.unloadAfter
+            s.summary = Settings.summary
+            s.summaryModel = Settings.summaryModel
+            s.summaryAuto = Settings.summaryAuto
             return s
         }
     }

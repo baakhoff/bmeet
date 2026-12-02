@@ -60,6 +60,17 @@ fi
 echo "== npu-transcribe and BMeet"
 v=$("$HOME/.local/bin/npu-transcribe" --version 2>/dev/null) && ok "$v" || bad "npu-transcribe missing or broken (~/.local/bin/npu-transcribe)"
 v=$("$HOME/.local/bin/bmeet-ctl" version 2>/dev/null) && ok "$v" || bad "bmeet-ctl missing (~/.local/bin/bmeet-ctl)"
+"${XDG_DATA_HOME:-$HOME/.local/share}/bmeet/venv/bin/python" -I -c 'import anthropic, openai' 2>/dev/null \
+    && [ -x "$HOME/.local/bin/bmeet-summarize" ] && ok "bmeet-summarize and its SDKs (meeting summaries)" \
+    || bad "bmeet-summarize or the anthropic/openai packages missing (run the installer again)"
+summary_route=$(head -n1 "${XDG_CONFIG_HOME:-$HOME/.config}/bmeet/summary" 2>/dev/null || echo off)
+if [ "${summary_route:-off}" = off ]; then
+    info "meeting summaries: off (~/.config/bmeet/summary; docs/summaries.md)"
+elif "$HOME/.local/bin/bmeet-summarize" --check --json 2>/dev/null | grep -q '"ready": true'; then
+    ok "meeting summaries through $summary_route are ready"
+else
+    bad "meeting summaries through $summary_route are not ready: bmeet-ctl summary says why"
+fi
 [ -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/bmeet.desktop" ] && ok "BMeet app in the menu" || bad "bmeet.desktop missing"
 kpackagetool6 -t Plasma/Applet -s io.github.baakhoff.bmeet >/dev/null 2>&1 \
     && ok "panel widget installed (io.github.baakhoff.bmeet)" || bad "panel widget not installed"

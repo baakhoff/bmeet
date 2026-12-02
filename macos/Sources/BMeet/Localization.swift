@@ -84,7 +84,7 @@ enum Interface {
 }
 
 extension Interface {
-    /// A dictation language as the panel, the island and the menu's status show it: "RU", "AUTO".
+    /// A dictation language as the panel and the menu's status show it: "RU", "AUTO".
     static func shortLanguage(_ code: String) -> String {
         code == Settings.automatic ? L("Auto").uppercased(with: locale) : code.uppercased()
     }

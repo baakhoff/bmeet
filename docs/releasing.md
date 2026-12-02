@@ -52,7 +52,10 @@ From a checkout of `main`, on Linux or on a Mac:
      the release's title) and pushes the tag.
 4. **GitHub does the rest.** `release-macos.yml` runs all of CI on the tag, the Mac job on
    Apple silicon included. Only if it passes does it publish the release, with the
-   changelog section as its notes (`release/publish`). Watch it under *Actions*.
+   changelog section as its notes (`release/publish`). Watch it under *Actions*. Each CI job
+   stops after 20 minutes (a usual one takes 1 to 7), so a stalled one fails instead of
+   hanging for hours; read its log for why, then *Re-run failed jobs*, and the release
+   publishes once CI passes.
 
 After that, the one line in the README installs the new version. It reads the version from
 `main`'s `install.sh`, which `bump` updates too; that is why the bump goes to `main` before the

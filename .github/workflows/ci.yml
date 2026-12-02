@@ -11,9 +11,13 @@ on:
 permissions:
   contents: read
 
+# Each job stops after 20 minutes, so a stalled one fails instead of waiting out GitHub's six
+# hours. A usual run takes 1 to 7 minutes; apt-get stalled installing ffmpeg for over 20 minutes
+# on 2026-10-27 and 2026-12-01. A job that hits the limit is rerun once its log shows why.
 jobs:
   lint:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: ShellCheck
@@ -64,6 +68,7 @@ jobs:
 
   app-tests:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -106,6 +111,7 @@ jobs:
 
   macos:
     runs-on: macos-15   # Apple silicon
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

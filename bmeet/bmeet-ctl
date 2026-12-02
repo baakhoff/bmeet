@@ -77,7 +77,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 MAC = sys.platform == "darwin" and os.environ.get("BMEET_PLATFORM") != "linux"   # (tests: Linux on a Mac)
 if MAC:

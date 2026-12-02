@@ -7,7 +7,7 @@ All notable changes to BMeet for Linux are documented here: its releases are the
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-02
 
 ### Added
 - **Meeting summaries through Claude, Codex or an API key (off until you turn them on):** `bmeet-summarize` puts a `## Summary` section (overview, decisions, action items, open questions, in the transcript's language) above a meeting's transcript, made by your Claude subscription (the `claude` you installed and signed in to), your ChatGPT subscription (Codex) or an Anthropic or OpenAI API key. `~/.config/bmeet/summary` (`off`, `claude`, `codex`, `anthropic`, `openai`), `summary-model` and `summary-auto` set it; once a transcript is final, `voxtype-meeting-toggle` starts the summary after the speaker pass (however it ended) or at stop with speakers off, without waiting for it. The BMeet window has *Summarise* / *Summarise Again*; `bmeet-ctl summarize ID|FILE` and `bmeet-ctl summary [--test]` do the same from a terminal. The Claude route runs `claude` with no tools, no saved session and none of your settings or memory, the Codex route in its read-only sandbox, both from an empty folder in a minimal environment with the transcript on stdin; API keys are never in the settings files (a `0600` file under `~/.local/share/bmeet/keys` on Linux). **This is the one thing BMeet sends off your computer: the transcript's text, to Anthropic or OpenAI, and only when you turn it on.** There is no settings page on Linux yet ([docs/summaries.md](docs/summaries.md)).
@@ -294,7 +294,8 @@ First public release.
 - **`voicenotes-ctl`:** a JSON interface for the widget and app.
 - **Tools:** the `verify.sh` health check, offscreen app tests and the npu-transcribe benchmark.
 
-[Unreleased]: https://github.com/baakhoff/bmeet/compare/v0.9.0...main
+[Unreleased]: https://github.com/baakhoff/bmeet/compare/v0.10.0...main
+[0.10.0]: https://github.com/baakhoff/bmeet/releases/tag/v0.10.0
 [0.9.0]: https://github.com/baakhoff/bmeet/releases/tag/v0.9.0
 [0.8.2]: https://github.com/baakhoff/bmeet/releases/tag/v0.8.2
 [0.8.1]: https://github.com/baakhoff/bmeet/releases/tag/v0.8.1

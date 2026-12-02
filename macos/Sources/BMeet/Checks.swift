@@ -40,7 +40,7 @@ enum Checks {
                      texts cut short (JSON; exit 1 if it leaves the screen, takes more than two lines,
                      cuts a text short or loses the newest word). ITEM: words:TEXT draft:TEXT
                      live:on|off transcribing screen:W,H (the screen's visible size in points;
-                     1440,875 without it)
+                     1440,875 without it) before:TEXT (words the same panel showed first)
                BMeet --control-check
                      the control socket in $BMEET_RUNTIME_ROOT/bmeet, headless: one JSON line per op
                BMeet --hotkey-check
@@ -288,7 +288,7 @@ enum Checks {
 
     /// The dictation panel as it would show these words, laid out off screen and never shown.
     private static func panelCheck(_ items: [String], picture: String?) -> Int32 {
-        var final = "", draft = "", live = true, listening = true
+        var final = "", draft = "", live = true, listening = true, before: String?
         var visible = NSRect(x: 0, y: 0, width: 1440, height: 875)
         for item in items {
             let parts = item.split(separator: ":", maxSplits: 1).map(String.init)
@@ -296,6 +296,7 @@ enum Checks {
             switch parts.first ?? "" {
             case "words": final = value
             case "draft": draft = value
+            case "before": before = value
             case "live" where ["on", "off"].contains(value): live = value == "on"
             case "transcribing" where parts.count == 1: listening = false
             case "screen":
@@ -306,13 +307,16 @@ enum Checks {
                 }
                 visible = NSRect(x: 0, y: 0, width: size[0], height: size[1])
             default:
-                complain("no panel item \(item): words:TEXT draft:TEXT live:on|off transcribing screen:W,H")
+                complain("no panel item \(item): words:TEXT draft:TEXT live:on|off transcribing screen:W,H before:TEXT")
                 return 2
             }
         }
         let panel = DictationPanel()
         // (show sets the first line and, in a check, stops there: it never makes the window)
         panel.show(final: final, draft: draft, listening: listening, live: live, language: Settings.language)
+        // The panel is made once and kept: what it showed before (earlier in the dictation, or the
+        // last one) must leave nothing behind in how it lays out these words.
+        if let before { _ = panel.layOut(final: before, draft: "", live: true, in: visible) }
         let laid = panel.layOut(final: final, draft: draft, live: live, in: visible)
         // the words it shows: all of them, or "…" and their end
         let words = live ? final + (draft.isEmpty ? "" : (final.isEmpty ? "" : " ") + draft) : ""

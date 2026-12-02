@@ -23,7 +23,8 @@ moment. Your BMeet keeps its own.
 - The control socket: the "settings" op opens the right page; dictate and meeting refuse what is
   off and follow the files while BMeet runs; unload-after ends the speech engine.
 - The dictation panel, laid out off screen: a long dictation keeps the panel on the screen at its
-  width, in two lines ending with the newest words; a short one shows whole.
+  width, in two lines ending with the newest words, never cutting a character in two; a short one
+  shows whole; nothing stays from the words the panel showed before.
 - The translations in the bundle (macos/app/lproj.sh on a scratch bundle), and the strings
   checker (macos/tools/check-strings.py) failing on a text without its Russian line.
 """
@@ -1020,10 +1021,12 @@ class Panel(Base):
                 self.assert_newest(long, self.LONG * 3)
 
     def test_a_short_dictation_shows_whole(self) -> None:
-        line = self.panel("words:Привет, как дела?")
-        self.assertEqual(line["shown"], "Привет, как дела?")
-        self.assertEqual(line["lines"], 1)
-        self.assertTrue(line["inside"])
+        for before in ((), ("before:" + self.LONG * 3,)):   # (also on a panel that showed a long one)
+            with self.subTest(before=bool(before)):
+                line = self.panel(*before, "words:Привет, как дела?")
+                self.assertEqual(line["shown"], "Привет, как дела?")
+                self.assertEqual(line["lines"], 1)
+                self.assertTrue(line["inside"])
 
     def test_the_draft_is_the_newest(self) -> None:
         line = self.panel("words:" + self.LONG, "draft:и вот черновик")
@@ -1036,10 +1039,26 @@ class Panel(Base):
         line = self.panel("words:" + word)
         self.assertEqual(line["lines"], 2)
         self.assert_newest(line, word)
-        self.assertTrue(line["shown"].endswith("👍🏽конец"))   # (never cut inside a character)
+        self.assertTrue(line["shown"].endswith("👍🏽конец"))
+
+    def test_the_cut_never_splits_a_character(self) -> None:
+        # Characters of several code points (a family joined by ZWJ, a flag, a skin tone) as one long
+        # word are cut between characters; a mark or a joiner right after a space is part of the
+        # space's character, so no word starts there. (The check also ends with 1 when the end it
+        # shows is not whole characters of the words.)
+        for unit in ("👨\u200d👩\u200d👧\u200d👦", "🇺🇦", "👍🏽"):
+            with self.subTest(unit=unit):
+                rest = self.panel("words:" + unit * 300)["shown"].removeprefix("…")
+                self.assertEqual(rest, unit * (len(rest) // len(unit)))
+        for mark in ("\u0301", "\u200d"):   # (a combining acute accent, a zero-width joiner)
+            with self.subTest(mark=hex(ord(mark))):
+                line = self.panel("words:" + ("ab " + mark + "cd ") * 80 + "end")
+                self.assertTrue(line["shown"].startswith("…ab "), line["shown"][:8])
 
     def test_without_words_only_the_first_line(self) -> None:
-        for items in ((), ("live:off", "words:" + self.LONG), ("transcribing", "live:off", "words:x")):
+        # (also on a panel that showed words before: the layout with them must not stay)
+        for items in ((), ("live:off", "words:" + self.LONG), ("transcribing", "live:off", "words:x"),
+                      ("before:" + self.LONG,), ("before:" + self.LONG, "live:off", "words:" + self.LONG)):
             with self.subTest(items=items):
                 line = self.panel(*items)
                 self.assertEqual(line["shown"], "")

@@ -412,9 +412,9 @@ final class PasteText: NSObject, NSPasteboardItemDataProvider {
 /// and desktop (full-screen ones too), ignores the mouse and never becomes the key window.
 ///
 /// Its size is set here, never by the words: it is as wide as the screen allows (680 points at
-/// most) and as tall as its first line and two lines of words. A long dictation shows its newest
-/// words, the earlier ones giving way to "…" (once, the words' label made the panel as wide as the
-/// whole dictation on one line, past the screen's right edge).
+/// most) and as tall as its first line, with two lines of words under it once there are words. A
+/// long dictation shows its newest words, the earlier ones giving way to "…" (once, the words'
+/// label made the panel as wide as the whole dictation on one line, past the screen's right edge).
 final class DictationPanel {
     private var window: NSPanel?
     private let label = NSTextField(labelWithString: "")
@@ -572,7 +572,11 @@ final class DictationPanel {
         // the last 600 characters are tried, far more than the panel's lines hold.
         let spaces = CharacterSet.whitespacesAndNewlines
         func space(_ at: Int) -> Bool { UnicodeScalar(text.character(at: at)).map(spaces.contains) ?? false }
-        let starts = (max(1, text.length - 600)..<text.length).filter { space($0 - 1) && !space($0) }
+        // (a mark or a joiner right after a space belongs to the space's character: no word starts
+        // there, or "…" would take the mark and the character would be cut in two)
+        let starts = (max(1, text.length - 600)..<text.length).filter {
+            space($0 - 1) && !space($0) && text.rangeOfComposedCharacterSequence(at: $0).location == $0
+        }
         var low = 0, high = starts.count - 1, best: Int?
         while low <= high {
             let mid = (low + high) / 2

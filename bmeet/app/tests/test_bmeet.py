@@ -789,6 +789,127 @@ def bump(version: str, part: int = 2) -> str:
     return ".".join(map(str, v[:part + 1] + [0] * (2 - part)))
 
 
+def icon_names(source: str) -> set[str]:
+    """Every icon name a window's source asks QIcon.fromTheme() or icon() for: written in the call,
+    passed through a helper whose parameter goes there (add_action, add_button), or picked on the
+    way from a table or a variable (PAGE_ICONS[...], {...}.get(state, default))."""
+    tree = ast.parse(source)
+    module = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign)
+              for t in n.targets if isinstance(t, ast.Name)}
+    funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    sinks: dict[str, set | None] = {"fromTheme": None, "icon": None, "hasThemeIcon": None}   # None: every argument
+
+    def callee(call: ast.Call) -> str | None:
+        f = call.func
+        return f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
+
+    def params(func) -> list[str]:
+        names = [a.arg for a in func.args.posonlyargs + func.args.args]
+        return names[1:] if names and names[0] in ("self", "cls") else names
+
+    def assigned(func) -> dict[str, list[ast.expr]]:
+        out: dict[str, list[ast.expr]] = {}
+        for n in ast.walk(func):
+            if isinstance(n, ast.Assign):
+                for t in n.targets:
+                    if isinstance(t, ast.Name):
+                        out.setdefault(t.id, []).append(n.value)
+        return out
+
+    def icon_args(call: ast.Call) -> list[ast.expr]:
+        spec = sinks[callee(call)]
+        if spec is None:
+            return [*call.args, *(k.value for k in call.keywords)]
+        return [*(call.args[i] for i in spec if isinstance(i, int) and i < len(call.args)),
+                *(k.value for k in call.keywords if k.arg in spec)]
+
+    def strings(expr, local: dict, own: list[str], depth: int = 0) -> set[str]:
+        if depth > 8:
+            return set()
+        more = lambda *es: set().union(*(strings(e, local, own, depth + 1) for e in es))
+        if isinstance(expr, ast.Constant):
+            return {expr.value} if isinstance(expr.value, str) and expr.value else set()
+        if isinstance(expr, ast.Name):
+            if expr.id in local:
+                return more(*local[expr.id])
+            return set() if expr.id in own else more(module[expr.id]) if expr.id in module else set()
+        if isinstance(expr, ast.Dict):
+            return more(*expr.values)
+        if isinstance(expr, ast.Subscript):
+            return more(expr.value)
+        if isinstance(expr, ast.IfExp):
+            return more(expr.body, expr.orelse)
+        if isinstance(expr, ast.BoolOp):
+            return more(*expr.values)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "get":
+            return more(expr.func.value, *expr.args[1:])
+        return set()
+
+    # helpers that hand one of their parameters to an icon lookup become lookups themselves
+    changed = True
+    while changed:
+        changed = False
+        for func in funcs:
+            own, local = params(func), assigned(func)
+            for call in (n for n in ast.walk(func) if isinstance(n, ast.Call) and callee(n) in sinks):
+                for arg in icon_args(call):
+                    if isinstance(arg, ast.Name) and arg.id in own and arg.id not in local \
+                            and sinks.get(func.name, set()) is not None:
+                        spec = sinks.setdefault(func.name, set())
+                        if arg.id not in spec:
+                            spec |= {own.index(arg.id), arg.id}
+                            changed = True
+    found: set[str] = set()
+    for scope, own, local in [(tree, [], {}), *((f, params(f), assigned(f)) for f in funcs)]:
+        for call in (n for n in ast.walk(scope) if isinstance(n, ast.Call) and callee(n) in sinks):
+            for arg in icon_args(call):
+                found |= strings(arg, local, own)
+    return found
+
+
+class A_IconTests(unittest.TestCase):
+    """On a Mac the window's icons are SF Symbols that the installer draws from the table in
+    macos/tools/make-symbols.swift. A name missing there leaves its menu item or button without an
+    icon on a Mac only (Rename…, 2026-12-03), where the Linux icon theme has it."""
+
+    def test_every_icon_the_window_uses_has_an_sf_symbol(self):
+        swift = (REPO / "macos/tools/make-symbols.swift").read_text()
+        table = swift.split("let symbols: [String: String] = [", 1)[1].split("\n]", 1)[0]
+        symbols = set(re.findall(r'"([^"]+)":\s*"[^"]+"', table))
+        used = icon_names(APP_PATH.read_text())
+        self.assertTrue(symbols and used, "the table or the window's icon names read as empty: "
+                                          "did make-symbols.swift or the window change its layout?")
+        self.assertEqual(sorted(used - symbols), [],
+                         "add these names to `symbols` in macos/tools/make-symbols.swift")
+
+    def test_the_search_finds_names_on_every_way_to_an_icon(self):
+        """So that the test above cannot pass by finding nothing: a made-up window with each way
+        the real one passes an icon name."""
+        source = """
+KINDS = {"a": "from-a-table", "b": "from-a-table-too"}
+def icon(name, *fallbacks): return QIcon.fromTheme(name)
+class Page:
+    def add_action(self, icon_name, text): return QAction(icon(icon_name), text)
+    def add_button(self, text, slot, icon_name=""): return QIcon.fromTheme(icon_name) if icon_name else None
+    def build(self, state, kind):
+        self.add_action("through-a-helper", "Text")
+        self.add_button("Text", None, "through-a-helper-argument")
+        self.add_button("Text", None, icon_name="through-a-helper-keyword")
+        self.add_button("Text", None, "")
+        QIcon.fromTheme("written-in-the-call")
+        icon("with-a", "fallback")
+        icon(KINDS[kind])
+        name = {"x": "picked-by-state"}.get(state, "or-the-default")
+        icon(name) if name else None
+        QIcon.hasThemeIcon("asked-whether-it-exists")
+        self.setWindowTitle("not-an-icon")
+"""
+        self.assertEqual(icon_names(source), {
+            "from-a-table", "from-a-table-too", "through-a-helper", "through-a-helper-argument",
+            "through-a-helper-keyword", "written-in-the-call", "with-a", "fallback", "picked-by-state",
+            "or-the-default", "asked-whether-it-exists"})
+
+
 class A_UpdateTests(unittest.TestCase):
     """bmeet-ctl update: this system's newest release on GitHub (a file here), what it keeps, and
     the installer it runs. The window's banner is in B_WindowTests."""

@@ -107,7 +107,7 @@ The two dictation shortcuts work two ways on the same key. A press starts a dict
 ### How it looks
 
 - **The window:** the same window as on Linux, dressed as a Mac app.
-  - Its icons are SF Symbols, drawn on your Mac by the installer (`macos/tools/make-symbols.swift`), in light and dark versions.
+  - Its icons are SF Symbols, drawn on your Mac by the installer (`macos/tools/make-symbols.swift`), in light and dark versions. An icon the window uses needs its line in that file's table, or it shows no icon on a Mac; `bmeet/app/tests/test_bmeet.py` checks that each has one.
   - A Finder-style sidebar, Apple's system colors for the states.
   - Transcripts in macOS's type: small gray section labels, the speakers in accent blue, the times in gray.
   - The menus a Mac app has: *View* → Meetings ⌘1, Transcribed Files ⌘2, Transcribe a File ⌘3; ⌘F to search, ⌘O to transcribe files; *Controls* for dictation and meetings. *Settings…* (⌘,) and *About BMeet* open BMeet's Settings window (`bmeet-ctl settings`, `bmeet-ctl settings about`); a BMeet.app that does not answer gets the settings folder instead.

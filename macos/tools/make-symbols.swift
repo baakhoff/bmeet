@@ -19,6 +19,8 @@ let symbols: [String: String] = [
     "group": "person.3", "video-x-generic": "film", "audio-x-generic": "waveform",
     "media-view-subtitles-symbolic": "captions.bubble", "dialog-warning": "exclamationmark.triangle.fill",
     "dialog-error": "xmark.octagon.fill", "dialog-information": "info.circle.fill", "paused": "pause.circle",
+    "edit-rename": "pencil", "help-about": "info.circle", "system-software-update": "arrow.down.circle",
+    "dialog-ok-apply": "checkmark.circle", "dialog-cancel": "xmark.circle", "chronometer": "clock",
 ]
 // (the status icons keep their meaning's color, as in macOS's own alerts)
 let tints: [String: NSColor] = ["dialog-warning": .systemOrange, "dialog-error": .systemRed,

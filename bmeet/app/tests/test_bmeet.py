@@ -877,6 +877,8 @@ class A_IconTests(unittest.TestCase):
         table = swift.split("let symbols: [String: String] = [", 1)[1].split("\n]", 1)[0]
         symbols = set(re.findall(r'"([^"]+)":\s*"[^"]+"', table))
         used = icon_names(APP_PATH.read_text())
+        self.assertTrue(symbols and used, "the table or the window's icon names read as empty: "
+                                          "did make-symbols.swift or the window change its layout?")
         self.assertEqual(sorted(used - symbols), [],
                          "add these names to `symbols` in macos/tools/make-symbols.swift")
 

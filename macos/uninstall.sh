@@ -32,28 +32,32 @@ for a in "$@"; do
 done
 say() { printf '\n==> %s\n' "$*"; }
 run_dir="$(getconf DARWIN_USER_TEMP_DIR)bmeet"
-case "$(head -n1 "$run_dir/meeting_state" 2>/dev/null || echo idle)" in
-    recording|paused) echo "A meeting is being recorded - stop it first (⌃⌥M), then run this again once BMeet says it is saved." >&2; exit 1 ;;
-esac
-# A meeting that is still being saved (a stop says "idle" long before it is done), or cut short
-# before it was, or whose speaker pass runs, would lose its transcript or its audio below:
-# bmeet-meeting knows (exit status 0). Without its Python, the markers below are all there is.
-if "$root/venv/bin/python" -I "$src/macos/bmeet-meeting" busy 2>/dev/null; then
+# shellcheck source=/dev/null
+. "$src/macos/meeting-busy.sh"
+py="$root/venv/bin/python"
+runner="$src/macos/bmeet-meeting"
+# A meeting being recorded, still being saved (a stop says "idle" long before it is done), cut
+# short before it was, or whose speaker pass runs, would lose its transcript or its audio below,
+# and so would a recording kept on the RAM disk: meeting_safe refuses then.
+meeting_safe() {
+    case "$(head -n1 "$run_dir/meeting_state" 2>/dev/null || echo idle)" in
+        recording|paused) echo "A meeting is being recorded - stop it first (⌃⌥M or bmeet-ctl meeting stop), then run this again once BMeet says it is saved." >&2; exit 1 ;;
+    esac
+    local kept
+    kept="$(kept_on_ram "$run_dir")"
+    if [ -n "$kept" ]; then
+        echo "A meeting recording is kept on BMeet's RAM disk, which uninstalling would delete:" >&2
+        printf '  %s\n' "$kept" >&2
+        echo "Copy that folder somewhere else (in Finder: Go > Go to Folder), delete it there, then run this again." >&2
+        exit 1
+    fi
+}
+meeting_safe
+if meeting_busy "$py" "$runner" "$run_dir"; then
     echo "BMeet is still saving a meeting or telling its speakers apart - run this again in a few minutes" \
-        "(if it still says so, run bmeet-ctl meeting stop first: it saves a meeting whose stop was cut short)." >&2
+        "(if it still says so, run bmeet-ctl meeting stop first: it finishes a meeting whose stop was cut short)." >&2
     exit 1
 fi
-# A speaker pass that is still running (it outlives BMeet.app) would lose its audio
-for marker in "$run_dir"/meeting-audio/*/speaker-pass; do
-    [ -f "$marker" ] || continue
-    name="$(basename "$(dirname "$marker")")"
-    pid="$(head -n1 "$run_dir/units/bmeet-speakers-$name.pid" 2>/dev/null || true)"
-    case "$(ps -ww -o command= -p "${pid:-0}" 2>/dev/null || true)" in
-        *" run-unit bmeet-speakers-$name "*)
-            echo "BMeet is still telling the speakers of a meeting apart - run this again in a few minutes." >&2
-            exit 1 ;;
-    esac
-done
 
 say "BMeet.app"
 pkill -TERM -f "$app/Contents/MacOS/BMeet" 2>/dev/null && sleep 1   # (it quits cleanly on SIGTERM)
@@ -69,6 +73,17 @@ fi
 
 say "Chrome extension's helper"
 [ -f "$src/bmeet/chrome/install-user.sh" ] && { bash "$src/bmeet/chrome/install-user.sh" --uninstall || true; }
+
+# Asked again right before the RAM disk and the runtime folder go: BMeet.app is gone, so no
+# hotkey starts a meeting now; a stop that is still saving is waited for. (A meeting started with
+# bmeet-ctl in the second between this and the unmount is not covered.)
+meeting_safe
+if ! wait_while_busy "$py" "$runner" "$run_dir" 300; then
+    echo "BMeet is still saving a meeting or telling its speakers apart after 5 minutes; BMeet.app is removed," \
+        "nothing else. Run this again later (if it still says so, run bmeet-ctl meeting stop first)." >&2
+    exit 1
+fi
+meeting_safe
 
 say "Commands, program files, Python environment"
 for f in npu-transcribe bmeet-ctl bmeet-summarize bmeet bmeet-chrome-host; do

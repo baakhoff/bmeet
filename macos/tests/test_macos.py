@@ -1358,6 +1358,114 @@ class MeetingStandIns(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+class InstallerGuard(unittest.TestCase):
+    """macos/meeting-busy.sh, which the installer and the uninstaller source before they take BMeet
+    down (they are not run here): what meeting_busy says for every answer of the runner's `busy`,
+    and what it looks at when that answer is not a clean yes or no."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="bm-"))
+        self.run_dir = self.tmp / "run"
+        (self.run_dir / "meeting-audio").mkdir(parents=True)
+        (self.run_dir / "units").mkdir()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def sh(self, script: str, python: str = "exit 1") -> subprocess.CompletedProcess:
+        """`script` after sourcing meeting-busy.sh, with $PY a stand-in for the venv's Python whose
+        body is `python` (it is asked `-I RUNNER busy`), and $RUN the runtime folder."""
+        py = self.tmp / "python"
+        py.write_text(f"#!/bin/bash\n{python}\n")
+        py.chmod(0o755)
+        return subprocess.run(["bash", "-c", f'set -euo pipefail; . "$1"; PY="$2"; RUN="$3"; {script}', "sh",
+                               str(MACOS / "meeting-busy.sh"), str(py), str(self.run_dir)],
+                              capture_output=True, text=True, timeout=60)
+
+    def busy(self, python: str) -> str:
+        r = self.sh('if meeting_busy "$PY" runner "$RUN"; then echo busy; else echo idle; fi', python)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_the_runners_answer_is_taken_when_it_is_yes_or_no(self) -> None:
+        stamped = self.run_dir / "meeting-audio/2026-01-01_1000"
+        stamped.mkdir()
+        (self.run_dir / "meeting-toggle.started").write_text(f"{stamped.name}\n")
+        self.assertEqual(self.busy("exit 0"), "busy")
+        self.assertEqual(self.busy("exit 1"), "idle")    # (it knows the stamp better: one left by a crash)
+
+    def test_any_other_answer_looks_at_what_a_runner_leaves(self) -> None:
+        # 2: a runner older than `busy` (its usage); 126, 127: no Python to run it; a signal
+        for python in ("exit 2", "exit 126", "exit 127", "kill -TERM $$"):
+            with self.subTest(python=python):
+                self.assertEqual(self.busy(python), "idle")
+                (self.run_dir / "meeting_state").write_text("recording\n")
+                self.assertEqual(self.busy(python), "busy")
+                (self.run_dir / "meeting_state").write_text("idle\n")
+                stamped = self.run_dir / "meeting-audio/2026-01-01_1000"
+                stamped.mkdir()
+                (self.run_dir / "meeting-toggle.started").write_text(f"{stamped.name}\n")
+                self.assertEqual(self.busy(python), "busy")       # (a stop saving it, or one cut short)
+                (self.run_dir / "meeting-toggle.started").unlink()
+                self.assertEqual(self.busy(python), "idle")
+                marker = stamped / "speaker-pass"
+                marker.write_text("x.md\n")
+                self.assertEqual(self.busy(python), "busy")       # (a pass whose unit has no pid file yet)
+                pid_file = self.run_dir / f"units/bmeet-speakers-{stamped.name}.pid"
+                with subprocess.Popen([PY, "-I", "-c", "import time; time.sleep(60)", "run-unit",
+                                       f"bmeet-speakers-{stamped.name}", "x"]) as unit:
+                    pid_file.write_text(f"{unit.pid}\n")
+                    self.assertEqual(self.busy(python), "busy")   # (its pass runs)
+                    unit.kill()
+                self.assertEqual(self.busy(python), "idle")       # (its pass is gone: a crash left it)
+                shutil.rmtree(stamped)
+                pid_file.unlink()
+
+    def test_no_python_at_all_looks_at_what_a_runner_leaves(self) -> None:
+        stamped = self.run_dir / "meeting-audio/2026-01-01_1000"
+        stamped.mkdir()
+        (self.run_dir / "meeting-toggle.started").write_text(f"{stamped.name}\n")
+        r = self.sh('PY="$RUN/no-python"; if meeting_busy "$PY" runner "$RUN"; then echo busy; else echo idle; fi')
+        self.assertEqual((r.returncode, r.stdout), (0, "busy\n"), r.stderr)
+
+    def test_a_recording_kept_on_the_ram_disk_is_named(self) -> None:
+        kept = self.run_dir / "meeting-audio/2026-01-01_1000"
+        kept.mkdir()
+        (kept / "kept").write_text("no space\n")
+        (self.run_dir / "meeting-audio/2026-01-01_1100").mkdir()
+        r = self.sh('kept_on_ram "$RUN"')
+        self.assertEqual((r.returncode, r.stdout), (0, f"{kept}\n"), r.stderr)
+        shutil.rmtree(kept)
+        r = self.sh('kept_on_ram "$RUN"')
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+    def test_waiting_ends_with_the_runners_no_or_gives_up(self) -> None:
+        r = self.sh('wait_while_busy "$PY" runner "$RUN" 300 && echo done', "exit 1")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "done\n", ""))
+        r = self.sh('wait_while_busy "$PY" runner "$RUN" 0 || echo "gave up"', "exit 0")
+        self.assertEqual((r.returncode, r.stdout), (0, "gave up\n"), r.stderr)
+        # (busy for the first answer, then not: a stop that finishes while it waits)
+        r = self.sh('wait_while_busy "$PY" runner "$RUN" 300 && echo done',
+                    f'[ -e "{self.tmp}/asked" ] && exit 1; touch "{self.tmp}/asked"; exit 0')
+        self.assertEqual((r.returncode, r.stdout), (0, "done\n"), r.stderr)
+        self.assertIn("waiting for it", r.stderr)
+
+    def test_the_installers_ask_before_they_take_bmeet_down(self) -> None:
+        # (read, not run: each asks meeting_busy first, and again, waiting, right before the step
+        # that would lose a meeting; the uninstaller also refuses while a recording is kept on the RAM disk)
+        uninstall = (MACOS / "uninstall.sh").read_text()
+        install = (MACOS / "install.sh").read_text()
+        for text in (uninstall, install):
+            self.assertIn('. "$src/macos/meeting-busy.sh"', text)
+        self.assertLess(uninstall.index("meeting_safe\nif meeting_busy"), uninstall.index('pkill -TERM -f "$app'))
+        self.assertLess(uninstall.index('pkill -TERM -f "$app'), uninstall.index("wait_while_busy"))
+        self.assertLess(uninstall.index("wait_while_busy"), uninstall.index("diskutil unmount force"))
+        self.assertIn('kept="$(kept_on_ram "$run_dir")"', uninstall)
+        self.assertLess(install.index("if meeting_busy"), install.index('pkill -TERM -f "$APP'))
+        self.assertLess(install.index('pkill -TERM -f "$APP'), install.index("wait_while_busy"))
+        self.assertLess(install.index("wait_while_busy"), install.index('pkill -f "$ROOT/bin/bmeet-whisper serve"'))
+
+
 class RuntimeFolder(unittest.TestCase):
     def test_the_temp_folder_whatever_the_shell_says(self) -> None:
         mac = load(MACOS / "bmeetmac.py", "bmeetmac_runtime_test")

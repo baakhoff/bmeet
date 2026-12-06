@@ -155,13 +155,15 @@ main() {
     [ "$free_gb" -ge 5 ] || die "only ${free_gb} GB free on this Mac; about 5 GB are needed"
     local run_dir
     run_dir="$(getconf DARWIN_USER_TEMP_DIR)bmeet"
+    # shellcheck source=/dev/null
+    . "$src/macos/meeting-busy.sh"
     case "$(head -n1 "$run_dir/meeting_state" 2>/dev/null || echo idle)" in
         recording|paused) die "a meeting is being recorded - stop it first (⌃⌥M), then run this again once BMeet says it is saved" ;;
     esac
     # ...or still being saved, or cut short before it was, or its speaker pass runs: step 4 quits
-    # BMeet.app and may replace the Whisper server. The installed bmeet-meeting knows (exit status
-    # 0); one older than `busy`, or none, leaves the check above.
-    if "$ROOT/venv/bin/python" -I "$ROOT/src/macos/bmeet-meeting" busy 2>/dev/null; then
+    # BMeet.app and may replace the Whisper server. The installed bmeet-meeting knows; when it
+    # cannot say (one older than `busy`, or none), meeting_busy looks at what it leaves behind.
+    if meeting_busy "$ROOT/venv/bin/python" "$ROOT/src/macos/bmeet-meeting" "$run_dir"; then
         die "BMeet is still saving a meeting or telling its speakers apart - run this again in a few minutes (if it still says so, run bmeet-ctl meeting stop first)"
     fi
     if [ "$icloud_docs" = 1 ]; then
@@ -304,6 +306,10 @@ main() {
     rm -f "$ROOT/bin/bmeet-whisper.built"   # (how 0.9.0's first builds decided it)
     install -m 0755 "$out/bmeet-record" "$ROOT/bin/bmeet-record.new"
     mv -f "$ROOT/bin/bmeet-record.new" "$ROOT/bin/bmeet-record"
+    # Asked again: a meeting may have been started while this built (step 1 was minutes ago)
+    case "$(head -n1 "$run_dir/meeting_state" 2>/dev/null || echo idle)" in
+        recording|paused) die "a meeting was started while this ran - stop it (⌃⌥M), then run this again once BMeet says it is saved" ;;
+    esac
     # An update: quit the running app first (SIGTERM: it quits as from its menu; an AppleScript
     # "quit" would have macOS ask whether this terminal may control BMeet).
     if pgrep -qf "$APP/Contents/MacOS/BMeet"; then
@@ -313,6 +319,10 @@ main() {
         note "quit the running BMeet.app (it starts again at the end)"
         [ -z "$start" ] || BMEET_REOPEN="$APP"   # (or on the way out, should a later step fail)
     fi
+    # BMeet.app is quit: no hotkey starts a meeting now. A stop that is still saving, or a speaker
+    # pass, uses the Whisper server: wait for it. (A start from bmeet-ctl in these seconds is not covered.)
+    wait_while_busy "$venv/bin/python" "$src/macos/bmeet-meeting" "$run_dir" 300 \
+        || die "BMeet is still saving a meeting or telling its speakers apart after 5 minutes - run this again later (if it still says so, run bmeet-ctl meeting stop first)"
     [ -z "$new_whisper" ] || pkill -f "$ROOT/bin/bmeet-whisper serve" 2>/dev/null || true   # (the next request starts the new one)
     local stage_app="$CACHE/BMeet.app"
     local window="$stage_app/Contents/Helpers/BMeet Window.app"

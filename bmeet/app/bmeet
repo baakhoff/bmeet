@@ -568,6 +568,13 @@ def read_bytes(path: str | Path, limit: int = -1) -> bytes | None:
         return None
 
 
+def is_read_only(path: Path) -> bool:
+    try:
+        return not path.stat().st_mode & 0o222 or not os.access(path, os.W_OK)
+    except OSError:
+        return False
+
+
 def write_bytes_atomic(path: Path, data: bytes, *, before: bytes | None = None) -> bool:
     """Write through a sibling file with the same permissions. With `before`, also refuse
     a read-only transcript and return False if its bytes no longer match."""
@@ -580,7 +587,7 @@ def write_bytes_atomic(path: Path, data: bytes, *, before: bytes | None = None) 
         if before is not None and read_bytes(path, len(before) + 1) != before:
             return False
         mode = path.stat().st_mode
-        if before is not None and (not mode & 0o222 or not os.access(path, os.W_OK)):
+        if before is not None and is_read_only(path):
             raise PermissionError(tr("The transcript is read-only."))
         os.chmod(tmp, mode & (0o7777 if before is not None else 0o777))
         os.replace(tmp, path)
@@ -2162,6 +2169,9 @@ class MeetingsPage(ListDetailPage):
             text = before.decode("utf-8")
         except UnicodeDecodeError:
             error(tr("{file} is not valid UTF-8.", file=path.name))
+            return
+        if is_read_only(path):   # (before the dialog: not after the names were typed)
+            error(tr("{file} cannot be written: {why}", file=path.name, why=tr("The transcript is read-only.")))
             return
         speakers = md_speakers(text)
         if not speakers:

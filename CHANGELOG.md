@@ -10,7 +10,7 @@ All notable changes to BMeet for Linux are documented here: its releases are the
 ## [Unreleased]
 
 ### Fixed
-- *Name speakers…* no longer overwrites a summary or an edit saved while its dialog was open: it explains why it cannot save the names and leaves the transcript alone ([#48](https://github.com/baakhoff/bmeet/issues/48)).
+- **Naming speakers could erase a summary:** *Name speakers…* wrote back the transcript as it was when its dialog opened, so a summary (the automatic one starts just as the dialog becomes available) or an edit from another app saved meanwhile was lost without a word. It now reads the file again at *OK*; if it is not what the dialog was opened on, nothing is saved, no voices are remembered and a message says so. A transcript that is read-only, or that the window cannot read whole as UTF-8 (the window reads 16 MiB), is refused before the dialog opens instead of being cut or changed, and *Name speakers…* is greyed out, with the reason, while the window makes a summary of that meeting ([#48](https://github.com/baakhoff/bmeet/issues/48)).
 
 ## [0.10.0] - 2026-12-02
 

@@ -95,7 +95,7 @@ BMeet keeps the title in a record of its own, `~/.local/share/bmeet/meeting-titl
 
 ### Naming speakers
 
-*Name speakers…* is greyed out while the window is making a summary of that meeting, and it explains why it cannot save the names if the transcript changed while the dialog was open (for example, an automatic summary arrived), is read-only, or cannot be read in full as UTF-8 (up to 16 MiB).
+*Name speakers…* is greyed out, with the reason, while the window is making a summary of that meeting. It refuses, with the reason and before the dialog opens, a transcript that is read-only or that cannot be read in full as UTF-8 (the window reads up to 16 MiB). When you press *OK* it reads the file again: if it is not what the dialog was opened on (an automatic summary arrived, or another app saved it), it says so and changes nothing, and no voices are remembered. Otherwise only the names change; the rest of the file, its line ends and its permissions stay as they were.
 
 ### Hold to talk
 

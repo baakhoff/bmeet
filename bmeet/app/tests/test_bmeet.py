@@ -3000,6 +3000,12 @@ class G0_RenameTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(path.stat().st_mode & 0o777, 0o440)
 
+    def test_name_speakers_refuses_a_read_only_file_before_the_dialog(self):
+        path, before = self.speakers_file()
+        path.chmod(0o440)
+        self.assert_refused_unreadable_speakers(path, before, "read-only")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o440)
+
     def test_name_speakers_refuses_invalid_utf8(self):
         path, before = self.speakers_file(b"\xff")
         self.assert_refused_unreadable_speakers(path, before, "not valid UTF-8")

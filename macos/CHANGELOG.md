@@ -11,7 +11,7 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 
 ### Fixed
 - **Six of the BMeet window's icons were missing:** *Rename…* (in a meeting's menu and the toolbar), *What's New* and *Update…* in the update banner, and the done, cancelled and queued marks in *Transcribe a file*'s list had none. The installer draws the window's icons from SF Symbols, and these six names were not in its table (`macos/tools/make-symbols.swift`). They are now a pencil, an ⓘ, a down arrow, a check, a cross and a clock, and they appear once the update has installed them. A test now fails when the window asks for an icon that has no SF Symbol ([#41](https://github.com/baakhoff/bmeet/issues/41)).
-- *Name speakers…* no longer overwrites a summary or an edit saved while its dialog was open: it explains why it cannot save the names and leaves the transcript alone ([#48](https://github.com/baakhoff/bmeet/issues/48)).
+- **Naming speakers could erase a summary:** *Name speakers…* wrote back the transcript as it was when its dialog opened, so a summary (the automatic one starts just as the dialog becomes available) or an edit from another app saved meanwhile was lost without a word. It now reads the file again at *OK*; if it is not what the dialog was opened on, nothing is saved, no voices are remembered and a message says so. A transcript that is read-only, or that the window cannot read whole as UTF-8 (the window reads 16 MiB), is refused before the dialog opens instead of being cut or changed, and *Name speakers…* is greyed out, with the reason, while the window makes a summary of that meeting ([#48](https://github.com/baakhoff/bmeet/issues/48)).
 
 ## [0.11.0] - 2026-12-02
 

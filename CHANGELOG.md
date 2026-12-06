@@ -7,6 +7,11 @@ All notable changes to BMeet for Linux are documented here: its releases are the
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **Dictation kept recording after a stop or cancel while its model was loading:** after `unload-after` had ended the dictation engine, the next Meta+H loaded the model again while it recorded, and a stop or cancel only took effect once the load was over. Until then `pw-record` went on recording, and words said after the stop were typed too. Now the microphone goes off the moment you stop or cancel: what you said up to the stop is typed once the model is there, and nothing after it; after a cancel nothing is typed, also when the load ends later ([#46](https://github.com/baakhoff/bmeet/issues/46)).
+
 ## [0.10.0] - 2026-12-02
 
 ### Added

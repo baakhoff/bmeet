@@ -7,6 +7,11 @@ All notable changes to BMeet for Linux are documented here: its releases are the
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- *Name speakers…* no longer overwrites a summary or an edit saved while its dialog was open: it explains why it cannot save the names and leaves the transcript alone ([#48](https://github.com/baakhoff/bmeet/issues/48)).
+
 ## [0.10.0] - 2026-12-02
 
 ### Added

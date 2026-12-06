@@ -279,7 +279,10 @@ def stat_sig(path: Path | str) -> tuple | None:
         return None
 
 
-def read_text(path: str, limit: int = 16 << 20) -> str | None:
+TEXT_READ_LIMIT = 16 << 20
+
+
+def read_text(path: str, limit: int = TEXT_READ_LIMIT) -> str | None:
     try:
         with open(path, "rb") as f:
             return f.read(limit).decode("utf-8", errors="replace")
@@ -557,27 +560,33 @@ def retitle_bytes(data: bytes, title: str) -> bytes | None:
     return b"# " + title.encode("utf-8") + data[len(first):]
 
 
-def read_bytes(path: str | Path) -> bytes | None:
+def read_bytes(path: str | Path, limit: int = -1) -> bytes | None:
     try:
         with open(path, "rb") as f:
-            return f.read()
+            return f.read(limit)
     except OSError:
         return None
 
 
-def write_bytes_atomic(path: Path, data: bytes) -> None:
-    """`data` into `path`: a temporary file in the same folder (same permissions), then a rename."""
+def write_bytes_atomic(path: Path, data: bytes, *, before: bytes | None = None) -> bool:
+    """Write through a sibling file with the same permissions. With `before`, also refuse
+    a read-only transcript and return False if its bytes no longer match."""
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp, path.stat().st_mode & 0o777)
+        if before is not None and read_bytes(path, len(before) + 1) != before:
+            return False
+        mode = path.stat().st_mode
+        if before is not None and (not mode & 0o222 or not os.access(path, os.W_OK)):
+            raise PermissionError(tr("The transcript is read-only."))
+        os.chmod(tmp, mode & (0o7777 if before is not None else 0o777))
         os.replace(tmp, path)
-    except BaseException:
+        return True
+    finally:
         Path(tmp).unlink(missing_ok=True)
-        raise
 
 
 def meeting_md_files(m: Meeting) -> list[str]:
@@ -756,18 +765,36 @@ def md_speakers(text: str) -> list[tuple[str, str]]:
     return list(out.items())
 
 
+def rename_speaker_label(label: str, names: dict[str, str]) -> str:
+    """Change the name, not the whitespace around it."""
+    old = label.strip()
+    if old not in names:
+        return label
+    start = len(label) - len(label.lstrip())
+    return label[:start] + names[old] + label[start + len(old):]
+
+
 def rename_speakers(text: str, names: dict[str, str]) -> str:
     """Rename speakers in a meeting transcript: the headings and the Speakers line, nothing
     else. Two labels may get the same name (one person the pass split in two)."""
     out = []
     for line in text.splitlines(keepends=True):
-        end = line[len(line.rstrip("\r\n")):]
-        body = line[:len(line) - len(end)]
-        if body.startswith("### ") and body[4:].strip() in names:
-            line = f"### {names[body[4:].strip()]}{end}"
+        body = line.rstrip("\r\n")
+        end = line[len(body):]
+        if body.startswith("### "):
+            line = "### " + rename_speaker_label(body[4:], names) + end
         elif body.startswith(SPEAKERS_LINE):
-            items = [names.get(x.strip(), x.strip()) for x in body[len(SPEAKERS_LINE):].split(",")]
-            line = SPEAKERS_LINE + ", ".join(dict.fromkeys(i for i in items if i)) + end
+            labels = body[len(SPEAKERS_LINE):].split(",")
+            renamed = {names[label.strip()] for label in labels if label.strip() in names}
+            seen = set()
+            items = []
+            for label in labels:
+                item = rename_speaker_label(label, names)
+                name = item.strip()
+                if name not in renamed or name not in seen:
+                    items.append(item)
+                seen.add(name)
+            line = SPEAKERS_LINE + ",".join(items) + end
         out.append(line)
     return "".join(out)
 
@@ -1959,7 +1986,6 @@ class MeetingsPage(ListDetailPage):
         self.speakers_pending = pending
         if m := self.current():
             self.meta.setText(self.meta_text(m))
-            self.update_names_action(m)
             self.update_summary_action(m)
 
     def update_summary_action(self, m: Meeting) -> None:
@@ -1981,6 +2007,7 @@ class MeetingsPage(ListDetailPage):
         self.act_summary.setToolTip(why or (tr("Replace the summary above the transcript with a new one") if again else
                                             tr("Make a summary of this meeting and put it above the transcript")))
         self.update_rename_action(m)   # (greyed for the same reasons: it rewrites the file the pass or the summary writes)
+        self.update_names_action(m)
 
     def update_rename_action(self, m: Meeting, pending: set[str] | None = None) -> None:
         if self.is_live(m):
@@ -2095,13 +2122,16 @@ class MeetingsPage(ListDetailPage):
         run_command(self, [sys.executable, "-I", str(CTL_PATH), "summarize", path], done, timeout_ms=20 * 60_000)
 
     def update_names_action(self, m: Meeting) -> None:
-        busy = self.is_live(m) or self.pass_running(m)
-        has_people = bool(m.md_path and md_speakers(self.texts.get(m.md_path) or ""))
-        self.act_names.setEnabled(has_people and not busy)
-        self.act_names.setToolTip(
-            tr("Wait until the speakers are told apart") if busy and has_people else
-            tr("Put names on Person 1, Person 2, …; optionally recognise them by voice in later meetings")
-            if has_people else tr("This transcript has no speakers to name"))
+        if m.md_path in self.summarising:
+            why = tr("Summarising…")
+        elif self.is_live(m) or self.pass_running(m):
+            why = tr("Wait until the speakers are told apart")
+        elif not m.md_path or not md_speakers(self.texts.get(m.md_path) or ""):
+            why = tr("This transcript has no speakers to name")
+        else:
+            why = ""
+        self.act_names.setEnabled(not why)
+        self.act_names.setToolTip(why or tr("Put names on Person 1, Person 2, …; optionally recognise them by voice in later meetings"))
 
     def ask_names(self, speakers: list[tuple[str, str]], has_fingerprints: bool,
                   you_allowed: bool = False) -> tuple[dict[str, str], bool] | None:
@@ -2113,29 +2143,50 @@ class MeetingsPage(ListDetailPage):
 
     def name_speakers(self) -> None:
         m = self.current()
-        if m is None or not m.md_path or self.is_live(m) or self.pass_running(m):
+        if (m is None or not m.md_path or m.md_path in self.summarising
+                or self.is_live(m) or self.pass_running(m)):
             return
-        text = read_text(m.md_path)
-        speakers = md_speakers(text or "")
+        path = Path(m.md_path)
+
+        def error(why: str) -> None:
+            self.main.error_box(tr("Could not rename the speakers"), why)
+
+        before = read_bytes(path, TEXT_READ_LIMIT + 1)
+        if before is None:
+            error(tr("{file} cannot be read", file=path.name))
+            return
+        if len(before) > TEXT_READ_LIMIT:
+            error(tr("{file} is too large to read in full.", file=path.name))
+            return
+        try:
+            text = before.decode("utf-8")
+        except UnicodeDecodeError:
+            error(tr("{file} is not valid UTF-8.", file=path.name))
+            return
+        speakers = md_speakers(text)
         if not speakers:
             return
-        answer = self.ask_names(speakers, meeting_voices_path(m.md_path).exists(), mic_split(text or ""))
+        answer = self.ask_names(speakers, meeting_voices_path(m.md_path).exists(), mic_split(text))
         if answer is None:
             return
         names, remember = answer
+        if m.md_path in self.summarising:
+            error(tr("Summarising…"))
+            return
+        try:
+            if names:
+                unchanged = write_bytes_atomic(path, rename_speakers(text, names).encode("utf-8"), before=before)
+            else:
+                unchanged = read_bytes(path, len(before) + 1) == before
+        except (OSError, UnicodeEncodeError) as exc:
+            error(tr("{file} cannot be written: {why}", file=path.name, why=exc))
+            return
+        if not unchanged:
+            error(tr("{file} changed while you were naming speakers. Nothing was changed.", file=path.name))
+            return
         if remember != remember_voices_on():
             set_remember_voices(remember)
         if not names:
-            return
-        try:
-            path = Path(m.md_path)
-            fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(rename_speakers(text or "", names))
-            os.chmod(tmp, path.stat().st_mode & 0o777)
-            os.replace(tmp, path)
-        except OSError as exc:
-            self.main.error_box(tr("Could not rename the speakers"), str(exc))
             return
         remembered = remember_named(m.md_path, names) if remember else []
         renamed = ", ".join(f"{a} → {b}" for a, b in names.items())
@@ -2154,7 +2205,6 @@ class MeetingsPage(ListDetailPage):
         self.title.setText(m.title)
         self.meta.setText(self.meta_text(m))
         self.act_refresh.setVisible(live or not m.md_path)
-        self.update_names_action(m)
         self.update_summary_action(m)
         self.act_delete.setEnabled(not live)
         self.act_delete.setToolTip(tr("Stop the meeting before deleting it") if live

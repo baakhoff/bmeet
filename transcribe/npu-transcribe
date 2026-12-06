@@ -79,8 +79,8 @@ import itertools
 import json
 import math
 import os
+import queue
 import re
-import select
 import shutil
 import signal
 import subprocess
@@ -538,6 +538,11 @@ class Whisper:
         return None
 
 
+class NoAnswer(Exception):
+    """bmeet-whisper did not answer a dictation's request in time (WhisperANE.wait()). Not a
+    RuntimeError or OSError: those are a block that failed, tried again or skipped."""
+
+
 class WhisperANE:
     """macOS: Whisper on the Apple Neural Engine. WhisperKit runs it in bmeet-whisper, one server
     that every BMeet process shares (one loaded model on an 8 GB Mac, not one per process; it
@@ -561,11 +566,30 @@ class WhisperANE:
         return {"model": self.model, "compute": "cpu" if self.devices[0] == "CPU" else "ane",
                 "priority": self.priority, **extra}
 
+    def _ask(self, request: dict, samples: np.ndarray | None = None, load: bool = False) -> dict:
+        """bmeetmac.whisper() within this client's time (wait()): NoAnswer once it is over."""
+        wait = self.wait(load)
+        try:
+            return bmeetmac.whisper(request, samples, timeout=wait)
+        except TimeoutError as exc:
+            if wait is None:
+                raise
+            raise NoAnswer(f"bmeet-whisper did not answer in {wait:.0f} s "
+                           f"(see {bmeetmac.runtime() / 'whisper.log'})") from exc
+
+    def wait(self, load: bool = False) -> float | None:
+        """How long a request may go unanswered: a dictation's (priority 2) DICTATE_WHISPER_LOAD
+        for a load and DICTATE_WHISPER_ANSWER for the rest, since you wait for its text; a meeting's
+        or a file's as long as it takes (None)."""
+        if self.priority != 2:
+            return None
+        return DICTATE_WHISPER_LOAD if load else DICTATE_WHISPER_ANSWER
+
     def _load(self) -> None:
         log(f"loading {self.model_dir.name} on {self.devices[0]} (bmeet-whisper; the first time macOS "
             "compiles it for the Neural Engine: ~2 min for turbo, once)")
         t0 = time.monotonic()
-        answer = bmeetmac.whisper(self._request({"op": "load"}), timeout=None)
+        answer = self._ask(self._request({"op": "load"}), load=True)
         self.device = answer.get("device") or self.devices[0]
         log(f"model ready on {self.device} in {time.monotonic() - t0:.1f} s")
 
@@ -583,7 +607,7 @@ class WhisperANE:
         """The language of `samples` among `languages` only: {"language", "probabilities"} (the
         server's softmax over just those), or None when the server could not tell."""
         try:
-            answer = bmeetmac.whisper(self._request({"op": "detect", "languages": languages}), samples)
+            answer = self._ask(self._request({"op": "detect", "languages": languages}), samples)
         except (RuntimeError, OSError) as exc:
             log(f"WARNING: language detection failed: {exc}")
             return None
@@ -591,7 +615,8 @@ class WhisperANE:
 
     def generate(self, samples: np.ndarray, **kwargs):
         """Like Whisper.generate(): a WhisperResult, or None when this block cannot be
-        transcribed (after one retry; the server falls back to the CPU itself)."""
+        transcribed (after one retry; the server falls back to the CPU itself). A dictation's
+        request that is not answered in time is not tried again (NoAnswer)."""
         language = (kwargs.get("language") or "").strip("<|>") or None
         req = self._request({"op": "transcribe", "language": language,
                              "task": kwargs.get("task", "transcribe"),
@@ -599,7 +624,7 @@ class WhisperANE:
                              "words": bool(kwargs.get("word_timestamps", False))})
         for attempt in (1, 2):
             try:
-                answer = bmeetmac.whisper(req, samples)
+                answer = self._ask(req, samples)
                 self.used, self.failures = True, 0
                 self.device = answer.get("device") or self.device
                 return WhisperResult(answer)
@@ -3309,6 +3334,13 @@ DICTATE_DETECT = 1.5          # ... when the dictation holds this much sound: ev
 DICTATE_DETECT_MAX = 20.0     # ... or this much audio since the first sound (a long stretch of pauses; Whisper looks at 30 s)
 DICTATE_SURE = 0.6            # the winner needs this probability among the candidates, else the fallback: no clip was ever wrong
                               # and sure at any threshold, the lowest right one was 0.94, so this only catches doubt (a cough, a name)
+# On a Mac a dictation's Whisper is a request to bmeet-whisper; one that is never answered ends the
+# dictation with an error (WhisperANE.wait) instead of leaving it waiting for good.
+DICTATE_WHISPER_LOAD = 600.0  # a load: the first one after an update compiles turbo for the Neural Engine
+                              # (~190 s on an M5 Pro, 137 s on an M1: docs/macos.md), so three times that
+DICTATE_WHISPER_ANSWER = 60.0  # anything else, at most 30 s of audio: on an M1 ~1 s of encoder and ~30 tokens/s
+                               # (a fast 30 s is ~250 tokens: ~9 s), a reload from macOS's compile cache 2.6 s, and
+                               # the one request the server may be running ahead of it (another such block)
 SENTENCE_END = (".", "!", "?", "…")
 
 
@@ -3476,7 +3508,7 @@ class FileSource:
         return self.pos >= self.samples.size
 
     def close(self) -> np.ndarray:
-        return np.zeros(0, np.float32)   # (a stop ends it where it is, as with the microphone)
+        return self.read()   # (a stop ends it where it is: what was said up to it, as with the microphone)
 
     kill = close
 
@@ -3585,6 +3617,8 @@ class AutoLanguage:
         t0 = time.monotonic()
         try:
             answer = self.engines.whisper().detect_among(audio, self.candidates)
+        except NoAnswer:
+            raise   # (bmeet-whisper does not answer: the dictation ends, see WhisperANE.wait)
         except Exception as exc:   # (the model would not load, ...)
             log(f"WARNING: language detection failed: {' '.join(str(exc).split())}")
             answer = None
@@ -3663,6 +3697,119 @@ def dictate_file(args: argparse.Namespace, engines: Engines) -> int:
     return 0
 
 
+class Take:
+    """One dictation as --dictate's commands see it: its options, its recording (opened when its
+    "start" comes, so what you say while a model loads is kept) and how far it is: "recording",
+    "stopped" (the recording is closed, the text is still to come) or "over" (its end was told,
+    or nobody waits for it any more)."""
+
+    def __init__(self, opts: dict) -> None:
+        self.opts, self.clock, self.c0 = opts, Clock(), cpu_seconds()
+        self.state, self.failed = "recording", ""
+        self.tail = np.zeros(0, np.float32)   # what the recording still held when it was stopped
+        self.source: FileSource | MicSource | None = None
+        try:
+            self.source = FileSource(Path(opts["file"]), self.clock, float(opts.get("speed", 1.0))) \
+                if opts.get("file") else MicSource()
+        except Exception as exc:   # (no microphone, no such file, ...): its error comes in its turn
+            self.state, self.failed = "stopped", " ".join(str(exc).split()) or type(exc).__name__
+
+
+class DictationCommands:
+    """--dictate's commands, read from stdin by a thread of their own, so that a stop or a cancel
+    ends the recording the moment it comes, also while the engine loads a model or waits for
+    bmeet-whisper (else the microphone records on, and what is said meanwhile is typed). This
+    thread alone opens and closes the recordings: at a "start" (unless one records), at a "stop"
+    (keeping what the recording still held), at a "cancel" and at the end of stdin (killed). The
+    starts and stops then go in order to dictate_serve(), which does all the model work in its own
+    thread. Every event goes out through here, under one lock, so nothing comes after a
+    dictation's end: each gets one "done", "cancelled" or "error"."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.queue: queue.Queue = queue.Queue()   # ("start" | "stop", Take); None: stdin has ended
+        self.takes: list[Take] = []               # the dictations whose end has not been told
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        try:
+            pending = b""
+            while data := os.read(0, 1 << 16):
+                pending += data
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    try:
+                        cmd = json.loads(line) if line.strip() else {}
+                    except ValueError:
+                        self.tell({"error": f"not a command: {line[:80]!r}"})
+                        continue
+                    try:
+                        self._command(cmd)
+                    except Exception as exc:
+                        self.tell({"error": " ".join(str(exc).split())})
+        finally:
+            # stdin has ended (or nobody reads the events: nothing could stop a dictation then),
+            # and so does the engine: a recording is killed now; a dictation that was stopped still
+            # gets its text first, else the engine ends now, also in the middle of a load (os._exit:
+            # the model call in the other thread is not waited for)
+            with self.lock:
+                for take in [t for t in self.takes if t.state == "recording"]:
+                    self._over(take)
+                self.queue.put(None)
+                if not self.takes:
+                    os._exit(0)
+
+    def _command(self, cmd: dict) -> None:
+        if "start" in cmd:
+            with self.lock:
+                if any(t.state == "recording" for t in self.takes):
+                    return   # (one dictation records at a time)
+            take = Take(cmd["start"] or {})   # (recording from now on)
+            with self.lock:
+                self.takes.append(take)
+            self.queue.put(("start", take))
+        elif "stop" in cmd or "cancel" in cmd:
+            with self.lock:
+                take = self.takes[-1] if self.takes else None
+                if take is None:
+                    return   # (no dictation: nothing to stop)
+                if "cancel" in cmd:   # (also one that was stopped and has no text yet: none comes)
+                    self._over(take)
+                    emit({"cancelled": True})
+                elif take.state == "recording":
+                    take.tail, take.state = take.source.close(), "stopped"
+                    self.queue.put(("stop", take))
+
+    def _over(self, take: Take) -> None:
+        """(with the lock) Its end is told, or nobody waits for it: its recording is killed."""
+        if take.state == "recording":
+            take.source.kill()
+        take.state = "over"
+        self.takes.remove(take)
+
+    def tell(self, event: dict) -> None:
+        with self.lock:
+            emit(event)
+
+    def say(self, take: Take, event: dict, end: bool = False) -> None:
+        """An event of `take`, unless its end was told (a cancel came); end: this is its end."""
+        with self.lock:
+            if take.state == "over":
+                return
+            if end:
+                self._over(take)
+            emit(event)
+
+    def read(self, take: Take) -> np.ndarray:
+        """What `take` recorded since the last look (nothing once it is stopped or over)."""
+        with self.lock:
+            if take.state != "recording":
+                return np.zeros(0, np.float32)
+            if isinstance(take.source, MicSource) and take.source.ended():
+                raise RuntimeError("the microphone stopped (the recorder ended)")
+            return take.source.read()
+
+
 def dictate_serve(args: argparse.Namespace, engines: Engines) -> int:
     """--dictate: the dictation engine of bmeet-dictate. Commands come as JSON lines on stdin:
     {"start": {"language": "ru"}} starts a dictation from the microphone (with "file": PATH, that
@@ -3672,25 +3819,28 @@ def dictate_serve(args: argparse.Namespace, engines: Engines) -> int:
     the model for it then hears everything since the first sound. Events go to
     stdout as JSON lines: {"ready"} once the model for --language is loaded, {"started"}, for auto
     {"detected", "language", "sure"}, the text
-    as it changes ({"final", "draft"}), {"done", "text"}, {"cancelled"}, {"error"}. Between
-    dictations the model stays loaded for `unload-after` (unload_after(); 0: it goes right after
-    each dictation), and on a Mac until memory is short; the next dictation loads it again (it
+    as it changes ({"final", "draft"}), {"done", "text"}, {"cancelled"}, {"error"}. A stop or a
+    cancel ends the recording when it comes, whatever the engine is doing (DictationCommands).
+    Between dictations the model stays loaded for `unload-after` (unload_after(); 0: it goes right
+    after each dictation), and on a Mac until memory is short; the next dictation loads it again (it
     starts recording first, so nothing said meanwhile is lost). Ends when stdin closes."""
+    commands = DictationCommands()
     model = None
     if args.language != "auto":
         model = dictation_model(engines, args.language)
-    emit({"ready": True, "language": model[2] if model else None,
-          "model": engine_label(model[0]) if model else None, "device": model[0].device if model else None})
-    d: Dictation | None = None
-    source: FileSource | MicSource | None = None
+    commands.tell({"ready": True, "language": model[2] if model else None,
+                   "model": engine_label(model[0]) if model else None,
+                   "device": model[0].device if model else None})
+    take: Take | None = None            # the dictation the model works on ...
+    d: Dictation | None = None          # ... and its audio and text
     auto: AutoLanguage | None = None    # while a dictation's language is chosen by itself
     chosen = ""                         # ... and what it chose (the fallback until then)
     both = False                        # the last dictation kept both models (auto)
-    clock = Clock()
-    pending, c0 = b"", 0.0
     last_use = time.monotonic()   # the model was loaded or last used then
     while True:
-        if d is not None:
+        if take is not None and take.state == "over":   # (cancelled, or stdin ended, meanwhile)
+            take = d = auto = None
+        if take is not None:
             last_use = time.monotonic()
         elif model is not None:   # waiting with a model: does it go?
             idle, keep = time.monotonic() - last_use, unload_after()
@@ -3700,85 +3850,73 @@ def dictate_serve(args: argparse.Namespace, engines: Engines) -> int:
                 log(f"dictation: released {engine_label(model[0])} ({why})")
                 model = None
                 engines.release()
-        if d is not None:
-            wait = max(0.0, DICTATE_TICK - clock.now() % DICTATE_TICK)
+        if take is not None:
+            wait = max(0.0, DICTATE_TICK - take.clock.now() % DICTATE_TICK)
         else:   # (no model: nothing to look at until a command comes)
             wait = None if model is None else min(IDLE_TICK, max(0.0, last_use + unload_after() - time.monotonic()))
-        if select.select([0], [], [], wait)[0]:
-            data = os.read(0, 1 << 16)
-            if not data:
-                if source is not None:
-                    source.kill()
-                return 0
-            pending += data
-            while b"\n" in pending:
-                line, pending = pending.split(b"\n", 1)
-                try:
-                    cmd = json.loads(line) if line.strip() else {}
-                except ValueError:
-                    emit({"error": f"not a command: {line[:80]!r}"})
-                    continue
-                try:
-                    if "start" in cmd and d is None:
-                        opts = cmd["start"] or {}
-                        language = (opts.get("language") or args.language).lower()
-                        clock, c0 = Clock(), cpu_seconds()
-                        # (recording starts first: what you say while a model loads is kept)
-                        source = FileSource(Path(opts["file"]), clock, float(opts.get("speed", 1.0))) \
-                            if opts.get("file") else MicSource()
-                        if language == "auto":
-                            candidates = [c for c in dict.fromkeys(str(x).lower() for x in opts.get("languages") or [])
-                                          if re.fullmatch(r"[a-z]{2,3}", c)] or user_language_list()
-                            if not candidates:
-                                raise RuntimeError("the language is automatic, but no languages are set "
-                                                   "(~/.config/bmeet/languages)")
-                            auto = AutoLanguage(engines, candidates, str(opts.get("fallback") or "").lower())
-                            chosen = auto.fallback
-                            d = Dictation(None, {})
-                            emit({"started": True, "language": "auto", "model": None, "device": None})
-                        else:
-                            if model is None or model[2] != language or both:
-                                model = dictation_model(engines, language)
-                                both = False
-                            d = Dictation(model[0], model[1])
-                            emit({"started": True, "language": model[2], "model": engine_label(model[0]),
-                                  "device": model[0].device})
-                    elif ("stop" in cmd or "cancel" in cmd) and d is not None and source is not None:
-                        if "cancel" in cmd:
-                            source.kill()
-                            emit({"cancelled": True})
-                        else:
-                            d.append(source.close())
-                            if auto is not None and d.engine is None and auto.due(d, True):
-                                emit(detected := auto.start(d))
-                                chosen = detected["language"]
-                                model, both = (d.engine, d.kwargs, chosen), True
-                            d.step(over=True)
-                            emit(done_event(d, clock, d.engine, chosen if auto else model[2], cpu_seconds() - c0))
-                        d = source = auto = None
-                except Exception as exc:  # (no microphone, the NPU failed, ...)
-                    if source is not None:
-                        source.kill()
-                    d = source = auto = None
-                    emit({"error": " ".join(str(exc).split())})
+        try:
+            item = commands.queue.get(timeout=wait)
+        except queue.Empty:
+            item = ()
+        if item is None:   # stdin has ended (after the text of a dictation that was stopped)
+            return 0
+        if item:
+            what, t = item
+            if t.state == "over":   # (cancelled before its turn)
+                continue
+            try:
+                if what == "start":
+                    if t.failed:
+                        raise RuntimeError(t.failed)
+                    take = t
+                    language = (t.opts.get("language") or args.language).lower()
+                    if language == "auto":
+                        candidates = [c for c in dict.fromkeys(str(x).lower() for x in t.opts.get("languages") or [])
+                                      if re.fullmatch(r"[a-z]{2,3}", c)] or user_language_list()
+                        if not candidates:
+                            raise RuntimeError("the language is automatic, but no languages are set "
+                                               "(~/.config/bmeet/languages)")
+                        auto = AutoLanguage(engines, candidates, str(t.opts.get("fallback") or "").lower())
+                        chosen = auto.fallback
+                        d = Dictation(None, {})
+                        commands.say(t, {"started": True, "language": "auto", "model": None, "device": None})
+                    else:   # (it records meanwhile: a stop or a cancel during the load acts at once)
+                        if model is None or model[2] != language or both:
+                            model = dictation_model(engines, language)
+                            both = False
+                        d = Dictation(model[0], model[1])
+                        commands.say(t, {"started": True, "language": model[2], "model": engine_label(model[0]),
+                                         "device": model[0].device})
+                elif t is take:   # "stop": the recording was closed when it came; now its text
+                    d.append(t.tail)
+                    if auto is not None and d.engine is None and auto.due(d, True):
+                        detected = auto.start(d)
+                        commands.say(t, detected)
+                        chosen = detected["language"]
+                        model, both = (d.engine, d.kwargs, chosen), True
+                    d.step(over=True)
+                    commands.say(t, done_event(d, t.clock, d.engine, chosen if auto else model[2],
+                                               cpu_seconds() - t.c0), end=True)
+                    take = d = auto = None
+            except Exception as exc:  # (no microphone, the NPU failed, no answer from bmeet-whisper, ...)
+                commands.say(t, {"error": " ".join(str(exc).split())}, end=True)
+                if t is take:
+                    take = d = auto = None
             continue
-        if d is None or source is None:
+        if take is None or take.state != "recording":
             continue
         try:
-            d.append(source.read())
+            d.append(commands.read(take))
             if auto is not None and d.engine is None and auto.due(d, False):
-                emit(detected := auto.start(d))
+                detected = auto.start(d)
+                commands.say(take, detected)
                 chosen = detected["language"]
                 model, both = (d.engine, d.kwargs, chosen), True
             if d.step():
-                emit(text_event(d, clock))
-            if isinstance(source, MicSource) and source.ended():
-                raise RuntimeError("the microphone stopped (the recorder ended)")
+                commands.say(take, text_event(d, take.clock))
         except Exception as exc:
-            source.kill()
-            d = source = auto = None
-            emit({"error": " ".join(str(exc).split())})
-
+            commands.say(take, {"error": " ".join(str(exc).split())}, end=True)
+            take = d = auto = None
 
 
 def wait_for_turn():

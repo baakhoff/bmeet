@@ -94,7 +94,7 @@ if "--help" in args:
     print("Options:\n  --safe-mode  Start with all customizations disabled" if mode.get("safe_mode", True)
           else "Options:\n  --bare  Minimal mode")
     sys.exit(0)
-stdin = sys.stdin.read()
+stdin = sys.stdin.buffer.read().decode("utf-8")
 with open(os.path.join(here, "runs.jsonl"), "a") as f:
     f.write(json.dumps({{"argv": args, "stdin": stdin, "env": dict(os.environ), "cwd": os.getcwd(),
                         "cwd_listing": os.listdir("."), "tty": sys.stdin.isatty()}}) + "\n")
@@ -437,6 +437,108 @@ class ClaudeRouteTests(RigCase):
         # the model is never given the summary it made before
         self.assertNotIn("A second, different summary", self.rig.runs()[1]["stdin"])
         self.assertNotIn("They agreed", self.rig.runs()[1]["stdin"])
+
+    def test_summary_headings_in_transcript_are_sent_and_preserved(self):
+        header, _, speech = TRANSCRIPT_EN.partition("## Transcript")
+        for existing in ("", "## Summary\n\nOld summary.\n\n"):
+            for notes in ("\n## Summary", "\n## Summary\n\nMy own notes.\n",
+                          "\n## Summary\n\nMy own notes.\n\n### Person 2\n\nLast words.\n",
+                          "\n## Summary\n\nMy own notes.\n\n## More notes\n\nLast words.\n"):
+                with self.subTest(existing=bool(existing), notes=notes):
+                    transcript = "## Transcript" + speech + notes
+                    md = self.rig.meeting(header + existing + transcript)
+                    p = self.rig.run(str(md))
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    saved = md.read_bytes()
+                    prefix = saved.partition(b"\n## Transcript\n")[0] + b"\n"
+                    self.assertTrue(prefix.startswith(header.encode() + b"## Summary\n"))
+                    self.assertEqual(prefix.count(b"\n## Summary\n"), 1)
+                    self.assertNotIn(b"Old summary.", prefix)
+                    self.assertEqual((saved[len(prefix):], self.rig.runs()[-1]["stdin"].encode()),
+                                     (transcript.encode(), f"<transcript>\n{header}{transcript}\n</transcript>".encode()))
+
+    def test_reply_headings_cannot_leave_an_old_summary_tail(self):
+        header, marker, speech = TRANSCRIPT_EN.partition("## Transcript")
+        for heading in ("#", "##", "###", "##   ", "\t##\t", "## Transcript", "## Summary", "# Title"):
+            for eol in ("\n", "\r\n"):
+                with self.subTest(heading=heading, eol=eol):
+                    md = self.rig.meeting()
+                    self.rig.mode(result=eol.join(("First version.", heading, "End of the old summary.")))
+                    p = self.rig.run(str(md))
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    first = md.read_bytes()
+                    self.assertIn(b"First version.\n####", first)
+                    self.assertIn(b"End of the old summary.", first)
+                    self.rig.mode(result="A new summary.")
+                    p = self.rig.run(str(md))
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    saved = md.read_bytes()
+                    self.assertTrue(saved.startswith(header.encode() + b"## Summary\n"))
+                    self.assertEqual(saved.count(b"\n## Summary\n"), 1)
+                    self.assertEqual(saved.split(b"\n## Transcript\n", 1)[1], speech[1:].encode())
+                    self.assertNotIn(b"End of the old summary.", saved)
+                    self.assertEqual(self.rig.runs()[-1]["stdin"].encode(),
+                                     f"<transcript>\n{header}{marker}{speech}\n</transcript>".encode())
+
+    def test_file_line_endings_are_preserved_on_both_runs(self):
+        header, marker, speech = TRANSCRIPT_RU.partition("## Transcript")
+        for eol in (b"\r\n", b"\r"):
+            with self.subTest(eol=eol):
+                prefix = header.encode().replace(b"\n", eol)
+                transcript = (marker + speech).encode().replace(b"\n", eol)
+                md = self.rig.meeting()
+                md.write_bytes(prefix + transcript)
+                for _ in range(2):
+                    p = self.rig.run(str(md))
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    saved = md.read_bytes()
+                    self.assertTrue(saved.startswith(prefix + b"## Summary" + eol), saved)
+                    self.assertTrue(saved.endswith(transcript))
+                    block = saved[len(prefix):-len(transcript)]
+                    self.assertNotIn(b"\n", block.replace(eol, b""))
+                    self.assertNotIn(b"\r", block.replace(eol, b""))
+                    self.assertEqual(block.count(b"## Summary" + eol), 1)
+                    self.assertEqual(self.rig.runs()[-1]["stdin"].encode(),
+                                     b"<transcript>\n" + prefix + transcript + b"\n</transcript>")
+
+    def test_unicode_separators_are_not_heading_boundaries(self):
+        for separator in ("\x0c", "\u2028"):
+            with self.subTest(separator=separator):
+                header = f"# Weekly sync\n\n## Meeting Info\n\nNotes{separator}## Summary\nKeep this.\n\n"
+                transcript = f"## Transcript\n\n### Person 1\n\nFirst words{separator}## Summary\nLast words."
+                md = self.rig.meeting(header + transcript)
+                p = self.rig.run(str(md))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                saved = md.read_bytes()
+                self.assertTrue(saved.startswith(header.encode() + b"## Summary\n"), saved)
+                self.assertTrue(saved.endswith(transcript.encode()), saved)
+                self.assertEqual(self.rig.runs()[-1]["stdin"].encode(),
+                                 f"<transcript>\n{header}{transcript}\n</transcript>".encode())
+
+    def test_heading_without_speech_is_empty_with_any_line_ending(self):
+        for eol in (b"\n", b"\r\n", b"\r"):
+            for ending in (b"", eol + eol):
+                with self.subTest(eol=eol, ending=ending):
+                    md = self.rig.meeting()
+                    before = b"# Meeting" + eol + b"## Transcript" + ending
+                    md.write_bytes(before)
+                    runs = len(self.rig.runs())
+                    p = self.rig.run(str(md))
+                    self.assertEqual(p.returncode, 1, p.stderr)
+                    self.assertIn("the transcript is empty", p.stderr)
+                    p = self.rig.run("--auto-run", str(md))
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertEqual((md.read_bytes(), len(self.rig.runs())), (before, runs))
+
+    def test_summary_without_transcript_is_not_rewritten(self):
+        md = self.rig.meeting("# Meeting\n\n## Summary\n\nMy own notes.\n")
+        before = md.read_bytes()
+        p = self.rig.run(str(md))
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn('no "## Transcript" section', p.stderr)
+        p = self.rig.run("--auto-run", str(md))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((md.read_bytes(), self.rig.runs()), (before, []))
 
     def test_russian_transcript_and_crlf_and_no_speakers_pass(self):
         md = self.rig.meeting(TRANSCRIPT_RU, "ru-meeting.md")

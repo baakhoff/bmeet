@@ -513,25 +513,20 @@ def probe_login(route: str, program: str) -> tuple[bool, str | None]:
 
 def split_blocks(text: str) -> tuple[int, int, int]:
     """(start, end, transcript) as offsets into `text`: the existing `## Summary` section is
-    text[start:end] (start == end: none), and `## Transcript` begins at `transcript`. Headings are
-    whole lines starting at the line's beginning; `###` and deeper ones do not count."""
-    start = end = transcript = -1
-    pos = 0
-    for line in text.splitlines(keepends=True):
-        bare = line.rstrip("\r\n")
+    text[start:end] (start == end: none), and `## Transcript` begins at `transcript`. Only look
+    for a summary above the transcript, and only at the start of a Markdown line."""
+    start = end = -1
+    for line in re.finditer(r"([^\r\n]*)(?:\r\n?|\n|$)", text):
+        bare, pos = line[1], line.start()
+        if bare == TRANSCRIPT:
+            if start < 0:
+                return pos, pos, pos
+            return start, end if end >= 0 else pos, pos
         if bare == SECTION and start < 0:
             start = pos
-        elif bare.startswith("## ") or bare == "##":
-            if start >= 0 and end < 0:
-                end = pos
-            if bare == TRANSCRIPT and transcript < 0:
-                transcript = pos
-        pos += len(line)
-    if start >= 0 and end < 0:
-        end = len(text)
-    if start < 0:
-        start = end = transcript if transcript >= 0 else 0
-    return start, end, transcript
+        elif start >= 0 and end < 0 and (bare.startswith("## ") or bare == "##"):
+            end = pos
+    return 0, 0, -1
 
 
 def tidy(reply: str) -> str:
@@ -545,8 +540,8 @@ def tidy(reply: str) -> str:
     for line in body.splitlines():
         # (any indentation: the window reads the file with each line stripped, so "    ## Transcript"
         # would still start a section there)
-        h = re.match(r"\s*(#{1,6})[ \t]+(.*?)\s*#*\s*$", line)
-        lines.append(f"#### {h[2]}" if h and len(h[1]) < 4 else line)
+        h = re.fullmatch(r"\s*#{1,3}(?:[ \t]+(.*?)\s*#*\s*)?", line)
+        lines.append(f"#### {h[1] or ''}".rstrip() if h else line)
     return "\n".join(lines).strip()
 
 
@@ -572,7 +567,7 @@ def transcript_for_model(text: str) -> str:
     start, end, transcript = split_blocks(text)
     if transcript < 0:
         raise Fail(N_("the file has no \"## Transcript\" section"))
-    if not text[transcript:].split("\n", 1)[-1].strip():
+    if not text[transcript + len(TRANSCRIPT):].strip():
         raise Fail(N_("the transcript is empty"))
     body = text[:start] + text[end:]
     if len(body) > MAX_CHARS:
@@ -610,10 +605,12 @@ def summarize(path: Path, route: str, model: str) -> str:
     body = tidy(reply)
     if not body:
         raise Fail(N_("{route} answered with nothing"), route=LABELS[route])
-    start, end, _ = split_blocks(text)
-    rest = text[:start] + text[end:]          # (the file without a summary it had: byte for byte as before it)
-    at = split_blocks(rest)[2]
-    block = summary_block(body, route, model or DEFAULT_MODELS[route])
+    start, end, transcript = split_blocks(text)
+    rest = text[:start] + text[end:]
+    at = transcript - (end - start)
+    # Match the transcript heading's line ending, without changing any original line endings.
+    eol = re.match(r"\r\n?|\n", text[transcript + len(TRANSCRIPT):])[0]
+    block = summary_block(body, route, model or DEFAULT_MODELS[route]).replace("\n", eol)
     new_text = rest[:at] + block + rest[at:]
     write_summary(path, raw, new_text)
     return f"{LABELS[route]} {model or DEFAULT_MODELS[route]}"
@@ -667,7 +664,8 @@ def auto_run(path: Path) -> int:
         if not path.is_file():
             return 0
         _, text = read_transcript(path)
-        if split_blocks(text)[2] < 0 or not text[split_blocks(text)[2]:].split("\n", 1)[-1].strip():
+        _, _, transcript = split_blocks(text)
+        if transcript < 0 or not text[transcript + len(TRANSCRIPT):].strip():
             return 0
         summarize(path, route, setting("summary-model"))
     except Fail as fail:

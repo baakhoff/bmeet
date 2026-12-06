@@ -86,6 +86,7 @@ STAMP_FILE = RUN / "meeting-toggle.started"
 POINTER = RUN / "recording"
 UNITS = RUN / "units"
 LOCK = RUN / "meeting.lock"
+HOLDER = RUN / "meeting.holder"   # "PID WHAT" of the process that holds meeting.lock: busy reads it
 KEPT = "kept"                     # in a recording left on the RAM disk because nothing else holds its text
 TRANSCRIPT = "transcript"         # in a recording: the file its stop chose for the transcript
 PLACEHOLDERS = ("*(nothing said yet)*", "*(no speech detected)*")   # (live.md when it heard no words)
@@ -370,25 +371,47 @@ def cleanup() -> int:
     RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(LOCK, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        leftovers()
-        drop_ramdisk()
+        with holding("cleanup"):
+            leftovers()
+            drop_ramdisk()
     return 0
+
+
+@contextlib.contextmanager
+def holding(what: str):
+    """Says in HOLDER that this process holds meeting.lock (for a start, stop, cleanup...), for as
+    long as it does. busy() reads that and never takes the lock itself: a start pressed in the
+    moment it held it would be refused as "already running"."""
+    tmp = HOLDER.with_name(f".{HOLDER.name}.{os.getpid()}")
+    with contextlib.suppress(OSError):
+        tmp.write_text(f"{os.getpid()} {what}\n")
+        tmp.replace(HOLDER)
+    try:
+        yield
+    finally:
+        if read_first_line(HOLDER).split(" ")[0] == str(os.getpid()):
+            HOLDER.unlink(missing_ok=True)
+
+
+def holder_alive() -> bool:
+    """Is the process HOLDER names still a bmeet-meeting (one that was killed leaves its line)?"""
+    pid = read_first_line(HOLDER).split(" ")[0]
+    if not pid.isdigit():
+        return False
+    command = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout
+    return "bmeet-meeting" in command
 
 
 def busy() -> int:
     """busy: 0 when tearing BMeet down now (an uninstall, an update) would lose a meeting, 1 when
-    not: for the installers, as macOS has no flock(1). Busy: a meeting being recorded; a start,
-    stop or cleanup that holds meeting.lock (a stop says "idle" long before it has saved the
-    meeting); a stop cut short before it saved one; a speaker pass (it outlives BMeet.app),
-    also one whose marker is written and whose unit has not written its pid file yet."""
-    if meeting_state() in ("recording", "paused") or unsaved(read_first_line(STAMP_FILE)):
+    not: for the installers, as macOS has no flock(1). Busy: a meeting being recorded; a stop from
+    the moment it begins (the state says "recording" until it says "idle", and the stamp stays
+    until the meeting is saved and handed to its speaker pass); a stop cut short before that; a
+    start, stop or cleanup that holds meeting.lock (HOLDER: this never takes the lock); a speaker
+    pass (it outlives BMeet.app), also one whose marker is written and whose unit has not written
+    its pid file yet."""
+    if meeting_state() in ("recording", "paused") or unsaved(read_first_line(STAMP_FILE)) or holder_alive():
         return 0
-    if LOCK.exists():
-        with open(LOCK) as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                return 0
     for marker in AUDIO_ROOT.glob("*/speaker-pass") if AUDIO_ROOT.is_dir() else ():
         unit = f"bmeet-speakers-{marker.parent.name}"
         with contextlib.suppress(OSError):
@@ -921,10 +944,11 @@ def recorder_ended(name: str) -> int:
         if meeting_state() not in ("recording", "paused") or read_first_line(STAMP_FILE) != name \
                 or unit_active("bmeet-meeting-audio"):
             return 0
-        log(f"the recorder of {name} ended while the meeting was on: stopping it")
-        notify(tr("Meeting recording stopped unexpectedly"),
-               tr("BMeet stops the meeting and saves what was recorded. Start a new one to go on."), ok=False)
-        return stop()
+        with holding("stop"):
+            log(f"the recorder of {name} ended while the meeting was on: stopping it")
+            notify(tr("Meeting recording stopped unexpectedly"),
+                   tr("BMeet stops the meeting and saves what was recorded. Start a new one to go on."), ok=False)
+            return stop()
 
 
 def pause(resume: bool) -> int:
@@ -1045,13 +1069,14 @@ def main(argv: list[str]) -> int:
             log("a meeting start or stop is already running")
             notify(tr("Meeting start or stop already running"), tr("Press again in a moment if you meant another one."))
             return 0
-        if cmd == "start":
-            return start(in_person)
-        if cmd == "stop":
-            return stop()
-        if cmd == "toggle":
-            return toggle(in_person)
-        return pause(resume=cmd == "resume")
+        with holding(cmd):
+            if cmd == "start":
+                return start(in_person)
+            if cmd == "stop":
+                return stop()
+            if cmd == "toggle":
+                return toggle(in_person)
+            return pause(resume=cmd == "resume")
 
 
 if __name__ == "__main__":

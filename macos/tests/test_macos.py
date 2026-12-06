@@ -1258,7 +1258,11 @@ class MeetingStandIns(unittest.TestCase):
         stop = subprocess.Popen(self.cmd("stop"), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.wait_for(lambda: (folder / "live.md").exists())   # (the recorder ended: the stop waits for --live)
         self.assertEqual(self.state(), "idle")
+        self.assertEqual((self.run_dir / "meeting.holder").read_text(), f"{stop.pid} stop\n")
         asked = [self.busy()]
+        # (a second press while it runs: told at once, as before)
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        self.assertEqual(self.notes()[-1], ("Meeting start or stop already running", True))
         stop.kill()
         stop.wait(timeout=10)
         hold.touch()
@@ -1286,6 +1290,30 @@ class MeetingStandIns(unittest.TestCase):
         self.assertEqual(self.run_cmd("stop").returncode, 0)
         self.assertEqual(self.busy(), 1)
 
+    def test_busy_never_takes_the_lock_a_start_needs(self) -> None:
+        # a hotkey press arriving while busy asks: busy must not hold meeting.lock at that moment
+        import fcntl
+        from unittest.mock import patch
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        (self.run_dir / "meeting.lock").touch()   # (there from the first meeting on)
+        with patch.dict(os.environ, self.env):
+            bm = load(MACOS / "bmeet-meeting", "bmeet_meeting_busy_probe_test")
+            starts, real = [], fcntl.flock
+
+            def flock(f, op):   # (the moment a probe holds the lock: a real start arrives)
+                real(f, op)
+                if not starts:
+                    starts.append(subprocess.run(self.cmd("start"), env=self.env, capture_output=True, text=True))
+            with patch.object(bm.fcntl, "flock", flock):
+                self.assertEqual(bm.busy(), 1)
+        self.assertEqual(starts, [])
+        folder = self.started()           # (and a start right after it is not refused either)
+        self.assertEqual(self.notes()[-1], ("Meeting recording started", True))
+        self.assertEqual(self.busy(), 0)
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        self.settled()
+        self.assertFalse(folder.exists())
+
     def test_a_stop_cut_short_is_finished_by_the_next_start(self) -> None:
         self.stop_cut_short()
         self.assertEqual(self.run_cmd("start").returncode, 0)
@@ -1297,15 +1325,14 @@ class MeetingStandIns(unittest.TestCase):
 
     def test_busy_asks_what_the_installers_must_not_cut_short(self) -> None:
         self.assertEqual(self.busy(), 1)
-        # a start or stop that is running: a real meeting.lock, held by another process
+        # a start, stop or cleanup holding meeting.lock says so in meeting.holder (a stop:
+        # stop_cut_short); a line left by one that was killed, or naming another program, is not one
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        with subprocess.Popen([PY, "-I", "-c", "import fcntl, sys; f = open(sys.argv[1], 'w'); "
-                               "fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); sys.stdin.read()",
-                               str(self.run_dir / "meeting.lock")],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
-            self.assertEqual(holder.stdout.readline() if holder.stdout else "", "held\n")
-            self.assertEqual(self.busy(), 0)
-        self.assertEqual(self.busy(), 1)       # (closing its stdin ended it)
+        dead = subprocess.run([PY, "-I", "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
+        for pid in (dead.stdout.strip(), str(os.getpid())):
+            (self.run_dir / "meeting.holder").write_text(f"{pid} stop\n")
+            self.assertEqual(self.busy(), 1)
+        (self.run_dir / "meeting.holder").unlink()
         # a speaker pass: its marker before its unit wrote its pid file, then its running unit
         name = "2026-01-01_1000"
         marker = self.run_dir / "meeting-audio" / name / "speaker-pass"

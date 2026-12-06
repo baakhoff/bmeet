@@ -367,6 +367,8 @@ from pathlib import Path
 args = sys.argv[1:]
 if "--live" in args:
     folder = Path(args[args.index("--live") + 1])
+    if os.environ.get("FAKE_LIVE_BROKEN"):   # (ffmpeg or the model missing: it ends at once)
+        sys.exit("npu-transcribe: ffmpeg not found in PATH")
     pointer = Path(os.environ["XDG_RUNTIME_DIR"]) / "bmeet/recording"
     seen = False
     while True:
@@ -393,7 +395,14 @@ elif "--meeting" in args:
     assert (folder / "speaker-pass").exists()
     if os.environ.get("FAKE_PASS_KILLED"):   # (ended without a word, as a crash ends it)
         os.kill(os.getpid(), signal.SIGKILL)
+    if os.environ.get("FAKE_PASS_EARLY"):    # (before its meeting code: no word but this line)
+        sys.exit("npu-transcribe: ffmpeg not found in PATH")
     if os.environ.get("FAKE_PASS_FAIL"):     # (an error npu-transcribe reports itself)
+        print("npu-transcribe: ERROR: no voices found", file=sys.stderr, flush=True)
+        if "--notify" in args:
+            with open(os.environ["BMEET_NOTIFY_LOG"], "a") as f:
+                f.write(json.dumps({"title": "Meeting speakers failed", "ok": False,
+                                    "body": f"The transcript without speakers stays in {out}"}) + "\n")
         sys.exit(1)
     out.write_text("# Speakers\n\n### You\n\nhello\n\n### Person 1\n\nhi\n")
 '''
@@ -586,7 +595,7 @@ class MeetingStandIns(unittest.TestCase):
                         BMEET_NO_RAMDISK="1", BMEET_RECORD=str(rec), BMEET_WHISPER="/usr/bin/true",
                         BMEET_TRANSCRIBE=str(self.tmp / "fake-transcribe"))
         for k in ("BMEET_RUN_DIR", "FAKE_LIVE_FAIL", "FAKE_LIVE_NONE", "FAKE_RECORD_DIE_AFTER", "FAKE_PASS_KILLED",
-                  "FAKE_PASS_FAIL"):
+                  "FAKE_PASS_FAIL", "FAKE_LIVE_BROKEN", "FAKE_PASS_EARLY"):
             self.env.pop(k, None)
         self.env = sealed(self.env, self.tmp / "notes.jsonl")
         # (the notifications below are checked in English, whatever this Mac's language is)
@@ -595,8 +604,9 @@ class MeetingStandIns(unittest.TestCase):
 
     def tearDown(self) -> None:
         subprocess.run(self.cmd("cleanup"), env=self.env, capture_output=True, timeout=60)
-        if (self.tmp / "locked").exists():
-            (self.tmp / "locked").chmod(0o700)
+        for name in ("locked", "spare"):
+            if (self.tmp / name).exists():
+                (self.tmp / name).chmod(0o700)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def cmd(self, *args: str) -> list[str]:
@@ -741,6 +751,104 @@ class MeetingStandIns(unittest.TestCase):
         self.wait_for(lambda: not folder.exists())
         self.assertIn("- **Speaker pass:** the voices were not told apart: it ended with status 1", md.read_text())
         self.assertNotIn("Speakers not told apart", [title for title, _ in self.notes()])
+        self.assertEqual(self.notes().count(("Meeting speakers failed", False)), 1)
+
+    def test_a_pass_that_fails_before_its_meeting_code_says_so(self) -> None:
+        # ffmpeg or the Whisper model missing: status 1 with no notification of npu-transcribe's own
+        self.env["FAKE_PASS_EARLY"] = "1"
+        self.assertEqual(self.run_cmd("start").returncode, 0)
+        folder = self.folder()
+        time.sleep(0.5)
+        md = Path(self.run_cmd("stop").stdout.strip())
+        self.wait_for(lambda: not folder.exists())     # (the live copy holds the text)
+        self.assertIn("it ended with status 1", md.read_text())
+        self.wait_for(lambda: ("Speakers not told apart", False) in self.notes())
+        self.assertIn(str(md), self.bodies("Speakers not told apart")[0])
+
+    def bodies(self, title: str) -> list[str]:
+        try:
+            lines = (self.tmp / "notes.jsonl").read_text().splitlines()
+        except OSError:
+            return []
+        return [n["body"] for n in map(json.loads, lines) if n["title"] == title]
+
+    def index_row(self) -> tuple:
+        con = sqlite3.connect(self.tmp / "index.db")
+        try:
+            return con.execute("SELECT status, md_path, storage_path FROM meetings ORDER BY started_at DESC").fetchone()
+        finally:
+            con.close()
+
+    def keeps_its_recording(self, speakers: str = "on", **fakes: str) -> None:
+        """Nothing holds the meeting's words but its audio: it is kept, off the RAM disk next to
+        the index; its row says so and names it; one notification names it, and no transcript."""
+        (self.tmp / "config/bmeet/speakers").write_text(speakers + "\n")
+        self.env.update(fakes)
+        self.assertEqual(self.run_cmd("start").returncode, 0)
+        folder = self.folder()
+        time.sleep(0.5)
+        r = self.run_cmd("stop")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.wait_for(lambda: any(not ok for _, ok in self.notes()))
+        kept = self.tmp / f"{folder.name}-recording"
+        self.assertFalse(folder.exists())
+        self.assertTrue((kept / "part-1-mic.wav").exists())
+        self.assertFalse((kept / "speaker-pass").exists())
+        self.assertEqual(self.index_row(), ("failed", None, str(kept)))
+        time.sleep(0.5)
+        failed = [title for title, ok in self.notes() if not ok]
+        self.assertEqual(len(failed), 1, self.notes())
+        self.assertIn(f"The meeting recording is kept in {kept}.", self.bodies(failed[0])[0])
+        self.assertNotIn("Speakers not told apart", failed)        # (it names a transcript)
+        self.assertNotIn("Meeting speakers failed", failed)        # (so does npu-transcribe's)
+        self.assertEqual(list((self.tmp / "Meetings").glob("*.md")), [])
+
+    def test_live_and_speaker_pass_broken_keep_the_recording(self) -> None:
+        # one broken dependency (ffmpeg, the Whisper model) stops both, the pass before its
+        # meeting code: status 1, and no notification of npu-transcribe's own
+        self.keeps_its_recording(FAKE_LIVE_BROKEN="1", FAKE_PASS_EARLY="1")
+
+    def test_a_crashed_pass_with_no_live_text_keeps_the_recording(self) -> None:
+        self.keeps_its_recording(FAKE_LIVE_NONE="1", FAKE_PASS_KILLED="1")
+
+    def test_a_failed_pass_with_no_live_text_keeps_the_recording(self) -> None:
+        self.keeps_its_recording(FAKE_LIVE_NONE="1", FAKE_PASS_FAIL="1")
+
+    def test_a_broken_live_transcript_with_speakers_off_keeps_the_recording(self) -> None:
+        self.keeps_its_recording("off", FAKE_LIVE_BROKEN="1")
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes anywhere")
+    def test_a_recording_no_folder_takes_stays_and_outlives_cleanups(self) -> None:
+        # Neither the meetings folder nor the one next to the index can be written: live.md and
+        # the audio stay where they are, marked kept, and nothing that cleans up deletes them
+        locked, spare = self.tmp / "locked", self.tmp / "spare"
+        locked.mkdir()
+        locked.chmod(0o500)
+        spare.mkdir()
+        self.env.update(VOXTYPE_MEETING_DIR=str(locked / "Meetings"), BMEET_MEETING_DB=str(spare / "index.db"))
+        self.assertEqual(self.run_cmd("start").returncode, 0)
+        folder = self.folder()
+        time.sleep(0.5)
+        spare.chmod(0o500)
+        r = self.run_cmd("stop")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertTrue((folder / "kept").exists())
+        self.assertIn("hello", (folder / "live.md").read_text())
+        [body] = self.bodies("Meeting transcript NOT saved")
+        self.assertIn(f"The meeting recording is kept in {folder}.", body)
+        spare.chmod(0o700)
+        # the next meeting's start and its speaker pass, and a cleanup, leave it
+        self.assertEqual(self.run_cmd("start").returncode, 0)
+        other = self.folder()
+        self.assertNotEqual(other, folder)
+        time.sleep(0.5)
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        self.wait_for(lambda: not other.exists())
+        self.assertEqual(self.run_cmd("wait-and-cleanup", other.name).returncode, 0)
+        self.assertEqual(self.run_cmd("cleanup").returncode, 0)
+        self.assertTrue((folder / "part-1-mic.wav").exists())
+        self.assertTrue((folder / "live.md").exists())
 
     def test_a_speaker_pass_that_works_leaves_no_line(self) -> None:
         self.assertEqual(self.run_cmd("start").returncode, 0)

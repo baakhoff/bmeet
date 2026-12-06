@@ -608,6 +608,9 @@ RU: dict[str, str | tuple[str, str, str]] = {
         "BMeet останавливает встречу и сохраняет записанное. Чтобы продолжить, начните новую.",
     "Meeting start or stop already running": "Встреча уже начинается или останавливается",
     "Press again in a moment if you meant another one.": "Если вы хотели другое, нажмите еще раз чуть позже.",
+    "The meeting recording is kept in {folder}.": "Запись встречи сохранена в {folder}.",
+    "The meeting recording is kept in {folder}, in memory only: a restart of the Mac deletes it.":
+        "Запись встречи сохранена в {folder}, только в памяти: после перезапуска Mac ее не будет.",
     # -- summaries (bmeet-summarize: its reasons, details and notifications)
     "Settings → Summaries": "Настройки → Резюме",
     "the settings files (docs/summaries.md)": "файлы настроек (docs/summaries.md)",

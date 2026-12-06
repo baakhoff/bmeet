@@ -64,7 +64,7 @@ macOS asks once for each, the first time BMeet needs it. They are all for **BMee
 | Accessibility | the first dictation that should be pasted | the text stays on the clipboard (press ⌘V); BMeet says so |
 | Documents folder | the first meeting transcript | it is saved in `~/.local/share/bmeet/meetings` instead, where the window and `bmeet-ctl` find it too; BMeet says so |
 
-**iCloud:** the transcripts go to `~/Documents/Meetings`. If iCloud Drive syncs your Desktop and Documents folders (System Settings → Apple Account → iCloud → iCloud Drive), it uploads them too. The installer tells you when that setting is on. The audio is never saved, so it is never uploaded.
+**iCloud:** the transcripts go to `~/Documents/Meetings`. If iCloud Drive syncs your Desktop and Documents folders (System Settings → Apple Account → iCloud → iCloud Drive), it uploads them too. The installer tells you when that setting is on. The audio is saved only when a meeting's words are in no transcript (see *Troubleshooting*), and then in `~/.local/share/bmeet/meetings`, outside Documents, so it is never uploaded.
 
 They can be changed later in System Settings → Privacy & Security. BMeet is signed "ad hoc" (no Apple developer certificate), so after an upgrade macOS may ask for them again. To avoid that, sign with an identity of your own: run the installer with `BMEET_SIGN_IDENTITY="Your identity" ./install.sh` (`security find-identity -p codesigning` lists yours).
 
@@ -192,7 +192,7 @@ The meetings and files transcribed before stay in the BMeet window and in *Recen
 | GigaAM, Nemotron, TitaNet with OpenVINO on the NPU | the same pinned files, built into **Core ML programs** by `macos/prepare-coreml` (see below) and run with coremltools on the Neural Engine |
 | voxtype: the dictation daemon and meetings | **BMeet.app**: dictation, through the same `npu-transcribe --dictate` engine as the Linux text-while-you-speak. **`macos/bmeet-meeting`**: meetings, with voxtype's state files and voxtype's meeting index columns (`~/.local/share/bmeet/meetings/index.db`), so bmeet-ctl and the app read both alike |
 | pw-record, bmeet-meeting-audio | **bmeet-record** (`macos/Sources/bmeet-record`): the microphone (AVAudioEngine) and the system audio, a Core Audio process tap of every process (macOS 14.2+). Both are written as 16 kHz mono WAV parts, the layout of bmeet-meeting-audio, and lined up by their hardware timestamps |
-| `$XDG_RUNTIME_DIR` (tmpfs) | macOS has no such variable: `macos/bmeetmac.py` points it at your user's temp folder, the same for every process. The meeting audio goes to a RAM disk that bmeet-meeting mounts there (hidden from Finder) and detaches when no recording is left: it never reaches the disk |
+| `$XDG_RUNTIME_DIR` (tmpfs) | macOS has no such variable: `macos/bmeetmac.py` points it at your user's temp folder, the same for every process. The meeting audio goes to a RAM disk that bmeet-meeting mounts there (hidden from Finder) and detaches when no recording is left: it never reaches the disk, unless a meeting's words are in no transcript (see *Troubleshooting*) |
 | systemd user units | bmeet-meeting's "units": detached processes with pid files in `$XDG_RUNTIME_DIR/bmeet/units`, and what to run when each ends |
 | KDE shortcuts, the panel widget | BMeet.app's shortcuts (Carbon hot keys: no Input Monitoring permission) and its menu bar icon |
 | ydotool / wl-copy, KWin's input method | the clipboard, ⌘V (CGEvent; Accessibility), and the panel at the bottom of the screen |
@@ -258,7 +258,7 @@ BMeet keeps a model loaded only while it may be needed soon. One setting says ho
 - **No text into the field while you speak:** on Linux BMeet can be KWin's input method. On a Mac the words show in the floating panel and are pasted when you stop.
 - **No pyannote fallback** for telling voices apart. The Mac install always has Nemotron, and ONNX Runtime, which pyannote would need, crashes next to Core ML in one process.
 - **One Whisper model:** dictation uses Whisper turbo, like files and meetings; Linux's voxtype uses Whisper small. It is fast enough on the Neural Engine, and it is already loaded.
-- **The meeting audio is always recorded while a meeting runs** (in RAM): there is no voxtype that transcribes it itself. With `speakers` off it is deleted as soon as the live transcript is done, instead of after the speaker pass.
+- **The meeting audio is always recorded while a meeting runs** (in RAM): there is no voxtype that transcribes it itself. With `speakers` off it is deleted as soon as the live transcript is done, instead of after the speaker pass. It is deleted only once the meeting's words are in a transcript: a recording whose transcript could not be made is kept (see *Troubleshooting*).
 - **A Settings window:** the Mac has BMeet.app's; on Linux the same files in `~/.config/bmeet` are written by hand.
 
 ## Development
@@ -276,7 +276,7 @@ python3 -I macos/tools/check-strings.py                                         
 - `macos/tests/test_macos.py` tests the Mac parts without models or permissions:
   - the WhisperKit server protocol, with a stand-in;
   - bmeet-record, playing files instead of the devices (`BMEET_RECORD_MIC_FILE`, `BMEET_RECORD_SYSTEM_FILE`): parts, pauses, WAV headers;
-  - bmeet-meeting's start, pause, stop and index, without the RAM disk (`BMEET_NO_RAMDISK=1`), and a speaker pass that fails or is killed;
+  - bmeet-meeting's start, pause, stop and index, without the RAM disk (`BMEET_NO_RAMDISK=1`), a speaker pass that fails or is killed, and a recording that is kept because nothing transcribed it;
   - bmeet-whisper's memory: idle release, `unload`, the setting, memory pressure, with stand-in models (`BMEET_WHISPER_TEST=1`);
   - bmeet-ctl's Mac commands.
   - Everything they start gets a runtime folder of its own (`BMEET_RUNTIME_ROOT`), and notifications go to a file (`BMEET_NOTIFY_LOG`), so nothing reaches the BMeet.app running on that Mac or its screen.
@@ -298,6 +298,7 @@ python3 -I macos/tools/check-strings.py                                         
   - Is the shortcut taken? Settings → Shortcuts says *Taken by another app*; pick other keys there (`~/Library/Logs/BMeet/BMeet.log` names it too).
 - **The dictated text does not appear:** allow BMeet in System Settings → Privacy & Security → Accessibility (Settings → General → *Allow Pasting…*). Until then, the text is on the clipboard.
 - **A meeting has only *You*:** allow BMeet in System Settings → Privacy & Security → *Screen & System Audio Recording*, under *System Audio Recording Only*.
+- **"Meeting transcript NOT saved" and "The meeting recording is kept in …":** neither the live transcript nor the speaker pass wrote the meeting's words (usually one broken part stops both: see the speaker pass's log below), or no folder could be written. BMeet then keeps the recording instead of deleting it: in `~/.local/share/bmeet/meetings/YYYY-MM-DD_HHMM-recording`, or, if that folder cannot be written either, where it was recorded, on the RAM disk, with a file `kept` in it. The meeting shows as *Failed* in the BMeet window, and *Open folder* opens the recording. A recording on the RAM disk is gone after a restart: copy it out first. It holds `part-N-mic.wav` and `part-N-remote.wav` (16 kHz WAV; `npu-transcribe` transcribes them) and `live.md`, what the live transcript wrote. BMeet does not delete a kept recording: delete the folder once you have what you need.
 - **Logs:**
   - `~/Library/Logs/BMeet/` (dictation, meetings, file jobs);
   - `$(getconf DARWIN_USER_TEMP_DIR)bmeet/whisper.log` (the Whisper server);

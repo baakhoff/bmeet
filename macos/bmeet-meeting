@@ -13,7 +13,7 @@ BMeet does all of it, with the same pieces:
 - bmeet-record records the microphone and the system audio into
   $XDG_RUNTIME_DIR/bmeet/meeting-audio/NAME (part-N-mic.wav, part-N-remote.wav), on a RAM disk
   that this script mounts there (hidden, `diskutil`; detached again when no recording is left):
-  the audio never reaches the disk, as on Linux.
+  the audio never reaches the disk, as on Linux, unless its transcript could not be made (below).
 - npu-transcribe --live follows the recording and writes live.md (You / Remote), which the
   BMeet window shows. When the meeting stops, it becomes the Markdown copy in
   ~/Documents/Meetings (YYYY-MM-DD_HHMM-meeting.md, as on Linux).
@@ -21,6 +21,10 @@ BMeet does all of it, with the same pieces:
   audio is deleted. A pass that fails or crashes leaves the live copy, with a line that says the
   voices were not told apart (and a notification). With ~/.config/bmeet/speakers "off" there is no
   speaker pass and the audio is deleted as soon as the live transcript is done.
+- A recording whose text is in no transcript (nothing was transcribed live and the pass failed,
+  or no folder could be written) is kept instead: moved next to the index as NAME-recording, or,
+  if that cannot be written either, left on the RAM disk with a "kept" file in it, which no
+  cleanup here deletes. Its index row says "failed" and names it, and so does a notification.
 - The meetings are listed in ~/.local/share/bmeet/meetings/index.db, with the columns of
   voxtype's index, so bmeet-ctl and the BMeet app read both alike.
 The state goes where bmeet-ctl looks for voxtype's: $XDG_RUNTIME_DIR/bmeet/meeting_state
@@ -43,6 +47,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -65,6 +70,7 @@ STAMP_FILE = RUN / "meeting-toggle.started"
 POINTER = RUN / "recording"
 UNITS = RUN / "units"
 LOCK = RUN / "meeting.lock"
+KEPT = "kept"                     # in a recording left on the RAM disk because nothing else holds its text
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "bmeet"
 DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
 OUT_DIR = Path(os.environ.get("VOXTYPE_MEETING_DIR") or HOME / "Documents/Meetings")
@@ -334,7 +340,8 @@ def cleanup() -> int:
             for d in AUDIO_ROOT.iterdir():
                 if not d.is_dir() or d.name.startswith("."):
                     continue
-                if not unit_active(f"bmeet-speakers-{d.name}") and read_first_line(STAMP_FILE) != d.name:
+                if not unit_active(f"bmeet-speakers-{d.name}") and read_first_line(STAMP_FILE) != d.name \
+                        and not (d / KEPT).exists():
                     subprocess.run(["rm", "-rf", str(d)], check=False)
         drop_ramdisk()
     return 0
@@ -403,11 +410,13 @@ def start(in_person: bool) -> int:
 
 
 def cleanup_stale() -> None:
-    """Before a new meeting: recordings of meetings that are over and that no pass works on."""
+    """Before a new meeting: recordings of meetings that are over and that no pass works on (not
+    one that is kept: its text is in no transcript)."""
     if not AUDIO_ROOT.is_dir():
         return
     for d in AUDIO_ROOT.iterdir():
-        if d.is_dir() and not d.name.startswith(".") and not unit_active(f"bmeet-speakers-{d.name}"):
+        if d.is_dir() and not d.name.startswith(".") and not (d / KEPT).exists() \
+                and not unit_active(f"bmeet-speakers-{d.name}"):
             subprocess.run(["rm", "-rf", str(d)], check=False)
 
 
@@ -509,20 +518,29 @@ def stop() -> int:
             notify(tr("Meeting stopped"),
                    tr("Telling the speakers apart; the transcript goes to {file} in a few minutes.", file=file) + where)
         print(file)
-        speaker_pass(name, folder, file)
+        speaker_pass(name, folder, file, live=saved)
     else:
-        if folder:
+        audio = folder is not None and any(folder.glob("part-*.wav"))
+        # (no folder took the transcript, or the live transcript failed before it wrote anything:
+        # the recording is all there is of this meeting)
+        lost = file is None and (bool(text) or audio) or \
+            not text and audio and not (folder / "live.done").exists()
+        kept = keep_recording(name) if lost else None
+        if lost:
+            mark_kept(name, kept)
+        elif folder:
             subprocess.run(["rm", "-rf", str(folder)], check=False)
         drop_ramdisk()
+        note = f"\n{kept_note(kept)}" if kept else ""
         if saved:
             notify(tr("Meeting transcript saved"), f"{file}{where}")
             print(file)
             summarize_auto(file)    # (no speaker pass: this is the final transcript)
-        elif text or file is None:
+        elif file is None:
             notify(tr("Meeting transcript NOT saved"), tr("BMeet could not write in {folder}: {why}", folder=OUT_DIR,
-                                                          why=why), ok=False)
+                                                          why=why) + note, ok=False)
         else:
-            notify(tr("Meeting stopped"), tr("Nothing was transcribed"))
+            notify(tr("Meeting stopped"), tr("Nothing was transcribed") + note, ok=not lost)
     return 0
 
 
@@ -536,16 +554,22 @@ def recorded_seconds(folder: Path | None) -> int | None:
     return total or None
 
 
-def speaker_pass(name: str, folder: Path, file: Path) -> None:
+def speaker_pass(name: str, folder: Path, file: Path, live: bool = True) -> None:
+    """`live`: `file` holds the text written during the meeting. Without it the pass writes the
+    only transcript, and is not asked to report its own errors (npu-transcribe's notification
+    would say the transcript without speakers stays in `file`): speakers_ended says how it went."""
     voices = ["--voices", str(VOICES_DIR)] if on("remember-voices", "off") else []
     (folder / "speaker-pass").write_text(f"{file}\n")
-    cmd = [PYTHON, "-I", str(TRANSCRIBE), "--meeting", str(folder), "--output", str(file), *voices, "--notify"]
-    after = [PYTHON, "-I", str(Path(__file__).resolve()), "speakers-ended", name, str(file)]
+    (UNITS / f"bmeet-speakers-{name}.log").unlink(missing_ok=True)   # (reported_itself reads this pass's)
+    cmd = [PYTHON, "-I", str(TRANSCRIBE), "--meeting", str(folder), "--output", str(file), *voices] \
+        + (["--notify"] if live else [])
+    after = [PYTHON, "-I", str(Path(__file__).resolve()), "speakers-ended", name, str(file)] \
+        + ([] if live else ["--no-live-text"])
     whisper_up()
     # (unit_start also says False for a unit that ran and ended before it saw its pid, as a fast
-    # pass can: its `after` has run then, and has deleted the recording)
-    if not unit_start(f"bmeet-speakers-{name}", cmd, after=after, nice=10) and folder.exists():
-        speakers_ended(name, file, None)
+    # pass can: its `after` has run then, and has deleted or kept the recording, and its marker)
+    if not unit_start(f"bmeet-speakers-{name}", cmd, after=after, nice=10) and (folder / "speaker-pass").exists():
+        speakers_ended(name, file, None, live)
     # (a separate unit drops the RAM disk when the pass is over)
     unit_start(f"bmeet-cleanup-{name}", [PYTHON, "-I", str(Path(__file__).resolve()), "wait-and-cleanup", name])
 
@@ -553,12 +577,15 @@ def speaker_pass(name: str, folder: Path, file: Path) -> None:
 LIVE_MARKS = ("- **Transcribed:** as people talked (live)", "- **Live:** transcribed as people talk")
 
 
-def speakers_ended(name: str, file: Path, status: int | None) -> int:
-    """speakers-ended NAME FILE: the `after` of the speaker pass's unit (its exit status in
-    BMEET_UNIT_STATUS; None: it could not be started). The recording is deleted, however the pass
-    ended. If it failed, the transcript is still the one written during the meeting: a line under
-    its Meeting Info says the voices were not told apart, and why. npu-transcribe reports its own
-    errors (status 1, with a notification); one that crashed or was killed cannot, so this does."""
+def speakers_ended(name: str, file: Path, status: int | None, live: bool = True) -> int:
+    """speakers-ended NAME FILE [--no-live-text]: the `after` of the speaker pass's unit (its exit
+    status in BMEET_UNIT_STATUS; None: it could not be started). The recording is deleted only when
+    its text is safe: the pass succeeded, or FILE still holds the text written during the meeting,
+    with a line under its Meeting Info that says the voices were not told apart, and why.
+    Otherwise it is kept (keep_recording), and its index row and a notification say where.
+    npu-transcribe reports what fails in its meeting code itself (status 1, after an "ERROR:"
+    line, with a notification when it was given --notify: `live`); what fails before it (ffmpeg
+    or the model missing) and a pass that crashed or was killed say nothing, so this does."""
     if status is None:
         how, why = "could not be started", tr("The speaker pass could not be started.")
     elif status < 0:
@@ -572,14 +599,16 @@ def speakers_ended(name: str, file: Path, status: int | None) -> int:
                else tr("The speaker pass was ended ({signal}).", signal=sig))
     else:
         how, why = f"ended with status {status}", tr("The speaker pass ended with status {status}.", status=status)
+    try:
+        text = file.read_text(encoding="utf-8")
+    except OSError:
+        text = ""
+    head, sep, rest = text.partition("\n\n## Transcript\n")
+    live_copy = bool(sep) and any(mark in head for mark in LIVE_MARKS)   # (not replaced by the pass)
+    safe = live_copy or (status == 0 and bool(text.strip()))
     if status != 0:
         log(f"the speaker pass of {name} {how}")
-        try:
-            text = file.read_text(encoding="utf-8")
-        except OSError:
-            text = ""
-        head, sep, rest = text.partition("\n\n## Transcript\n")
-        if sep and any(mark in head for mark in LIVE_MARKS):   # (not replaced by the pass)
+        if live_copy:
             tmp = file.with_name(f".{file.name}.{os.getpid()}")
             with contextlib.suppress(OSError):
                 tmp.write_text(f"{head}\n- **Speaker pass:** the voices were not told apart: it {how}{sep}{rest}",
@@ -587,19 +616,89 @@ def speakers_ended(name: str, file: Path, status: int | None) -> int:
                 tmp.replace(file)
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
-        if status != 1:   # (the transcript's line stays English; the notification is in the interface language)
-            notify(tr("Speakers not told apart"),
-                   why + " " + tr("The transcript stays as it was written during the meeting: {file}", file=file), ok=False)
+    if not safe:
+        kept = keep_recording(name)
+        mark_kept(name, kept)
+        notify(tr("Meeting transcript NOT saved"), f"{why} {kept_note(kept)}".strip(), ok=False)
+        return 0
+    if status != 0 and not (status == 1 and live and reported_itself(name)):
+        # (the transcript's line stays English; the notification is in the interface language)
+        notify(tr("Speakers not told apart"),
+               why + " " + tr("The transcript stays as it was written during the meeting: {file}", file=file), ok=False)
+    elif status == 0 and not live:
+        notify(tr("Meeting transcript saved"), str(file))
     if name:
         subprocess.run(["rm", "-rf", str(AUDIO_ROOT / name)], check=False)
     summarize_auto(file)   # (whatever the pass's status: a failed one still leaves a transcript)
     return 0
 
 
+def reported_itself(name: str) -> bool:
+    """Did the speaker pass NAME say what failed (npu-transcribe logs "ERROR: ..." right before
+    its notification), rather than fail before its meeting code ran?"""
+    try:
+        lines = (UNITS / f"bmeet-speakers-{name}.log").read_text(errors="replace").splitlines()
+    except OSError:
+        return False
+    return any(": ERROR: " in line for line in lines)
+
+
+def keep_recording(name: str) -> Path | None:
+    """The recording NAME, whose text is in no transcript: moved off the RAM disk next to the index
+    (SPARE_DIR/NAME-recording, where a restart does not lose it and no cleanup looks), or, if that
+    cannot be written, left where it is with a KEPT file in it. Returns where it is now (None: there
+    is no such recording)."""
+    folder = AUDIO_ROOT / name
+    if not name or not folder.is_dir():
+        return None
+    (folder / "speaker-pass").unlink(missing_ok=True)   # (no pass works on it any more)
+    dest = SPARE_DIR / f"{name}-recording"
+    if dest.exists():
+        dest = SPARE_DIR / f"{name}-recording-{int(time.time())}"
+    try:
+        SPARE_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            folder.rename(dest)
+        except OSError:                   # (from the RAM disk: another file system)
+            shutil.copytree(folder, dest)
+            subprocess.run(["rm", "-rf", str(folder)], check=False)
+    except OSError as exc:
+        log(f"the recording {name} stays where it is: {SPARE_DIR}: {exc}")
+        if dest.exists() and folder.exists():
+            subprocess.run(["rm", "-rf", str(dest)], check=False)
+        with contextlib.suppress(OSError):
+            (folder / KEPT).write_text(f"{exc}\n")
+        return folder
+    log(f"the recording {name} is kept in {dest}")
+    return dest
+
+
+def mark_kept(name: str, kept: Path | None) -> None:
+    """The index row of the recording NAME: failed, no transcript, and where its recording is kept
+    (the folder the BMeet window's Open folder opens)."""
+    try:
+        with db() as con:
+            con.execute("UPDATE meetings SET status = 'failed', md_path = NULL, storage_path = ? WHERE id = "
+                        "(SELECT id FROM meetings WHERE recording = ? ORDER BY started_at DESC LIMIT 1)",
+                        (str(kept) if kept else None, name))
+    except (sqlite3.Error, OSError) as exc:
+        log(f"the meeting index was not updated: {exc}")
+
+
+def kept_note(kept: Path | None) -> str:
+    if kept is None:
+        return ""
+    if bmeetmac.audio_in_ram(kept):
+        return tr("The meeting recording is kept in {folder}, in memory only: a restart of the Mac deletes it.",
+                  folder=kept)
+    return tr("The meeting recording is kept in {folder}.", folder=kept)
+
+
 def wait_and_cleanup(name: str) -> int:
-    """When the speaker pass NAME is over (its `after` has deleted its recording): the RAM disk,
-    if no recording is left on it. It leaves the other recordings alone, whatever their state:
-    one being stopped has no unit for a while (start() deletes what is really left over)."""
+    """When the speaker pass NAME is over (its `after` has deleted its recording, or moved it off
+    the RAM disk, or marked it kept): the RAM disk, if no recording is left on it. It leaves the
+    other recordings alone, whatever their state: one being stopped has no unit for a while
+    (start() deletes what is really left over, but not a kept one)."""
     time.sleep(1)
     while unit_active(f"bmeet-speakers-{name}"):
         time.sleep(2)
@@ -731,7 +830,7 @@ def main(argv: list[str]) -> int:
             status = int(os.environ.get("BMEET_UNIT_STATUS", "0"))
         except ValueError:
             status = 0
-        return speakers_ended(args[0], Path(args[1]), status)
+        return speakers_ended(args[0], Path(args[1]), status, live="--no-live-text" not in args[2:])
     if cmd == "recorder-ended":
         return recorder_ended(args[0])
     if cmd == "list":

@@ -156,8 +156,14 @@ main() {
     local run_dir
     run_dir="$(getconf DARWIN_USER_TEMP_DIR)bmeet"
     case "$(head -n1 "$run_dir/meeting_state" 2>/dev/null || echo idle)" in
-        recording|paused) die "a meeting is being recorded - stop it first (⌃⌥M), then run this again" ;;
+        recording|paused) die "a meeting is being recorded - stop it first (⌃⌥M), then run this again once BMeet says it is saved" ;;
     esac
+    # ...or still being saved, or cut short before it was, or its speaker pass runs: step 4 quits
+    # BMeet.app and may replace the Whisper server. The installed bmeet-meeting knows (exit status
+    # 0); one older than `busy`, or none, leaves the check above.
+    if "$ROOT/venv/bin/python" -I "$ROOT/src/macos/bmeet-meeting" busy 2>/dev/null; then
+        die "BMeet is still saving a meeting or telling its speakers apart - run this again in a few minutes (if it still says so, run bmeet-ctl meeting stop first)"
+    fi
     if [ "$icloud_docs" = 1 ]; then
         warn "iCloud syncs your Documents folder: the meeting transcripts in ~/Documents/Meetings go to iCloud too"
         note "(System Settings -> your name -> iCloud -> iCloud Drive -> Desktop & Documents Folders)"

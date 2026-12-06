@@ -33,8 +33,16 @@ done
 say() { printf '\n==> %s\n' "$*"; }
 run_dir="$(getconf DARWIN_USER_TEMP_DIR)bmeet"
 case "$(head -n1 "$run_dir/meeting_state" 2>/dev/null || echo idle)" in
-    recording|paused) echo "A meeting is being recorded - stop it first (⌃⌥M)." >&2; exit 1 ;;
+    recording|paused) echo "A meeting is being recorded - stop it first (⌃⌥M), then run this again once BMeet says it is saved." >&2; exit 1 ;;
 esac
+# A meeting that is still being saved (a stop says "idle" long before it is done), or cut short
+# before it was, or whose speaker pass runs, would lose its transcript or its audio below:
+# bmeet-meeting knows (exit status 0). Without its Python, the markers below are all there is.
+if "$root/venv/bin/python" -I "$src/macos/bmeet-meeting" busy 2>/dev/null; then
+    echo "BMeet is still saving a meeting or telling its speakers apart - run this again in a few minutes" \
+        "(if it still says so, run bmeet-ctl meeting stop first: it saves a meeting whose stop was cut short)." >&2
+    exit 1
+fi
 # A speaker pass that is still running (it outlives BMeet.app) would lose its audio
 for marker in "$run_dir"/meeting-audio/*/speaker-pass; do
     [ -f "$marker" ] || continue

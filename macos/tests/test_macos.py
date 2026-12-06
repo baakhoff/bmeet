@@ -398,12 +398,17 @@ if "--live" in args:
     if os.environ.get("FAKE_LIVE_BROKEN"):   # (ffmpeg or the model missing: it ends at once)
         sys.exit("npu-transcribe: ffmpeg not found in PATH")
     pointer = Path(os.environ["XDG_RUNTIME_DIR"]) / "bmeet/recording"
+    # FAKE_LIVE_HOLD=FILE: it says in FILE.following that it follows the recording, and ends only
+    # once FILE exists
+    hold = os.environ.get("FAKE_LIVE_HOLD")
     seen = False
     while True:
         try:
             ours = Path(pointer.read_text().strip()) == folder
         except OSError:
             ours = False
+        if ours and hold and not seen:
+            Path(hold + ".following").touch()
         seen |= ours
         if seen and not ours:
             break
@@ -414,6 +419,8 @@ if "--live" in args:
     (folder / "live.md").write_text("# Live\n\n## Meeting Info\n\n- **Speakers:** You\n"
                                     "- **Transcribed:** as people talked (live), fake\n\n"
                                     "## Transcript\n\n### You\n\nhello\n")
+    while hold and not Path(hold).exists():
+        time.sleep(0.05)
     if os.environ.get("FAKE_LIVE_FAIL"):   # (an error: no live.done)
         sys.exit(1)
     (folder / "live.done").touch()
@@ -646,7 +653,7 @@ class MeetingStandIns(unittest.TestCase):
                         BMEET_NO_RAMDISK="1", BMEET_RECORD=str(rec), BMEET_WHISPER="/usr/bin/true",
                         BMEET_TRANSCRIBE=str(self.tmp / "fake-transcribe"))
         for k in ("BMEET_RUN_DIR", "FAKE_LIVE_FAIL", "FAKE_LIVE_NONE", "FAKE_RECORD_DIE_AFTER", "FAKE_PASS_KILLED",
-                  "FAKE_PASS_FAIL", "FAKE_LIVE_BROKEN", "FAKE_PASS_EARLY", "FAKE_MIC_FAIL"):
+                  "FAKE_PASS_FAIL", "FAKE_LIVE_BROKEN", "FAKE_PASS_EARLY", "FAKE_MIC_FAIL", "FAKE_LIVE_HOLD"):
             self.env.pop(k, None)
         self.env = sealed(self.env, self.tmp / "notes.jsonl")
         # (the notifications below are checked in English, whatever this Mac's language is)
@@ -1057,6 +1064,93 @@ class MeetingStandIns(unittest.TestCase):
         # a pid file left behind, its number now another process's: not the unit
         (bm.UNITS / "bmeet-test.pid").write_text(f"{os.getpid()}\n")
         self.assertFalse(bm.unit_active("bmeet-test"))
+
+    def busy(self) -> int:
+        return self.run_cmd("busy").returncode
+
+    def stop_cut_short(self) -> tuple[Path, list[int]]:
+        """A meeting whose stop was killed after it said "idle" and before it saved the meeting (a
+        Ctrl+C, a logout): the live transcript, a stand-in, holds the stop there until told. And
+        what `busy` said while the stop held meeting.lock, and once it was killed."""
+        (self.tmp / "config/bmeet/speakers").write_text("off\n")
+        hold = self.tmp / "hold"
+        self.env["FAKE_LIVE_HOLD"] = str(hold)
+        self.assertEqual(self.run_cmd("start").returncode, 0)
+        folder = self.folder()
+        self.wait_for(lambda: Path(f"{hold}.following").exists())
+        stop = subprocess.Popen(self.cmd("stop"), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.wait_for(lambda: (folder / "live.md").exists())   # (the recorder ended: the stop waits for --live)
+        self.assertEqual(self.state(), "idle")
+        asked = [self.busy()]
+        stop.kill()
+        stop.wait(timeout=10)
+        hold.touch()
+        self.wait_for(lambda: (folder / "live.done").exists())
+        self.env.pop("FAKE_LIVE_HOLD")
+        asked.append(self.busy())
+        self.assertEqual(list((self.tmp / "Meetings").glob("*.md")), [])
+        return folder, asked
+
+    def test_a_stop_cut_short_is_finished_by_the_next_stop(self) -> None:
+        folder, _ = self.stop_cut_short()
+        r = self.run_cmd("stop")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        md = Path(r.stdout.strip())
+        self.assertIn("hello", md.read_text())
+        self.assertEqual(self.rows(), [("completed", str(md))])
+        self.assertFalse(folder.exists())
+        self.assertFalse((self.run_dir / "meeting-toggle.started").exists())
+        self.assertIn(("Meeting transcript saved", True), self.notes())
+
+    def test_busy_while_a_stop_saves_and_after_one_was_cut_short(self) -> None:
+        # (the stop says "idle" long before it has saved: an uninstall must not go on then)
+        _, asked = self.stop_cut_short()
+        self.assertEqual(asked, [0, 0])
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        self.assertEqual(self.busy(), 1)
+
+    def test_a_stop_cut_short_is_finished_by_the_next_start(self) -> None:
+        self.stop_cut_short()
+        self.assertEqual(self.run_cmd("start").returncode, 0)
+        [md] = (self.tmp / "Meetings").glob("*.md")
+        self.assertIn("hello", md.read_text())
+        self.assertEqual(self.rows(), [("completed", str(md)), ("recording", None)])
+        self.assertEqual(self.state(), "recording")
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+
+    def test_busy_asks_what_the_installers_must_not_cut_short(self) -> None:
+        self.assertEqual(self.busy(), 1)
+        # a start or stop that is running: a real meeting.lock, held by another process
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        with subprocess.Popen([PY, "-I", "-c", "import fcntl, sys; f = open(sys.argv[1], 'w'); "
+                               "fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); sys.stdin.read()",
+                               str(self.run_dir / "meeting.lock")],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
+            self.assertEqual(holder.stdout.readline() if holder.stdout else "", "held\n")
+            self.assertEqual(self.busy(), 0)
+        self.assertEqual(self.busy(), 1)       # (closing its stdin ended it)
+        # a speaker pass: its marker before its unit wrote its pid file, then its running unit
+        name = "2026-01-01_1000"
+        marker = self.run_dir / "meeting-audio" / name / "speaker-pass"
+        marker.parent.mkdir(parents=True)
+        marker.write_text("x.md\n")
+        self.assertEqual(self.busy(), 0)
+        old = time.time() - 120
+        os.utime(marker, (old, old))
+        self.assertEqual(self.busy(), 1)       # (left behind: no pass works on it)
+        (self.run_dir / "units").mkdir(exist_ok=True)
+        with subprocess.Popen([PY, "-I", "-c", "import sys; sys.stdin.read()", "run-unit", f"bmeet-speakers-{name}",
+                               "--"], stdin=subprocess.PIPE) as unit:
+            (self.run_dir / f"units/bmeet-speakers-{name}.pid").write_text(f"{unit.pid}\n")
+            self.assertEqual(self.busy(), 0)
+        self.assertEqual(self.busy(), 1)
+        shutil.rmtree(marker.parent)
+        # a meeting being recorded
+        (self.tmp / "config/bmeet/speakers").write_text("off\n")
+        self.assertEqual(self.run_cmd("start").returncode, 0)
+        self.assertEqual(self.busy(), 0)
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        self.assertEqual(self.busy(), 1)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS only")

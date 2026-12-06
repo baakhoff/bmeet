@@ -7,6 +7,8 @@
   bmeet-meeting export [--format markdown|text] [--output FILE] [...] [--] ID
   bmeet-meeting list                              JSON: the meetings, newest first
   bmeet-meeting cleanup                           recordings nothing works on any more; RAM disk
+  bmeet-meeting busy                              exit status 0 while a meeting is recorded or saved,
+                                                  or its speaker pass runs (the installers ask); 1 if not
 
 On Linux voxtype records and transcribes a meeting, and BMeet adds the speaker pass. On a Mac
 BMeet does all of it, with the same pieces:
@@ -27,6 +29,9 @@ BMeet does all of it, with the same pieces:
   or no folder could be written) is kept instead: moved next to the index as NAME-recording, or,
   if that cannot be written either, left on the RAM disk with a "kept" file in it, which no
   cleanup here deletes. Its index row says "failed" and names it, and so does a notification.
+- A stop says "idle" first (the recorder and the live transcript end on it) and removes
+  meeting-toggle.started only once the transcript is saved: a stop cut short in between (a Ctrl+C,
+  a logout) leaves both, and the next stop or start saves that meeting before anything else.
 - The meetings are listed in ~/.local/share/bmeet/meetings/index.db, with the columns of
   voxtype's index, so bmeet-ctl and the BMeet app read both alike.
 The state goes where bmeet-ctl looks for voxtype's: $XDG_RUNTIME_DIR/bmeet/meeting_state
@@ -86,6 +91,7 @@ SUMMARIZE = Path(os.environ.get("BMEET_SUMMARIZE") or SRC / "bmeet/summarize/bme
 RAMDISK_MB = 2048            # ~8 h of meeting audio (two tracks, 230 MB per hour)
 LIVE_WAIT = 60               # seconds the live transcript may take for its last phrases
 TRACKS_WAIT = 10             # seconds bmeet-record may take to start the devices (a Bluetooth microphone)
+PASS_GRACE = 60              # seconds a speaker-pass marker counts as busy before its unit's pid file is there
 PROG = "bmeet-meeting"
 
 
@@ -350,6 +356,29 @@ def cleanup() -> int:
     return 0
 
 
+def busy() -> int:
+    """busy: 0 when tearing BMeet down now (an uninstall, an update) would lose a meeting, 1 when
+    not: for the installers, as macOS has no flock(1). Busy: a meeting being recorded; a start,
+    stop or cleanup that holds meeting.lock (a stop says "idle" long before it has saved the
+    meeting); a stop cut short before it saved one; a speaker pass (it outlives BMeet.app),
+    also one whose marker is written and whose unit has not written its pid file yet."""
+    if meeting_state() in ("recording", "paused") or unsaved(read_first_line(STAMP_FILE)):
+        return 0
+    if LOCK.exists():
+        with open(LOCK) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return 0
+    for marker in AUDIO_ROOT.glob("*/speaker-pass") if AUDIO_ROOT.is_dir() else ():
+        unit = f"bmeet-speakers-{marker.parent.name}"
+        with contextlib.suppress(OSError):
+            if unit_active(unit) or not (UNITS / f"{unit}.pid").exists() \
+                    and time.time() - marker.stat().st_mtime < PASS_GRACE:
+                return 0
+    return 1
+
+
 # --------------------------------------------------------------------------- start / stop
 
 def recording_name(minute: str) -> str:
@@ -364,6 +393,8 @@ def start(in_person: bool) -> int:
     if meeting_state() in ("recording", "paused"):
         log("a meeting is already being recorded")
         return 0
+    if unsaved(read_first_line(STAMP_FILE)):   # (before the index and cleanup_stale() see it as over)
+        stop()
     now = time.time()
     try:
         with db() as con:   # (meetings a crash or a restart ended: none is being recorded now)
@@ -516,12 +547,20 @@ def drop_pointer(folder: Path) -> None:
             POINTER.unlink(missing_ok=True)
 
 
+def unsaved(name: str) -> bool:
+    """Is NAME (the stamp's) a recording whose stop was cut short after it said "idle" and before
+    it saved the transcript (a Ctrl+C, a logout)? stop() removes the stamp only once it is saved."""
+    return bool(name) and meeting_state() not in ("recording", "paused") and (AUDIO_ROOT / name).is_dir()
+
+
 def stop() -> int:
-    if meeting_state() not in ("recording", "paused"):
-        log("no meeting is being recorded")
-        return 0
-    row = active_meeting()
     name = read_first_line(STAMP_FILE)
+    if meeting_state() not in ("recording", "paused"):
+        if not unsaved(name):
+            log("no meeting is being recorded")
+            return 0
+        log(f"the stop of {name} was cut short before it saved the meeting: saving it now")
+    row = active_meeting()
     folder = AUDIO_ROOT / name if name else None
     set_state("idle")              # bmeet-record ends its part and stops; --live hears it end
     unit_stop("bmeet-meeting-audio", timeout=20)
@@ -881,6 +920,8 @@ def main(argv: list[str]) -> int:
         return export(args)
     if cmd == "cleanup":
         return cleanup()
+    if cmd == "busy":
+        return busy()
     in_person = "--in-person" in args
     if cmd not in ("start", "stop", "toggle", "pause", "resume"):
         print(__doc__, file=sys.stderr)

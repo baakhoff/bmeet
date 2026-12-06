@@ -614,6 +614,11 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "Meeting start or stop already running": "Встреча уже начинается или останавливается",
     "Press again in a moment if you meant another one.": "Если вы хотели другое, нажмите еще раз чуть позже.",
     "The meeting recording is kept in {folder}.": "Запись встречи сохранена в {folder}.",
+    "Meeting recording kept": "Запись встречи сохранена",
+    "BMeet could not confirm that this meeting's words are in a transcript.":
+        "BMeet не удалось убедиться, что слова этой встречи есть в расшифровке.",
+    "The speaker pass ended without writing the transcript.":
+        "Различение собеседников завершилось, но не записало расшифровку.",
     "The meeting recording is kept in {folder}, in memory only: a restart of the Mac deletes it.":
         "Запись встречи сохранена в {folder}, только в памяти: после перезапуска Mac ее не будет.",
     # -- summaries (bmeet-summarize: its reasons, details and notifications)

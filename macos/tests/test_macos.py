@@ -1265,7 +1265,9 @@ class MeetingStandIns(unittest.TestCase):
         self.assertEqual(self.mds(), [])
         self.assertEqual(self.busy(), 0)
         self.assertEqual(self.run_cmd("start").returncode, 0)
-        self.assertTrue((folder / "part-1-mic.wav").exists())
+        # (the pass the start finished may be over already: then its transcript is there, made from
+        # that audio; until then the audio is)
+        self.assertTrue(folder.is_dir() or self.mds())
         self.wait_for(lambda: len(self.mds()) == 1 and "Person 1" in self.mds()[0].read_text() and self.pass_over(folder))
         [md] = self.mds()
         self.assertEqual(self.rows(), [("completed", str(md)), ("recording", None)])

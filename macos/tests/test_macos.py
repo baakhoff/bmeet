@@ -621,11 +621,18 @@ while not stop and first(state) in ("recording", "paused"):
     if first(state) == "recording" and not recording:
         part += 1
         (folder / f"part-{part}-mic.wav").write_bytes(bytes(44 + 32000))
-        # FAKE_MIC_FAIL=WHY: the microphone does not start (it records silence)
-        mic = f"mic failed: {os.environ['FAKE_MIC_FAIL']}" if os.environ.get("FAKE_MIC_FAIL") else "mic started"
-        tracks = mic + ("\n" if "--mic-only" in args else "\nremote started\n")
-        (folder / f".part-{part}.tracks").write_text(tracks)
-        (folder / f".part-{part}.tracks").replace(folder / f"part-{part}.tracks")
+        # FAKE_MIC_FAIL=WHY: the microphone does not start (it records silence); FAKE_MIC_FAIL_FROM=N:
+        # from part N on (after a resume); FAKE_REMOTE_FAIL=WHY: the other side does not start
+        gone = os.environ.get("FAKE_MIC_FAIL") or (part >= int(os.environ.get("FAKE_MIC_FAIL_FROM") or 1e9) and "gone")
+        mic = f"mic failed: {gone}" if gone else "mic started"
+        remote = f"remote failed: {os.environ['FAKE_REMOTE_FAIL']}" if os.environ.get("FAKE_REMOTE_FAIL") \
+            else "remote started"
+        tracks = mic + ("\n" if "--mic-only" in args else f"\n{remote}\n")
+        if not os.environ.get("FAKE_NO_TRACKS"):   # (a bmeet-record older than part-N.tracks says nothing)
+            (folder / f".part-{part}.tracks").write_text(tracks)
+            (folder / f".part-{part}.tracks").replace(folder / f"part-{part}.tracks")
+    if recording and first(state) == "paused":   # (paused-NAME-N next to the runtime folder: part N ended)
+        (Path(os.environ["XDG_RUNTIME_DIR"]).parent / f"paused-{folder.name}-{part}").touch()
     recording = first(state) == "recording"
     if die and time.monotonic() - t0 > die:
         os._exit(1)
@@ -665,7 +672,8 @@ class MeetingStandIns(unittest.TestCase):
                         BMEET_TRANSCRIBE=str(self.tmp / "fake-transcribe"))
         for k in ("BMEET_RUN_DIR", "FAKE_LIVE_FAIL", "FAKE_LIVE_NONE", "FAKE_RECORD_DIE_AFTER", "FAKE_PASS_KILLED",
                   "FAKE_PASS_FAIL", "FAKE_LIVE_BROKEN", "FAKE_PASS_EARLY", "FAKE_MIC_FAIL", "FAKE_LIVE_HOLD",
-                  "FAKE_LIVE_PLACEHOLDER", "FAKE_PASS_NOTHING"):
+                  "FAKE_LIVE_PLACEHOLDER", "FAKE_PASS_NOTHING", "FAKE_MIC_FAIL_FROM", "FAKE_REMOTE_FAIL",
+                  "FAKE_NO_TRACKS", "BMEET_TRACKS_WAIT"):
             self.env.pop(k, None)
         self.env = sealed(self.env, self.tmp / "notes.jsonl")
         # (the notifications below are checked in English, whatever this Mac's language is)
@@ -1026,6 +1034,47 @@ class MeetingStandIns(unittest.TestCase):
         self.assertEqual(self.notes(), [("Meeting started: your microphone is not recording", False)])
         self.assertIn("Only the other side of the call is recorded",
                       self.bodies("Meeting started: your microphone is not recording")[0])
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+
+    def test_online_without_the_other_side_says_so(self) -> None:
+        self.env["FAKE_REMOTE_FAIL"] = "not allowed"
+        self.assertEqual(self.run_cmd("start").returncode, 0)
+        self.assertEqual(self.state(), "recording")
+        self.assertEqual(self.notes(), [("Meeting started: the other side is not recording", False)])
+        self.assertIn("Only your microphone is recorded", self.bodies("Meeting started: the other side is not recording")[0])
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+
+    def test_online_without_either_track_does_not_start(self) -> None:
+        # (not "only the other side is recorded": it is not either)
+        self.env.update(FAKE_MIC_FAIL="no microphone", FAKE_REMOTE_FAIL="not allowed")
+        r = self.run_cmd("start")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.state(), "idle")
+        self.assertEqual(self.rows(), [])
+        self.assertEqual([p for p in (self.run_dir / "meeting-audio").iterdir() if not p.name.startswith(".")], [])
+        self.assertEqual(self.notes(), [("Meeting NOT started", False)])
+        self.assertIn("Neither the microphone nor the system audio started", self.bodies("Meeting NOT started")[0])
+
+    def test_a_microphone_that_does_not_come_back_after_a_resume_is_mentioned(self) -> None:
+        self.env["FAKE_MIC_FAIL_FROM"] = "2"
+        folder = self.started("--in-person")
+        self.assertEqual(self.run_cmd("pause").returncode, 0)
+        self.wait_for(lambda: (self.tmp / f"paused-{folder.name}-1").exists())
+        self.assertEqual(self.run_cmd("resume").returncode, 0)
+        title = "Meeting resumed: your microphone is not recording"
+        self.wait_for(lambda: (title, False) in self.notes(), timeout=20)
+        self.assertIn("what was recorded before stays", self.bodies(title)[0])
+        self.assertEqual(self.state(), "recording")          # (the meeting goes on)
+        self.assertTrue((folder / "part-1-mic.wav").exists())
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+
+    def test_a_recorder_that_never_says_which_tracks_started_is_trusted(self) -> None:
+        # (a bmeet-record older than part-N.tracks: the start waits TRACKS_WAIT for it, then goes on)
+        self.env.update(FAKE_NO_TRACKS="1", BMEET_TRACKS_WAIT="1")
+        r = self.run_cmd("start", "--in-person")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("bmeet-record did not say which tracks started", r.stderr)
+        self.assertEqual(self.notes(), [("In-person meeting started", True)])
         self.assertEqual(self.run_cmd("stop").returncode, 0)
 
     def test_a_microphone_that_starts_is_not_mentioned(self) -> None:

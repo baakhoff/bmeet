@@ -102,7 +102,8 @@ TRANSCRIBE = Path(os.environ.get("BMEET_TRANSCRIBE") or SRC / "transcribe/npu-tr
 SUMMARIZE = Path(os.environ.get("BMEET_SUMMARIZE") or SRC / "bmeet/summarize/bmeet-summarize")   # (tests: a stand-in)
 RAMDISK_MB = 2048            # ~8 h of meeting audio (two tracks, 230 MB per hour)
 LIVE_WAIT = 60               # seconds the live transcript may take for its last phrases
-TRACKS_WAIT = 10             # seconds bmeet-record may take to start the devices (a Bluetooth microphone)
+TRACKS_WAIT = float(os.environ.get("BMEET_TRACKS_WAIT") or 10)   # seconds bmeet-record may take to start
+#   the devices (a Bluetooth microphone); one older than part-N.tracks costs a start that long (tests: less)
 PASS_GRACE = 60              # seconds a speaker-pass marker counts as busy before its unit's pid file is there
 PROG = "bmeet-meeting"
 
@@ -476,10 +477,11 @@ def start(in_person: bool) -> int:
         remove_recording(folder)
         notify(tr("Meeting NOT started"), tr("The meeting recorder did not start"), ok=False)
         return 1
-    mic_failed = failed_tracks(folder).get("mic")
-    if mic_failed is not None and in_person:
-        # (the microphone is all an in-person meeting records: there is nothing to start)
-        log(f"the microphone did not start: {mic_failed}: not starting the meeting")
+    failed = failed_tracks(folder)
+    if "mic" in failed and (in_person or "remote" in failed):
+        # (the microphone is all an in-person meeting records, and online neither track started:
+        # there is nothing to start)
+        log(f"{', '.join(f'{k}: {v}' for k, v in failed.items())}: not starting the meeting")
         set_state("idle")
         unit_stop("bmeet-meeting-audio")
         drop_pointer(folder)
@@ -491,19 +493,63 @@ def start(in_person: bool) -> int:
         remove_recording(folder)   # (a microphone that did not start records silence)
         drop_ramdisk()
         notify(tr("Meeting NOT started"),
-               tr("The microphone did not start. Check the input device in System Settings → Sound."), ok=False)
+               tr("The microphone did not start. Check the input device in System Settings → Sound.") if in_person
+               else tr("Neither the microphone nor the system audio started. Check the input device in System "
+                       "Settings → Sound, and BMeet under System Audio Recording Only in System Settings → "
+                       "Privacy & Security → Screen & System Audio Recording."), ok=False)
         return 1
     whisper_up()
     unit_start("bmeet-live", [PYTHON, "-I", str(TRANSCRIBE), "--live", str(folder)], nice=5)
-    if mic_failed is not None:
-        log(f"the microphone did not start: {mic_failed}")
-        notify(tr("Meeting started: your microphone is not recording"),
-               tr("Only the other side of the call is recorded. Check the input device in System Settings → Sound."),
-               ok=False)
+    if notice := track_notice(failed, in_person):
+        log(f"{', '.join(f'{k}: {v}' for k, v in failed.items())}")
+        notify(*notice, ok=False)
     elif in_person:
         notify(tr("In-person meeting started"), tr("Microphone only; the voices are told apart when you stop."))
     else:
         notify(tr("Meeting recording started"), tr("Microphone + system audio. Press ⌃⌥M again to stop."))
+    return 0
+
+
+def track_notice(failed: dict[str, str], in_person: bool, resumed: bool = False) -> tuple[str, str] | None:
+    """(title, text) of the notification for a part whose tracks did not all start (`failed`: the
+    first part's, or with `resumed`, the one a resume started); None when they did."""
+    mic, remote = "mic" in failed, "remote" in failed and not in_person
+    if resumed and mic and (in_person or remote):
+        return (tr("Meeting resumed: your microphone is not recording"),
+                tr("Only silence is recorded since the resume; what was recorded before stays. Check the input "
+                   "device in System Settings → Sound, then pause and resume the meeting."))
+    if mic:
+        return (tr("Meeting resumed: your microphone is not recording") if resumed
+                else tr("Meeting started: your microphone is not recording"),
+                tr("Only the other side of the call is recorded. Check the input device in System Settings → Sound."))
+    if remote:
+        return (tr("Meeting resumed: the other side is not recording") if resumed
+                else tr("Meeting started: the other side is not recording"),
+                tr("Only your microphone is recorded. Allow BMeet under System Audio Recording Only in System "
+                   "Settings → Privacy & Security → Screen & System Audio Recording."))
+    return None
+
+
+def tracks_check(name: str, part: int) -> int:
+    """tracks-check NAME PART: a unit a resume starts (it does not wait for the devices, and holds
+    no lock): once bmeet-record says in part-PART.tracks which tracks of the part the resume
+    started did not start, the user is told. The meeting goes on, and what was recorded before
+    stays."""
+    folder = AUDIO_ROOT / name
+    tracks = folder / f"part-{part}.tracks"
+    deadline = time.monotonic() + TRACKS_WAIT
+    while not tracks.exists() and unit_active("bmeet-meeting-audio") and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if not tracks.exists() or read_first_line(STAMP_FILE) != name:
+        return 0
+    try:
+        in_person = bool(json.loads((folder / "meeting.json").read_text()).get("in_person"))
+    except (OSError, ValueError):
+        in_person = False
+    failed = tracks_failed(tracks)
+    if notice := track_notice(failed, in_person, resumed=True):
+        log(f"part {part} of {name}: {', '.join(f'{k}: {v}' for k, v in failed.items())}")
+        notify(*notice, ok=False)
     return 0
 
 
@@ -720,7 +766,7 @@ def stop() -> int:
                        tr("{file}\nTelling the speakers apart; the file is updated in a few minutes.", file=file) + where)
             else:
                 notify(tr("Meeting stopped"),
-                       tr("Telling the speakers apart; the transcript goes to {file} in a few minutes.", file=file)
+                       tr("Telling the speakers apart; BMeet says where the transcript is once it is written.")
                        + where)
             print(file)
             speaker_pass(name, folder, file, live=saved)
@@ -957,7 +1003,13 @@ def pause(resume: bool) -> int:
     if state not in ("recording", "paused"):
         log("no meeting is being recorded")
         return 1
+    name = read_first_line(STAMP_FILE)
+    # (the part a resume starts: the next number; its tracks are checked by a unit of their own)
+    part = 1 + max((int(m[1]) for p in (AUDIO_ROOT / name).glob("part-*") if (m := re.match(r"part-(\d+)[.-]", p.name))),
+                   default=0) if resume and state == "paused" and name else 0
     set_state("recording" if resume else "paused")
+    if part:
+        unit_start(f"bmeet-tracks-{name}", [PYTHON, "-I", str(Path(__file__).resolve()), "tracks-check", name, str(part)])
     row = active_meeting()
     if row is not None:
         with db() as con:
@@ -1048,6 +1100,8 @@ def main(argv: list[str]) -> int:
         return speakers_ended(args[0], Path(args[1]), status, live="--no-live-text" not in args[2:])
     if cmd == "recorder-ended":
         return recorder_ended(args[0])
+    if cmd == "tracks-check":
+        return tracks_check(args[0], int(args[1]))
     if cmd == "list":
         return list_meetings()
     if cmd == "delete":

@@ -584,6 +584,15 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "The microphone did not start. Check the input device in System Settings → Sound.":
         "Микрофон не включился. Проверьте устройство ввода в Системных настройках → Звук.",
     "Meeting started: your microphone is not recording": "Встреча началась: ваш микрофон не записывается",
+    "Meeting started: the other side is not recording": "Встреча началась: другая сторона не записывается",
+    "Only your microphone is recorded. Allow BMeet under System Audio Recording Only in System Settings → Privacy & Security → Screen & System Audio Recording.":
+        "Записывается только ваш микрофон. Разрешите BMeet в разделе «Только запись системного аудио» в Системных настройках → Конфиденциальность и безопасность → Запись экрана и системного аудио.",
+    "Neither the microphone nor the system audio started. Check the input device in System Settings → Sound, and BMeet under System Audio Recording Only in System Settings → Privacy & Security → Screen & System Audio Recording.":
+        "Не включились ни микрофон, ни системный звук. Проверьте устройство ввода в Системных настройках → Звук и BMeet в разделе «Только запись системного аудио» в Системных настройках → Конфиденциальность и безопасность → Запись экрана и системного аудио.",
+    "Meeting resumed: your microphone is not recording": "Встреча продолжена: ваш микрофон не записывается",
+    "Meeting resumed: the other side is not recording": "Встреча продолжена: другая сторона не записывается",
+    "Only silence is recorded since the resume; what was recorded before stays. Check the input device in System Settings → Sound, then pause and resume the meeting.":
+        "После продолжения записывается только тишина; записанное раньше сохранено. Проверьте устройство ввода в Системных настройках → Звук, затем поставьте встречу на паузу и продолжите.",
     "Only the other side of the call is recorded. Check the input device in System Settings → Sound.":
         "Записывается только другая сторона звонка. Проверьте устройство ввода в Системных настройках → Звук.",
     "In-person meeting started": "Очная встреча началась",
@@ -596,8 +605,8 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "{file}\nTelling the speakers apart; the file is updated in a few minutes.":
         "{file}\nРазличаем собеседников; файл обновится через несколько минут.",
     "Meeting stopped": "Встреча остановлена",
-    "Telling the speakers apart; the transcript goes to {file} in a few minutes.":
-        "Различаем собеседников; через несколько минут расшифровка будет в {file}.",
+    "Telling the speakers apart; BMeet says where the transcript is once it is written.":
+        "Различаем собеседников; когда расшифровка будет записана, BMeet скажет, где она.",
     "Meeting transcript NOT saved": "Расшифровка встречи НЕ сохранена",
     "BMeet could not write in {folder}: {why}": "BMeet не удалось записать в {folder}: {why}",
     "Nothing was transcribed": "Ничего не расшифровано",

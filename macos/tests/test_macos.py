@@ -1101,11 +1101,18 @@ class MeetingStandIns(unittest.TestCase):
         return Path(str(stand_in) + ".log")
 
     def calls_of(self, log: Path, expected: int) -> list[list[str]]:
-        """What the stand-in was called with, once `expected` calls are there (it runs detached),
-        and still that many a moment later (never a second call for one meeting)."""
+        """What the stand-in was called with, once `expected` calls are there (it runs detached)
+        and no other can come (never a second call for one meeting)."""
         self.wait_for(lambda: log.exists() and len(log.read_text().splitlines()) >= expected)
-        time.sleep(0.5)
+        self.summaries_over(log)
         return [json.loads(x) for x in log.read_text().splitlines()]
+
+    def summaries_over(self, log: Path) -> None:
+        """Until no unit is left that could start a summary, and no stand-in started by one still
+        runs: its log is complete."""
+        self.settled()
+        stand_in = str(log)[:-len(".log")]
+        self.wait_for(lambda: subprocess.run(["pgrep", "-f", stand_in], capture_output=True).returncode == 1)
 
     def test_a_summary_is_started_once_after_the_speaker_pass(self) -> None:
         log = self.summarize_standin()
@@ -1146,7 +1153,7 @@ class MeetingStandIns(unittest.TestCase):
                 folder = self.started()
                 self.assertEqual(self.run_cmd("stop").returncode, 0)
                 self.wait_for(lambda: not folder.exists())
-        time.sleep(0.5)
+        self.summaries_over(log)
         self.assertFalse(log.exists())
 
     def test_a_pass_that_ends_before_its_pid_is_seen_is_not_a_failure(self) -> None:
@@ -1313,7 +1320,8 @@ class MeetingStandIns(unittest.TestCase):
         stop = subprocess.Popen(self.cmd("stop"), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.wait_for(lambda: (folder / "live.md").exists())   # (the recorder ended: the stop waits for --live)
         self.assertEqual(self.state(), "idle")
-        self.assertEqual((self.run_dir / "meeting.holder").read_text(), f"{stop.pid} stop\n")
+        holder = self.run_dir / "meeting.holder"
+        self.holder_seen = (holder.read_text() if holder.exists() else None, f"{stop.pid} stop\n")
         asked = [self.busy()]
         # (a second press while it runs: told at once, as before)
         self.assertEqual(self.run_cmd("stop").returncode, 0)
@@ -1331,6 +1339,7 @@ class MeetingStandIns(unittest.TestCase):
         folder, _ = self.stop_cut_short()
         r = self.run_cmd("stop")
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual(r.stdout.strip(), "", "the stop named no transcript: the one cut short was not finished")
         md = Path(r.stdout.strip())
         self.assertIn("hello", md.read_text())
         self.assertEqual(self.rows(), [("completed", str(md))])
@@ -1341,6 +1350,8 @@ class MeetingStandIns(unittest.TestCase):
     def test_busy_while_a_stop_saves_and_after_one_was_cut_short(self) -> None:
         # (the stop says "idle" long before it has saved: an uninstall must not go on then)
         _, asked = self.stop_cut_short()
+        seen, expected = self.holder_seen         # (the stop holding meeting.lock said so)
+        self.assertEqual(seen, expected)
         self.assertEqual(asked, [0, 0])
         self.assertEqual(self.run_cmd("stop").returncode, 0)
         self.assertEqual(self.busy(), 1)
@@ -1372,7 +1383,9 @@ class MeetingStandIns(unittest.TestCase):
     def test_a_stop_cut_short_is_finished_by_the_next_start(self) -> None:
         self.stop_cut_short()
         self.assertEqual(self.run_cmd("start").returncode, 0)
-        [md] = (self.tmp / "Meetings").glob("*.md")
+        mds = list((self.tmp / "Meetings").glob("*.md"))
+        self.assertEqual(len(mds), 1, "no transcript: the start did not finish the stop that was cut short")
+        [md] = mds
         self.assertIn("hello", md.read_text())
         self.assertEqual(self.rows(), [("completed", str(md)), ("recording", None)])
         self.assertEqual(self.state(), "recording")

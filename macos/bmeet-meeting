@@ -50,7 +50,9 @@ BMEET_RUNTIME_ROOT (another runtime folder: macos/bmeetmac.py).
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
+import filecmp
 import json
 import os
 import re
@@ -59,6 +61,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -502,7 +505,7 @@ def live_text(folder: Path) -> str:
     did not get to the end (no live.done: --live failed, or was still busy) is kept too, marked."""
     try:
         text = (folder / "live.md").read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeError):
         return ""
     if not text.strip():
         return ""
@@ -659,8 +662,8 @@ LIVE_MARKS = ("- **Transcribed:** as people talked (live)", "- **Live:** transcr
 def speakers_ended(name: str, file: Path, status: int | None, live: bool = True) -> int:
     """speakers-ended NAME FILE [--no-live-text]: the `after` of the speaker pass's unit (its exit
     status in BMEET_UNIT_STATUS; None: it could not be started). The recording is deleted only when
-    its text is safe: the pass succeeded, or FILE still holds the text written during the meeting,
-    with a line under its Meeting Info that says the voices were not told apart, and why.
+    a successful pass left FILE nonempty, or FILE still has the words from this recording's live.md.
+    On failure the live copy gets a line saying the voices were not told apart, and why.
     Otherwise it is kept (keep_recording), and its index row and a notification say where.
     npu-transcribe reports what fails in its meeting code itself (status 1, after an "ERROR:"
     line, with a notification when it was given --notify: `live`); what fails before it (ffmpeg
@@ -680,10 +683,13 @@ def speakers_ended(name: str, file: Path, status: int | None, live: bool = True)
         how, why = f"ended with status {status}", tr("The speaker pass ended with status {status}.", status=status)
     try:
         text = file.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeError):
         text = ""
     head, sep, rest = text.partition("\n\n## Transcript\n")
-    live_copy = bool(sep) and any(mark in head for mark in LIVE_MARKS)   # (not replaced by the pass)
+    live_copy = False
+    if status != 0 and live and name and sep and any(mark in head for mark in LIVE_MARKS):
+        original = live_text(AUDIO_ROOT / name).partition(sep)[2].strip()
+        live_copy = original not in ("", "*(nothing said yet)*", "*(no speech detected)*") and rest.strip() == original
     safe = live_copy or (status == 0 and bool(text.strip()))
     if status != 0:
         log(f"the speaker pass of {name} {how}")
@@ -733,18 +739,31 @@ def keep_recording(name: str) -> Path | None:
     (folder / "speaker-pass").unlink(missing_ok=True)   # (no pass works on it any more)
     dest = SPARE_DIR / f"{name}-recording"
     if dest.exists():
-        dest = SPARE_DIR / f"{name}-recording-{int(time.time())}"
+        stem = f"{name}-recording-{int(time.time())}"
+        dest = SPARE_DIR / stem
+        n = 2
+        while dest.exists():
+            dest = SPARE_DIR / f"{stem}-{n}"
+            n += 1
     try:
         SPARE_DIR.mkdir(parents=True, exist_ok=True)
         try:
             folder.rename(dest)
-        except OSError:                   # (from the RAM disk: another file system)
-            shutil.copytree(folder, dest)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            # Publish only a complete copy. On failure, remove only our own temporary copy.
+            with tempfile.TemporaryDirectory(prefix=".recording-", dir=SPARE_DIR) as staging:
+                copy = shutil.copytree(folder, Path(staging) / "recording")
+                for src in folder.rglob("*"):
+                    saved = copy / src.relative_to(folder)
+                    if src.is_dir() and saved.is_dir() or src.is_file() and filecmp.cmp(src, saved, shallow=False):
+                        continue
+                    raise OSError(f"the copy of {src.name} could not be verified")
+                copy.rename(dest)
             subprocess.run(["rm", "-rf", str(folder)], check=False)
     except OSError as exc:
         log(f"the recording {name} stays where it is: {SPARE_DIR}: {exc}")
-        if dest.exists() and folder.exists():
-            subprocess.run(["rm", "-rf", str(dest)], check=False)
         with contextlib.suppress(OSError):
             (folder / KEPT).write_text(f"{exc}\n")
         return folder

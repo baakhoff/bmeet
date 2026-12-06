@@ -494,6 +494,7 @@ class MeetingRunner(unittest.TestCase):
         (self.tmp / "fake-transcribe").write_text(FAKE_TRANSCRIBE)
         (self.tmp / "config/bmeet").mkdir(parents=True)
         (self.tmp / "config/bmeet/speakers").write_text("on\n")
+        (self.tmp / "config/bmeet/interface-language").write_text("en\n")
         self.env = dict(os.environ, BMEET_RUNTIME_ROOT=str(self.tmp / "run"), XDG_RUNTIME_DIR=str(self.tmp / "run"),
                         XDG_CONFIG_HOME=str(self.tmp / "config"),
                         BMEET_MEETING_DB=str(self.tmp / "index.db"), VOXTYPE_MEETING_DIR=str(self.tmp / "Meetings"),
@@ -861,6 +862,84 @@ class MeetingStandIns(unittest.TestCase):
         self.assertNotIn("Meeting speakers failed", failed)        # (so does npu-transcribe's)
         self.assertEqual(list((self.tmp / "Meetings").glob("*.md")), [])
 
+    def test_a_live_heading_does_not_prove_the_meetings_words_are_saved(self) -> None:
+        # The destination still looks like live Markdown, but its words were removed while the
+        # pass was running. A failed pass must leave the audio and the original live transcript.
+        from unittest.mock import patch
+        with patch.dict(os.environ, self.env):
+            bm = load(MACOS / "bmeet-meeting", "bmeet_meeting_missing_words_test")
+            folder = bm.AUDIO_ROOT / "2026-10-20_1147"
+            folder.mkdir(parents=True)
+            audio = folder / "part-1-mic.wav"
+            audio.write_bytes(b"meeting audio")
+            md = self.tmp / "meeting.md"
+            heading = "# Meeting\n\n## Meeting Info\n\n- **Transcribed:** as people talked (live)\n\n## Transcript\n\n"
+            live = heading + "### You\n\nThe original words.\n"
+            (folder / "live.md").write_text(live)
+            md.write_text(heading + "### You\n\nDifferent words.\n")
+            self.assertEqual(bm.speakers_ended(folder.name, md, 1), 0)
+            kept = self.tmp / f"{folder.name}-recording"
+            self.assertEqual((kept / audio.name).read_bytes() if kept.is_dir() else None, b"meeting audio")
+            self.assertEqual((kept / "live.md").read_text(), live)
+            self.assertEqual(md.read_text(), heading + "### You\n\nDifferent words.\n")
+
+    def test_a_bad_copy_leaves_the_original_recording(self) -> None:
+        from errno import EXDEV
+        from unittest.mock import patch
+        with patch.dict(os.environ, self.env):
+            bm = load(MACOS / "bmeet-meeting", "bmeet_meeting_bad_copy_test")
+            folder = bm.AUDIO_ROOT / "2026-10-20_1147"
+            folder.mkdir(parents=True)
+            wav = "part-1-mic.wav"
+            (folder / wav).write_bytes(b"meeting audio")
+            copytree = shutil.copytree
+            rename = Path.rename
+
+            def cross_volume(src, dest):
+                if src == folder:
+                    raise OSError(EXDEV, "across volumes")
+                return rename(src, dest)
+
+            def bad_copy(src, dest, *args, **kwargs):
+                copied = copytree(src, dest, *args, **kwargs)
+                if src == folder:
+                    (copied / wav).write_bytes(b"wrong content")   # (same length, wrong bytes)
+                return copied
+
+            with patch.object(Path, "rename", cross_volume), patch.object(shutil, "copytree", bad_copy):
+                self.assertEqual(bm.keep_recording(folder.name), folder)
+            self.assertEqual((folder / wav).read_bytes(), b"meeting audio")
+            self.assertTrue((folder / "kept").exists())
+            self.assertEqual(list(self.tmp.glob("*-recording*")), [])
+
+    def test_a_failed_move_does_not_remove_an_earlier_kept_recording(self) -> None:
+        from errno import ENOSPC, EXDEV
+        from unittest.mock import patch
+        with patch.dict(os.environ, self.env):
+            bm = load(MACOS / "bmeet-meeting", "bmeet_meeting_copy_full_test")
+            folder = bm.AUDIO_ROOT / "2026-10-20_1147"
+            folder.mkdir(parents=True)
+            (folder / "part-1-mic.wav").write_bytes(b"new recording")
+            for suffix in ("", "-123"):
+                old = self.tmp / f"{folder.name}-recording{suffix}"
+                old.mkdir()
+                (old / "part-1-mic.wav").write_bytes(b"earlier recording")
+
+            def full_disk(_src, dest):
+                dest.mkdir(exist_ok=True)
+                if not (dest / "part-1-mic.wav").exists():
+                    (dest / "part-1-mic.wav").write_bytes(b"partial")
+                raise OSError(ENOSPC, "no space left")
+
+            with patch.object(Path, "rename", side_effect=OSError(EXDEV, "across volumes")), \
+                    patch.object(bm.time, "time", return_value=123), patch.object(shutil, "copytree", full_disk):
+                self.assertEqual(bm.keep_recording(folder.name), folder)
+            self.assertEqual((old / "part-1-mic.wav").read_bytes() if old.is_dir() else None, b"earlier recording")
+            self.assertEqual((folder / "part-1-mic.wav").read_bytes(), b"new recording")
+            self.assertTrue((folder / "kept").exists())
+            self.assertEqual(sorted(p.name for p in self.tmp.glob("*-recording*")),
+                             [f"{folder.name}-recording", f"{folder.name}-recording-123"])
+
     def test_live_and_speaker_pass_broken_keep_the_recording(self) -> None:
         # one broken dependency (ffmpeg, the Whisper model) stops both, the pass before its
         # meeting code: status 1, and no notification of npu-transcribe's own
@@ -1029,6 +1108,7 @@ class MeetingStandIns(unittest.TestCase):
         for ran in (True, False):
             folder, md = bm.AUDIO_ROOT / f"rec-{ran}", self.tmp / f"m-{ran}.md"
             folder.mkdir(parents=True)
+            (folder / "live.md").write_text(live)
             md.write_text(live)
 
             def unit_start(name, cmd, after=None, nice=0, ran=ran):

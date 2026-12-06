@@ -1006,10 +1006,16 @@ class MeetingStandIns(unittest.TestCase):
         self.assertEqual([p for p in (self.run_dir / "meeting-audio").iterdir() if not p.name.startswith(".")], [])
         self.assertFalse((self.run_dir / "units/bmeet-meeting-audio.pid").exists())
         self.assertFalse((self.run_dir / "units/bmeet-live.pid").exists())
-        self.assertEqual(self.rows(), [("failed", None)])
         self.assertEqual(self.notes(), [("Meeting NOT started", False)])
         self.assertIn("System Settings → Sound", self.bodies("Meeting NOT started")[0])
-        self.assertIsNotNone(json.loads(self.run_cmd("list").stdout)[0]["ended_at"])
+        # no row: none for the window to pair with the transcript of a meeting started again in that
+        # minute, and its title stays free for that one
+        self.assertEqual(self.rows(), [])
+        self.env.pop("FAKE_MIC_FAIL")
+        self.started("--in-person")
+        [listed] = json.loads(self.run_cmd("list").stdout)
+        self.assertFalse(listed["title"].endswith(" (2)"), listed["title"])
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
 
     def test_online_without_a_microphone_says_so(self) -> None:
         # The other side of the call still records: the meeting starts, and says what it lacks

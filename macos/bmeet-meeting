@@ -484,9 +484,10 @@ def start(in_person: bool) -> int:
         unit_stop("bmeet-meeting-audio")
         drop_pointer(folder)
         STAMP_FILE.unlink(missing_ok=True)
-        with db() as con:
-            con.execute("UPDATE meetings SET ended_at = started_at, duration_secs = 0, status = 'failed', "
-                        "storage_path = NULL WHERE id = ?", (mid,))
+        with db() as con:   # (as for a recorder that does not start: no meeting, no row; a failed row
+            # would take the title, and the window could pair it with the transcript of the
+            # meeting started again in that minute)
+            con.execute("DELETE FROM meetings WHERE id = ?", (mid,))
         remove_recording(folder)   # (a microphone that did not start records silence)
         drop_ramdisk()
         notify(tr("Meeting NOT started"),

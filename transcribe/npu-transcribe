@@ -81,6 +81,7 @@ import math
 import os
 import queue
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -3546,8 +3547,11 @@ class FileSource:
 
 class MicSource:
     """The default microphone through pw-record (16 kHz mono 16-bit, the PipeWire default source,
-    as voxtype records it). Its pipe holds ~30 s, so a slow first model load loses nothing."""
-    STOP_TIMEOUT = 2.0   # flush and reap before the app's three-second shutdown grace expires
+    as voxtype records it). Nobody reads its pipe while a model loads: pw-record's holds ~30 s, and
+    on a Mac bmeet-record keeps what the pipe cannot take in memory (so a stop can have minutes of
+    sound to hand over)."""
+    STOP_STALL = 2.0    # at a stop: a recorder that sends no byte and does not exit for this long is stuck
+    STOP_LIMIT = 20.0   # ... and one that still sends then, past what its backlog took to record (close()), records on
     COMMAND = ["pw-record", "--raw", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16",
                "--latency", "50ms", "-P", '{ "media.name": "BMeet dictation", "application.name": "BMeet" }', "-"]
 
@@ -3559,6 +3563,7 @@ class MicSource:
                                      stderr=subprocess.DEVNULL)
         assert self.proc.stdout is not None
         self.fd, self.rest, self.eof = self.proc.stdout.fileno(), b"", False
+        self.opened, self.received = time.monotonic(), 0   # (when it was started; the bytes it has sent)
         try:
             fcntl.fcntl(self.fd, fcntl.F_SETPIPE_SZ, 1 << 20)
         except (OSError, AttributeError):   # (F_SETPIPE_SZ is Linux's)
@@ -3575,6 +3580,7 @@ class MicSource:
             if not data:
                 self.eof = True
                 break
+            self.received += len(data)
             chunks.append(data)
         return b"".join(chunks)
 
@@ -3591,19 +3597,54 @@ class MicSource:
         return self.eof   # (pw-record stopped by itself: no microphone, PipeWire restarted)
 
     def close(self) -> np.ndarray:
-        """Stop recording; returns the audio that was still on its way."""
+        """Stop recording; returns the audio that was still on its way: in the pipe and in the
+        recorder's own memory. A recorder gets as long as it makes progress: only silence is
+        bounded. One that sends nothing and does not exit for STOP_STALL s is killed and what it
+        had sent is kept (a slow exit comes after its last byte; a recorder that is stuck has had
+        its pipe emptied by us, and its own memory is emptied while it runs). One that is still
+        sending after that has not stopped, it records on: it is killed and the dictation fails,
+        as nothing tells where the stop was. "After that": STOP_LIMIT s plus the time the audio
+        it still owes us would take to record (what it should have sent by now, at real time,
+        less what it has sent): a hand-over is not expected to be slower than the recording was."""
+        chunks: list[bytes] = []
+        last = time.monotonic()
+        owed = max(0.0, (last - self.opened) * 2 * SAMPLE_RATE - self.received) / (2 * SAMPLE_RATE)
+        end, closed = last + self.STOP_LIMIT + owed, self.eof   # (closed: it has closed its end)
         try:
             self.proc.terminate()
-            data, _ = self.proc.communicate(timeout=self.STOP_TIMEOUT)
-        except subprocess.TimeoutExpired as exc:
-            raise DictationFailure("recorder-timeout",
-                                   "the microphone recorder did not stop; the dictation was discarded") from exc
+            while not closed:
+                now = time.monotonic()
+                if now >= end:
+                    raise DictationFailure("recorder-timeout",
+                                           "the microphone recorder did not stop; the dictation was discarded")
+                left = min(last + self.STOP_STALL, end) - now
+                if left <= 0:
+                    log(f"WARNING: the microphone recorder sent nothing for {self.STOP_STALL:g} s after the stop "
+                        "and was killed; what it had sent is kept")
+                    break
+                if not select.select([self.fd], [], [], left)[0]:
+                    continue
+                try:
+                    data = os.read(self.fd, 1 << 16)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    closed = True
+                    break
+                chunks.append(data)
+                self.received += len(data)
+                last = time.monotonic()
+            if closed:   # (all it has to say is here; it is exiting)
+                try:
+                    self.proc.wait(self.STOP_STALL)
+                except subprocess.TimeoutExpired:
+                    pass
         finally:
             if self.proc.poll() is None:
                 self.proc.kill()
             self.proc.wait()
             self.proc.stdout.close()
-        return self._samples(data)
+        return self._samples(b"".join(chunks))
 
     def kill(self) -> np.ndarray:
         self.proc.kill()

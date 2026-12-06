@@ -10,7 +10,7 @@ All notable changes to BMeet for Linux are documented here: its releases are the
 ## [Unreleased]
 
 ### Fixed
-- **Dictation kept recording after a stop or cancel while its model was loading:** after `unload-after` had ended the dictation engine, the next Meta+H loaded the model again while it recorded, and a stop or cancel only took effect once the load was over. Until then `pw-record` went on recording, and words said after the stop were typed too. Stop and Cancel now end the recording without waiting for the model. After Stop, the text follows when the model is ready. After Cancel, nothing more is typed. If the recorder fails to stop, BMeet kills it and reports an error instead of typing incomplete text ([#46](https://github.com/baakhoff/bmeet/issues/46)).
+- **Dictation kept recording after a stop or cancel while its model was loading:** after `unload-after` had ended the dictation engine, the next Meta+H loaded the model again while it recorded, and a stop or cancel only took effect once the load was over. Until then `pw-record` went on recording, and words said after the stop were typed too. Stop and Cancel now end the recording without waiting for the model. After Stop, the text follows when the model is ready. After Cancel, nothing more is typed. A recorder that is slow to hand over what it holds loses nothing: only silence is limited (a recorder that sends nothing for 2 s is killed and what it had sent is typed), and one that records on after Stop ends the dictation with an error. Russian dictation also no longer drops what came after the first 30 seconds of sound that had piled up before the engine heard it ([#46](https://github.com/baakhoff/bmeet/issues/46)).
 
 ## [0.10.0] - 2026-12-02
 

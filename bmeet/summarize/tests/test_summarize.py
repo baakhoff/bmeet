@@ -540,6 +540,19 @@ class ClaudeRouteTests(RigCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual((md.read_bytes(), self.rig.runs()), (before, []))
 
+    def test_only_the_first_summary_above_the_transcript_is_replaced(self):
+        # (docs/summaries.md: BMeet takes the first one for its own, whoever wrote the second)
+        header, marker, speech = TRANSCRIPT_EN.partition("## Transcript")
+        md = self.rig.meeting(header + "## Summary\n\nFirst.\n\n## Summary\n\nSecond.\n\n" + marker + speech)
+        p = self.rig.run(str(md))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        saved = md.read_bytes()
+        self.assertNotIn(b"First.", saved)
+        self.assertTrue(saved.startswith(header.encode() + b"## Summary\n\nSecond.\n\n## Summary\n\n*Summarised by"), saved)
+        self.assertTrue(saved.endswith(b"\n\n" + (marker + speech).encode()), saved)
+        self.assertEqual(self.rig.runs()[-1]["stdin"].encode(),
+                         f"<transcript>\n{header}## Summary\n\nSecond.\n\n{marker}{speech}\n</transcript>".encode())
+
     def test_russian_transcript_and_crlf_and_no_speakers_pass(self):
         md = self.rig.meeting(TRANSCRIPT_RU, "ru-meeting.md")
         self.rig.mode(result="#### Обзор\n\nВыпускаем в пятницу.")

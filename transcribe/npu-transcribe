@@ -538,7 +538,23 @@ class Whisper:
         return None
 
 
-class NoAnswer(Exception):
+class DictationFailure(Exception):
+    """An engine failure with a reason the app can translate."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def dictation_error(exc: Exception) -> dict:
+    event = {"error": " ".join(str(exc).split()) or type(exc).__name__}
+    if isinstance(exc, DictationFailure):
+        event["reason"] = exc.reason
+        log(event["error"])
+    return event
+
+
+class NoAnswer(DictationFailure):
     """bmeet-whisper did not answer a dictation's request in time (WhisperANE.wait()). Not a
     RuntimeError or OSError: those are a block that failed, tried again or skipped."""
 
@@ -550,9 +566,10 @@ class WhisperANE:
     answer shaped like WhisperPipeline's (WhisperResult)."""
 
     def __init__(self, model_dir: Path, devices: list[str], word_timestamps: bool = False,
-                 priority: int = 0) -> None:
+                 priority: int = 0, *, dictation: bool = False) -> None:
         self.model_dir, self.devices = model_dir, devices
         self.word_timestamps = word_timestamps
+        self.dictation = dictation
         self.model = "small" if model_dir == MODELS["small"] else "turbo"   # the server's names
         if model_dir not in MODELS.values():
             raise SystemExit(f"{PROG}: on a Mac --model is turbo or small")
@@ -568,22 +585,25 @@ class WhisperANE:
 
     def _ask(self, request: dict, samples: np.ndarray | None = None, load: bool = False) -> dict:
         """bmeetmac.whisper() within this client's time (wait()): NoAnswer once it is over."""
-        wait = self.wait(load)
+        wait = self.wait(load, samples.size if samples is not None else 0)
         try:
             return bmeetmac.whisper(request, samples, timeout=wait)
         except TimeoutError as exc:
             if wait is None:
                 raise
-            raise NoAnswer(f"bmeet-whisper did not answer in {wait:.0f} s "
-                           f"(see {bmeetmac.runtime() / 'whisper.log'})") from exc
+            raise NoAnswer("whisper-timeout", f"bmeet-whisper did not answer in {wait:.0f} s "
+                                             f"(see {bmeetmac.runtime() / 'whisper.log'})") from exc
 
-    def wait(self, load: bool = False) -> float | None:
-        """How long a request may go unanswered: a dictation's (priority 2) DICTATE_WHISPER_LOAD
-        for a load and DICTATE_WHISPER_ANSWER for the rest, since you wait for its text; a meeting's
-        or a file's as long as it takes (None)."""
-        if self.priority != 2:
+    def wait(self, load: bool, samples: int) -> float | None:
+        """Only the interactive engine has a deadline. The server's priority also covers file
+        dictation, which must still wait as long as it takes."""
+        if not self.dictation:
             return None
-        return DICTATE_WHISPER_LOAD if load else DICTATE_WHISPER_ANSWER
+        if load:
+            return DICTATE_WHISPER_LOAD
+        # Stop during a load can hand over several minutes in one block.
+        extra = max(0, math.ceil(samples / (30 * SAMPLE_RATE)) - 1)
+        return DICTATE_WHISPER_ANSWER + extra * DICTATE_WHISPER_WINDOW
 
     def _load(self) -> None:
         log(f"loading {self.model_dir.name} on {self.devices[0]} (bmeet-whisper; the first time macOS "
@@ -2542,7 +2562,8 @@ class Engines:
         if self._whisper is None:
             if MAC:   # (dictation goes first at the shared server, then the live transcript)
                 priority = 2 if self.args.dictate or self.args.dictate_file else 1 if self.args.live else 0
-                self._whisper = WhisperANE(self.model_dir, list(self.devices), words, priority)
+                self._whisper = WhisperANE(self.model_dir, list(self.devices), words, priority,
+                                           dictation=self.args.dictate)
             else:
                 self._whisper = Whisper(self.model_dir, list(self.devices), word_timestamps=words)
         return self._whisper
@@ -3338,9 +3359,9 @@ DICTATE_SURE = 0.6            # the winner needs this probability among the cand
 # dictation with an error (WhisperANE.wait) instead of leaving it waiting for good.
 DICTATE_WHISPER_LOAD = 600.0  # a load: the first one after an update compiles turbo for the Neural Engine
                               # (~190 s on an M5 Pro, 137 s on an M1: docs/macos.md), so three times that
-DICTATE_WHISPER_ANSWER = 60.0  # anything else, at most 30 s of audio: on an M1 ~1 s of encoder and ~30 tokens/s
-                               # (a fast 30 s is ~250 tokens: ~9 s), a reload from macOS's compile cache 2.6 s, and
-                               # the one request the server may be running ahead of it (another such block)
+DICTATE_WHISPER_ANSWER = 60.0  # up to 30 s of audio: ~9 s on an M1 for fast speech, plus time for a reload
+                               # and for work already running on the shared server
+DICTATE_WHISPER_WINDOW = 12.0  # per additional 30 s window (including a partial window)
 SENTENCE_END = (".", "!", "?", "…")
 
 
@@ -3398,6 +3419,16 @@ class Dictation:
         return join_text(self.final + [self.draft])
 
     def hear(self, a: int, b: int) -> str:
+        if isinstance(self.engine, GigaAM) and b - a > BLOCK_SECONDS * SAMPLE_RATE:
+            # Audio can pile up during a load. GigaAM would silently truncate a block this long.
+            parts = []
+            while b - a > BLOCK_SECONDS * SAMPLE_RATE:
+                end = a + BLOCK_SECONDS * SAMPLE_RATE
+                start = end - int(DICTATE_CUT_SEARCH * SAMPLE_RATE)
+                cut = start + quietest_cut(self.buf[start:end], end - start)
+                parts.append(self.hear(a, cut))
+                a = cut
+            return join_text(parts + [self.hear(a, b)])
         block = self.buf[a:b]
         if block.size < LIVE_FRAME or peak_dbfs(block) < SILENCE_DBFS:
             return ""
@@ -3516,6 +3547,7 @@ class FileSource:
 class MicSource:
     """The default microphone through pw-record (16 kHz mono 16-bit, the PipeWire default source,
     as voxtype records it). Its pipe holds ~30 s, so a slow first model load loses nothing."""
+    STOP_TIMEOUT = 2.0   # flush and reap before the app's three-second shutdown grace expires
     COMMAND = ["pw-record", "--raw", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16",
                "--latency", "50ms", "-P", '{ "media.name": "BMeet dictation", "application.name": "BMeet" }', "-"]
 
@@ -3560,11 +3592,17 @@ class MicSource:
 
     def close(self) -> np.ndarray:
         """Stop recording; returns the audio that was still on its way."""
-        self.proc.terminate()
-        os.set_blocking(self.fd, True)
-        data = self.proc.stdout.read() if self.proc.stdout else b""
-        self.proc.wait()
-        self.proc.stdout.close()
+        try:
+            self.proc.terminate()
+            data, _ = self.proc.communicate(timeout=self.STOP_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            raise DictationFailure("recorder-timeout",
+                                   "the microphone recorder did not stop; the dictation was discarded") from exc
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
+            self.proc.wait()
+            self.proc.stdout.close()
         return self._samples(data)
 
     def kill(self) -> np.ndarray:
@@ -3719,9 +3757,10 @@ class DictationCommands:
     """--dictate's commands, read from stdin by a thread of their own, so that a stop or a cancel
     ends the recording the moment it comes, also while the engine loads a model or waits for
     bmeet-whisper (else the microphone records on, and what is said meanwhile is typed). This
-    thread alone opens and closes the recordings: at a "start" (unless one records), at a "stop"
-    (keeping what the recording still held), at a "cancel" and at the end of stdin (killed). The
-    starts and stops then go in order to dictate_serve(), which does all the model work in its own
+    thread opens recordings at a "start" (unless one records) and closes them at a "stop"
+    (keeping what the recording still held), at a "cancel" and at the end of stdin (killed).
+    A model failure also kills the recorder, under the same lock. Starts and stops go in order
+    to dictate_serve(), which does all the model work in its own
     thread. Every event goes out through here, under one lock, so nothing comes after a
     dictation's end: each gets one "done", "cancelled" or "error"."""
 
@@ -3777,8 +3816,14 @@ class DictationCommands:
                     self._over(take)
                     emit({"cancelled": True})
                 elif take.state == "recording":
-                    take.tail, take.state = take.source.close(), "stopped"
-                    self.queue.put(("stop", take))
+                    take.state = "stopped"
+                    try:
+                        take.tail = take.source.close()
+                    except Exception as exc:
+                        self._over(take)
+                        emit(dictation_error(exc))
+                    else:
+                        self.queue.put(("stop", take))
 
     def _over(self, take: Take) -> None:
         """(with the lock) Its end is told, or nobody waits for it: its recording is killed."""
@@ -3868,7 +3913,7 @@ def dictate_serve(args: argparse.Namespace, engines: Engines) -> int:
                 if what == "start":
                     if t.failed:
                         raise RuntimeError(t.failed)
-                    take = t
+                    take, auto = t, None
                     language = (t.opts.get("language") or args.language).lower()
                     if language == "auto":
                         candidates = [c for c in dict.fromkeys(str(x).lower() for x in t.opts.get("languages") or [])
@@ -3899,7 +3944,7 @@ def dictate_serve(args: argparse.Namespace, engines: Engines) -> int:
                                                cpu_seconds() - t.c0), end=True)
                     take = d = auto = None
             except Exception as exc:  # (no microphone, the NPU failed, no answer from bmeet-whisper, ...)
-                commands.say(t, {"error": " ".join(str(exc).split())}, end=True)
+                commands.say(t, dictation_error(exc), end=True)
                 if t is take:
                     take = d = auto = None
             continue
@@ -3915,7 +3960,7 @@ def dictate_serve(args: argparse.Namespace, engines: Engines) -> int:
             if d.step():
                 commands.say(take, text_event(d, take.clock))
         except Exception as exc:
-            commands.say(take, {"error": " ".join(str(exc).split())}, end=True)
+            commands.say(take, dictation_error(exc), end=True)
             take = d = auto = None
 
 

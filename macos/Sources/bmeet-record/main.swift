@@ -12,7 +12,10 @@
 //       While it records, the pointer file names DIR (bmeet-chrome-host and npu-transcribe --live
 //       look there). --mic-only: in person, no system audio. DIR must be there (bmeet-meeting
 //       makes it, on its RAM disk); a track that cannot be written (a full RAM disk) ends the
-//       recording, with exit status 1.
+//       recording, with exit status 1. Once a part's devices were asked to start, DIR/part-N.tracks
+//       says which did, one line per track: "mic started" or "mic failed: WHY", then (not with
+//       --mic-only) "remote started" or "remote failed: WHY". bmeet-meeting reads part 1's when the
+//       meeting starts. A track that failed records silence, unless its device comes back (below).
 //   bmeet-record check
 //       {"microphone": "authorized"|"denied"|"not determined"|"restricted"} (asks if not determined).
 //
@@ -372,6 +375,9 @@ final class SystemAudio {
         teardown()
     }
 
+    /// Is the tap there now (right after start(): did its first try work)?
+    var tapped: Bool { setup != nil }
+
     /// Tap the system audio, and keep following it: another default output device (headphones,
     /// AirPods) or a new sample rate or channel count (AirPods switching to their call profile,
     /// Audio MIDI Setup) builds it all again. What fails is logged and tried again.
@@ -676,13 +682,20 @@ final class Meeting {
         guard let ms = Sink.open("\(dir)/part-\(part)-mic.wav", origin: origin) else { log("cannot write in \(dir)"); exit(1) }
         micSink = ms
         let env = ProcessInfo.processInfo.environment
+        var tracks: [String] = []     // (part-N.tracks)
         if let path = env["BMEET_RECORD_MIC_FILE"] {
             let f = FileSource(path: path) { samples, host in ms.append(samples, host: host) }
-            do { try f.start() } catch { log("microphone file: \(error.localizedDescription)") }
+            do { try f.start(); tracks.append("mic started") } catch {
+                log("microphone file: \(error.localizedDescription)")
+                tracks.append("mic failed: \(error.localizedDescription)")
+            }
             files.append(f)
         } else {
             let m = Microphone { samples, host in ms.append(samples, host: host) }
-            do { try m.start() } catch { log("microphone: \(error.localizedDescription)") }
+            do { try m.start(); tracks.append("mic started") } catch {
+                log("microphone: \(error.localizedDescription)")
+                tracks.append("mic failed: \(error.localizedDescription)")
+            }
             mic = m
         }
         if !micOnly {
@@ -691,16 +704,23 @@ final class Meeting {
             if let path = env["BMEET_RECORD_SYSTEM_FILE"] {
                 let clock = Double(env["BMEET_RECORD_SYSTEM_CLOCK"] ?? "") ?? 1
                 let f = FileSource(path: path, clock: clock) { samples, host in rs.append(samples, host: host) }
-                do { try f.start() } catch { log("system audio file: \(error.localizedDescription)") }
+                do { try f.start(); tracks.append("remote started") } catch {
+                    log("system audio file: \(error.localizedDescription)")
+                    tracks.append("remote failed: \(error.localizedDescription)")
+                }
                 files.append(f)
             } else if #available(macOS 14.2, *) {
                 let s = SystemAudio { samples, host in rs.append(samples, host: host) }
                 s.start()      // (it logs what fails, and tries again)
                 system = s
+                tracks.append(s.tapped ? "remote started" : "remote failed: the system audio could not be tapped yet")
             } else {
                 log("system audio needs macOS 14.2 or later: the remote track stays silent")
+                tracks.append("remote failed: system audio needs macOS 14.2 or later")
             }
         }
+        try? (tracks.joined(separator: "\n") + "\n").write(toFile: "\(dir)/part-\(part).tracks", atomically: true,
+                                                            encoding: .utf8)
         log("part \(part) started")
     }
 

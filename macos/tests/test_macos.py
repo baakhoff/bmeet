@@ -346,6 +346,34 @@ class Recorder(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_each_track_says_whether_it_started(self) -> None:
+        # A microphone that does not start (here a file that cannot be opened: the same catch)
+        # still makes a silent track, so the recorder says it in part-N.tracks
+        tmp = Path(tempfile.mkdtemp(prefix="bm-"))
+        try:
+            tone_wav(tmp / "remote.wav", 10, 660)
+            for mic, args, want in ((tmp / "missing.wav", [], ["mic failed: ", "remote started"]),
+                                    (tmp / "remote.wav", ["--mic-only"], ["mic started"])):
+                with self.subTest(mic=mic.name, args=args):
+                    state, folder = tmp / "state", tmp / f"rec-{mic.stem}"
+                    state.write_text("recording\n")
+                    folder.mkdir()
+                    env = dict(os.environ, BMEET_RECORD_MIC_FILE=str(mic), BMEET_RECORD_SYSTEM_FILE=str(tmp / "remote.wav"))
+                    p = subprocess.Popen([str(recorder()), "meeting", str(folder), *args, "--state", str(state),
+                                          "--pointer", str(tmp / "recording")], env=env, stderr=subprocess.PIPE, text=True)
+                    try:
+                        self.assertTrue(wait_until((folder / "part-1.tracks").exists), "no part-1.tracks")
+                    finally:
+                        set_state(state, "idle")
+                        self.assertEqual(p.wait(timeout=10), 0, p.stderr.read())
+                    lines = (folder / "part-1.tracks").read_text().splitlines()
+                    self.assertEqual(len(lines), len(want), lines)
+                    for line, start in zip(lines, want):
+                        self.assertTrue(line.startswith(start), lines)
+                    self.assertTrue((folder / "part-1-mic.wav").exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_raw_microphone_to_stdout(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="bm-"))
         try:
@@ -526,6 +554,24 @@ class MeetingRunner(unittest.TestCase):
         titles = [m["title"] for m in json.loads(self.run_cmd("list").stdout)]
         self.assertEqual(len(set(titles)), 2, titles)
 
+    def test_a_microphone_that_does_not_start(self) -> None:
+        # bmeet-record's own word for it (part-1.tracks): a microphone file that cannot be opened
+        # takes the same way as a microphone that fails to start
+        (self.tmp / "config/bmeet/interface-language").write_text("en\n")
+        self.env["BMEET_RECORD_MIC_FILE"] = str(self.tmp / "missing.wav")
+        run = self.tmp / "run/bmeet"
+        r = self.run_cmd("start", "--in-person")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual((run / "meeting_state").read_text().strip(), "idle")
+        self.assertFalse((run / "meeting-toggle.started").exists())
+        self.assertEqual(list((run / "meeting-audio").iterdir()), [])
+        r = self.run_cmd("start")          # (online: the system audio still records)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((run / "meeting_state").read_text().strip(), "recording")
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        titles = [json.loads(line)["title"] for line in (self.tmp / "notes.jsonl").read_text().splitlines()]
+        self.assertEqual(titles[:2], ["Meeting NOT started", "Meeting started: your microphone is not recording"])
+
 
 FAKE_RECORD = r'''
 # bmeet-record meeting DIR [--mic-only] [--state FILE] [--pointer FILE] without devices: a part per
@@ -557,6 +603,11 @@ while not stop and first(state) in ("recording", "paused"):
     if first(state) == "recording" and not recording:
         part += 1
         (folder / f"part-{part}-mic.wav").write_bytes(bytes(44 + 32000))
+        # FAKE_MIC_FAIL=WHY: the microphone does not start (it records silence)
+        mic = f"mic failed: {os.environ['FAKE_MIC_FAIL']}" if os.environ.get("FAKE_MIC_FAIL") else "mic started"
+        tracks = mic + ("\n" if "--mic-only" in args else "\nremote started\n")
+        (folder / f".part-{part}.tracks").write_text(tracks)
+        (folder / f".part-{part}.tracks").replace(folder / f"part-{part}.tracks")
     recording = first(state) == "recording"
     if die and time.monotonic() - t0 > die:
         os._exit(1)
@@ -595,7 +646,7 @@ class MeetingStandIns(unittest.TestCase):
                         BMEET_NO_RAMDISK="1", BMEET_RECORD=str(rec), BMEET_WHISPER="/usr/bin/true",
                         BMEET_TRANSCRIBE=str(self.tmp / "fake-transcribe"))
         for k in ("BMEET_RUN_DIR", "FAKE_LIVE_FAIL", "FAKE_LIVE_NONE", "FAKE_RECORD_DIE_AFTER", "FAKE_PASS_KILLED",
-                  "FAKE_PASS_FAIL", "FAKE_LIVE_BROKEN", "FAKE_PASS_EARLY"):
+                  "FAKE_PASS_FAIL", "FAKE_LIVE_BROKEN", "FAKE_PASS_EARLY", "FAKE_MIC_FAIL"):
             self.env.pop(k, None)
         self.env = sealed(self.env, self.tmp / "notes.jsonl")
         # (the notifications below are checked in English, whatever this Mac's language is)
@@ -849,6 +900,41 @@ class MeetingStandIns(unittest.TestCase):
         self.assertEqual(self.run_cmd("cleanup").returncode, 0)
         self.assertTrue((folder / "part-1-mic.wav").exists())
         self.assertTrue((folder / "live.md").exists())
+
+    def test_in_person_without_a_microphone_does_not_start(self) -> None:
+        # The microphone is all an in-person meeting records: one that did not start is no meeting
+        self.env["FAKE_MIC_FAIL"] = "no microphone"
+        r = self.run_cmd("start", "--in-person")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.state(), "idle")
+        self.assertFalse((self.run_dir / "meeting-toggle.started").exists())
+        self.assertFalse((self.run_dir / "recording").exists())
+        self.assertEqual([p for p in (self.run_dir / "meeting-audio").iterdir() if not p.name.startswith(".")], [])
+        self.assertFalse((self.run_dir / "units/bmeet-meeting-audio.pid").exists())
+        self.assertFalse((self.run_dir / "units/bmeet-live.pid").exists())
+        self.assertEqual(self.rows(), [("failed", None)])
+        self.assertEqual(self.notes(), [("Meeting NOT started", False)])
+        self.assertIn("System Settings → Sound", self.bodies("Meeting NOT started")[0])
+        self.assertIsNotNone(json.loads(self.run_cmd("list").stdout)[0]["ended_at"])
+
+    def test_online_without_a_microphone_says_so(self) -> None:
+        # The other side of the call still records: the meeting starts, and says what it lacks
+        self.env["FAKE_MIC_FAIL"] = "no microphone"
+        r = self.run_cmd("start")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.state(), "recording")
+        self.assertEqual(self.notes(), [("Meeting started: your microphone is not recording", False)])
+        self.assertIn("Only the other side of the call is recorded",
+                      self.bodies("Meeting started: your microphone is not recording")[0])
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+
+    def test_a_microphone_that_starts_is_not_mentioned(self) -> None:
+        for args, title in (((), "Meeting recording started"), (("--in-person",), "In-person meeting started")):
+            with self.subTest(args):
+                (self.tmp / "notes.jsonl").unlink(missing_ok=True)
+                self.assertEqual(self.run_cmd("start", *args).returncode, 0)
+                self.assertEqual(self.notes(), [(title, True)])
+                self.assertEqual(self.run_cmd("stop").returncode, 0)
 
     def test_a_speaker_pass_that_works_leaves_no_line(self) -> None:
         self.assertEqual(self.run_cmd("start").returncode, 0)

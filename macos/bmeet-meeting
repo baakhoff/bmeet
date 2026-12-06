@@ -14,6 +14,8 @@ BMeet does all of it, with the same pieces:
   $XDG_RUNTIME_DIR/bmeet/meeting-audio/NAME (part-N-mic.wav, part-N-remote.wav), on a RAM disk
   that this script mounts there (hidden, `diskutil`; detached again when no recording is left):
   the audio never reaches the disk, as on Linux, unless its transcript could not be made (below).
+  It says in part-1.tracks whether the microphone started: if not, an in-person meeting is not
+  started, and an online one is, with a notification that the microphone is not recording.
 - npu-transcribe --live follows the recording and writes live.md (You / Remote), which the
   BMeet window shows. When the meeting stops, it becomes the Markdown copy in
   ~/Documents/Meetings (YYYY-MM-DD_HHMM-meeting.md, as on Linux).
@@ -83,6 +85,7 @@ TRANSCRIBE = Path(os.environ.get("BMEET_TRANSCRIBE") or SRC / "transcribe/npu-tr
 SUMMARIZE = Path(os.environ.get("BMEET_SUMMARIZE") or SRC / "bmeet/summarize/bmeet-summarize")   # (tests: a stand-in)
 RAMDISK_MB = 2048            # ~8 h of meeting audio (two tracks, 230 MB per hour)
 LIVE_WAIT = 60               # seconds the live transcript may take for its last phrases
+TRACKS_WAIT = 10             # seconds bmeet-record may take to start the devices (a Bluetooth microphone)
 PROG = "bmeet-meeting"
 
 
@@ -400,13 +403,50 @@ def start(in_person: bool) -> int:
         subprocess.run(["rm", "-rf", str(folder)], check=False)
         notify(tr("Meeting NOT started"), tr("The meeting recorder did not start"), ok=False)
         return 1
+    mic_failed = failed_tracks(folder).get("mic")
+    if mic_failed is not None and in_person:
+        # (the microphone is all an in-person meeting records: there is nothing to start)
+        log(f"the microphone did not start: {mic_failed}: not starting the meeting")
+        set_state("idle")
+        unit_stop("bmeet-meeting-audio")
+        drop_pointer(folder)
+        STAMP_FILE.unlink(missing_ok=True)
+        with db() as con:
+            con.execute("UPDATE meetings SET ended_at = started_at, duration_secs = 0, status = 'failed', "
+                        "storage_path = NULL WHERE id = ?", (mid,))
+        subprocess.run(["rm", "-rf", str(folder)], check=False)
+        drop_ramdisk()
+        notify(tr("Meeting NOT started"),
+               tr("The microphone did not start. Check the input device in System Settings → Sound."), ok=False)
+        return 1
     whisper_up()
     unit_start("bmeet-live", [PYTHON, "-I", str(TRANSCRIBE), "--live", str(folder)], nice=5)
-    if in_person:
+    if mic_failed is not None:
+        log(f"the microphone did not start: {mic_failed}")
+        notify(tr("Meeting started: your microphone is not recording"),
+               tr("Only the other side of the call is recorded. Check the input device in System Settings → Sound."),
+               ok=False)
+    elif in_person:
         notify(tr("In-person meeting started"), tr("Microphone only; the voices are told apart when you stop."))
     else:
         notify(tr("Meeting recording started"), tr("Microphone + system audio. Press ⌃⌥M again to stop."))
     return 0
+
+
+def failed_tracks(folder: Path) -> dict[str, str]:
+    """The tracks of the meeting's first part that did not start, and why: what bmeet-record writes
+    in part-1.tracks ("mic failed: WHY") once it asked its devices to start. Nothing when it has
+    not said so within TRACKS_WAIT seconds, or ended first (recorder-ended handles that)."""
+    tracks = folder / "part-1.tracks"
+    deadline = time.monotonic() + TRACKS_WAIT
+    while not tracks.exists() and unit_active("bmeet-meeting-audio") and time.monotonic() < deadline:
+        time.sleep(0.1)
+    try:
+        lines = tracks.read_text().splitlines()
+    except OSError:
+        log("bmeet-record did not say which tracks started")
+        return {}
+    return {m[1]: m[2] for m in (re.match(r"(\w+) failed: ?(.*)", line) for line in lines) if m}
 
 
 def cleanup_stale() -> None:

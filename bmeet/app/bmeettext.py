@@ -581,6 +581,11 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "BMeet could not make the RAM disk for the meeting audio": "BMeet не удалось создать RAM-диск для звука встречи",
     "The meeting audio would not be in RAM": "Звук встречи оказался бы не в оперативной памяти",
     "The meeting recorder did not start": "Запись встречи не запустилась",
+    "The microphone did not start. Check the input device in System Settings → Sound.":
+        "Микрофон не включился. Проверьте устройство ввода в Системных настройках → Звук.",
+    "Meeting started: your microphone is not recording": "Встреча началась: ваш микрофон не записывается",
+    "Only the other side of the call is recorded. Check the input device in System Settings → Sound.":
+        "Записывается только другая сторона звонка. Проверьте устройство ввода в Системных настройках → Звук.",
     "In-person meeting started": "Очная встреча началась",
     "Microphone only; the voices are told apart when you stop.":
         "Только микрофон; голоса различаются, когда вы остановите встречу.",

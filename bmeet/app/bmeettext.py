@@ -300,6 +300,11 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "Wait until the speakers are told apart": "Подождите, пока закончится различение собеседников",
     "This transcript has no speakers to name": "В этой расшифровке нет собеседников, которым можно дать имена",
     "Could not rename the speakers": "Не удалось переименовать собеседников",
+    "{file} changed while you were naming speakers. Nothing was changed.":
+        "Файл {file} изменился, пока вы вводили имена собеседников. Ничего не изменено.",
+    "{file} is too large to read in full.": "Файл {file} слишком большой, чтобы прочитать его целиком.",
+    "{file} is not valid UTF-8.": "Файл {file} содержит недопустимые символы в кодировке UTF-8.",
+    "The transcript is read-only.": "Расшифровка доступна только для чтения.",
     "Renamed {names}; {people} will be recognised in later meetings":
         "Переименовано: {names}; на следующих встречах будут узнаваться: {people}",
     "Renamed {names}": "Переименовано: {names}",

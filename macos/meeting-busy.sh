@@ -53,7 +53,7 @@ recordings_on_ram() {
 # wait_while_busy PYTHON RUNNER RUN_DIR SECONDS: waits while meeting_busy says a meeting would be
 # lost, saying so once; status 1 if it still does at the deadline.
 wait_while_busy() {
-    local deadline=$((SECONDS + $4)) announced= remaining
+    local deadline=$((SECONDS + $4)) announced='' remaining
     while meeting_busy "$1" "$2" "$3"; do
         remaining=$((deadline - SECONDS))
         [ "$remaining" -gt 0 ] || return 1

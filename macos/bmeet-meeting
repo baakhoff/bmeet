@@ -27,10 +27,10 @@ BMeet does all of it, with the same pieces:
   speaker pass and the audio is deleted as soon as the live transcript is done.
 - One rule decides whether a recording may be deleted, wherever that happens (a stop, the end of
   the speaker pass, cleanup, a start that finds one left over): only when it holds no sound (a
-  track that did not start records silence), or its words are proven to be in a transcript: the
-  file the stop chose (named in the recording's "transcript" file) holds every word of live.md
-  below its heading, or a speaker pass ended well and wrote that file. A heading, a placeholder
-  or an exit status alone proves nothing. Any other recording is kept: moved next to the index
+  track that did not start may recover, so its WAV payload is checked), or when its live words
+  are in the transcript section of the saved copy, or when the speaker pass has published a
+  verified result. Speaker names, timestamps and line wrapping are not words. A heading or a
+  successful exit alone proves nothing. Any other recording is kept: moved next to the index
   as NAME-recording, or, if that cannot be written either, left on the RAM disk with a "kept"
   file in it, which no cleanup here deletes. Its index row says "failed" and names it, and a
   notification says so once.
@@ -593,53 +593,82 @@ def leftovers() -> None:
 
 
 def has_audio(folder: Path) -> bool:
-    """Does the recording in `folder` hold sound: a part-N-TRACK.wav with more than its header in
-    it, of a track that part-N.tracks does not say failed to start (that one records silence)?"""
+    """An initially failed track can recover in the same part. Only ignore its WAV if the
+    payload is actually all zero (the recorder writes PCM16 with a 44-byte header)."""
     for wav in folder.glob("part-*.wav"):
         m = re.fullmatch(r"part-(\d+)-(\w+)\.wav", wav.name)
-        with contextlib.suppress(OSError):
-            if wav.stat().st_size > 44 and not (m and m[2] in tracks_failed(folder / f"part-{m[1]}.tracks")):
-                return True
+        try:
+            if wav.stat().st_size <= 44:
+                continue
+            if m and m[2] in tracks_failed(folder / f"part-{m[1]}.tracks"):
+                with wav.open("rb") as audio:
+                    audio.seek(44)
+                    if all(not chunk.strip(b"\0") for chunk in iter(lambda: audio.read(65536), b"")):
+                        continue
+        except OSError:
+            pass   # (unreadable audio is not known to be empty)
+        return True
     return False
 
 
-def live_words(folder: Path) -> str:
-    """What the live transcript (live.md) heard: its text below "## Transcript"; "" when there is
-    none (no file, only its heading, or a placeholder)."""
+def transcript_body(text: str) -> str:
+    return text.partition("\n## Transcript\n")[2].strip()
+
+
+def transcript_words(text: str) -> list[str]:
+    """Only the words under Transcript, not a summary that quotes them, speaker labels or times."""
+    body = transcript_body(text)
+    if body in PLACEHOLDERS:
+        return []
+    return " ".join(re.sub(r"^\*\[\d+(?::\d+)+\]\*\s*", "", line)
+                    for line in body.splitlines() if not line.startswith("### ")).split()
+
+
+def read_markdown(file: Path) -> str:
     try:
-        text = (folder / "live.md").read_text(encoding="utf-8")
+        return file.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return ""
-    words = text.partition("\n\n## Transcript\n")[2].strip()
-    return "" if words in PLACEHOLDERS else words
 
 
-def words_saved(folder: Path, file: Path | None = None, pass_ok: bool = False) -> bool:
-    """May the recording in `folder` be deleted? Only when it holds no sound, or its words are
-    proven to be in a transcript: `file` (by default the one its stop chose: TRANSCRIPT) holds
-    every word of its live.md, or (`pass_ok`: a speaker pass ended well) is not empty."""
+def same_live_words(folder: Path, text: str) -> bool:
+    live = read_markdown(folder / "live.md")
+    words = transcript_words(live)
+    date = r"(?m)^- \*\*Date:\*\* .+$"
+    return bool(words) and words == transcript_words(text) and re.findall(date, live) == re.findall(date, text)
+
+
+def file_identity(file: Path) -> list[int] | None:
+    try:
+        st = file.stat()
+    except OSError:
+        return None
+    return [st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size]
+
+
+def words_saved(folder: Path, file: Path | None = None) -> bool:
+    """No sound, a verified speaker-pass result, or the live words in this meeting's transcript."""
     if not has_audio(folder):
         return True
+    try:
+        published, identity = json.loads((folder / "speaker-result").read_text())
+        if identity and identity == file_identity(Path(published)):
+            return True
+    except (OSError, ValueError, TypeError):
+        pass
     if file is None:
         named = read_first_line(folder / TRANSCRIPT) or read_first_line(folder / "speaker-pass")
         file = Path(named) if named else None
-    try:
-        text = file.read_text(encoding="utf-8") if file else ""
-    except (OSError, UnicodeError):
-        return False
-    if pass_ok:
-        return bool(text.strip())
-    words = live_words(folder)
-    return bool(words) and words in text
+    return file is not None and same_live_words(folder, read_markdown(file))
 
 
-def remove_recording(folder: Path, file: Path | None = None, pass_ok: bool = False) -> Path | None:
+def remove_recording(folder: Path, file: Path | None = None) -> Path | None:
     """The one way a recording folder is deleted (a stop, the end of a speaker pass, cleanup, a
     start): only when words_saved() says it may be. Otherwise it is kept (keep_recording) and its
     index row says so. Returns where it is kept; None when it was deleted or is not there."""
     if not folder.is_dir():
         return None
-    if words_saved(folder, file, pass_ok):
+    if words_saved(folder, file):
         subprocess.run(["rm", "-rf", str(folder)], check=False)
         return None
     kept = keep_recording(folder.name)
@@ -805,6 +834,7 @@ def speaker_pass(name: str, folder: Path, file: Path, live: bool = True) -> None
     only transcript, and is not asked to report its own errors (npu-transcribe's notification
     would say the transcript without speakers stays in `file`): speakers_ended says how it went."""
     voices = ["--voices", str(VOICES_DIR)] if on("remember-voices", "off") else []
+    (folder / "speaker-before").write_text(json.dumps({str(p): file_identity(p) for p in speaker_paths(file)}))
     (folder / "speaker-pass").write_text(f"{file}\n")
     (UNITS / f"bmeet-speakers-{name}.log").unlink(missing_ok=True)   # (reported_itself reads this pass's)
     cmd = [PYTHON, "-I", str(TRANSCRIBE), "--meeting", str(folder), "--output", str(file), *voices] \
@@ -820,15 +850,37 @@ def speaker_pass(name: str, folder: Path, file: Path, live: bool = True) -> None
     unit_start(f"bmeet-cleanup-{name}", [PYTHON, "-I", str(Path(__file__).resolve()), "wait-and-cleanup", name])
 
 
+def speaker_paths(file: Path) -> tuple[Path, Path]:
+    # npu-transcribe writes next to the live copy instead of overwriting a user's changes.
+    return file, file.with_name(f"{file.stem}-speakers.md")
+
+
+def speaker_result(folder: Path, file: Path) -> Path | None:
+    """The output the successful pass reports, newly written by this run, not the live copy
+    or a transcript left at either path before the pass."""
+    try:
+        before = json.loads((folder / "speaker-before").read_text())
+        lines = (UNITS / f"bmeet-speakers-{folder.name}.log").read_text(errors="replace").splitlines()
+    except (OSError, ValueError):
+        return None
+    for path in speaker_paths(file):
+        identity = file_identity(path)
+        if not identity or str(path) not in lines or str(path) not in before or identity == before[str(path)]:
+            continue
+        text = read_markdown(path)
+        # Both passes can finish normally without hearing words. An empty result must never
+        # trump actual words the live pass heard, or a live pass that did not finish.
+        if transcript_words(text) or (transcript_body(text) == PLACEHOLDERS[1] and (folder / "live.done").exists()
+                                      and not transcript_words(read_markdown(folder / "live.md"))):
+            (folder / "speaker-result").write_text(json.dumps([str(path), identity]))
+            return path
+    return None
+
+
 def speakers_ended(name: str, file: Path, status: int | None, live: bool = True) -> int:
-    """speakers-ended NAME FILE [--no-live-text]: the `after` of the speaker pass's unit (its exit
-    status in BMEET_UNIT_STATUS; None: it could not be started). The recording goes through
-    remove_recording: deleted when the pass ended well and left FILE nonempty, or FILE still holds
-    the words of this recording's live.md; else kept, and its index row and a notification say
-    where. A failed pass leaves the live copy a line saying the voices were not told apart, and why.
-    npu-transcribe reports what fails in its meeting code itself (status 1, after an "ERROR:"
-    line, with a notification when it was given --notify: `live`); what fails before it (ffmpeg
-    or the model missing) and a pass that crashed or was killed say nothing, so this does."""
+    """Finalize a speaker pass: delete audio only when its result or the live copy is verified.
+    A failed pass adds a note to an intact live copy. The engine reports its own errors in its
+    meeting code; report early errors and crashes here."""
     if status is None:
         how, why = "could not be started", tr("The speaker pass could not be started.")
     elif status < 0:
@@ -843,15 +895,12 @@ def speakers_ended(name: str, file: Path, status: int | None, live: bool = True)
     else:
         how, why = f"ended with status {status}", tr("The speaker pass ended with status {status}.", status=status)
     folder = AUDIO_ROOT / name if name else None
-    try:
-        text = file.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        text = ""
-    done = status == 0 and bool(text.strip())
+    text = read_markdown(file)
+    result = speaker_result(folder, file) if status == 0 and folder else None
+    done = result is not None
     if status == 0 and not done:
         how, why = "ended without writing the transcript", tr("The speaker pass ended without writing the transcript.")
-    words = live_words(folder) if folder else ""
-    live_copy = not done and bool(words) and words in text
+    live_copy = not done and folder is not None and same_live_words(folder, text)
     if not done:
         log(f"the speaker pass of {name} {how}")
     if live_copy:
@@ -863,7 +912,7 @@ def speakers_ended(name: str, file: Path, status: int | None, live: bool = True)
             tmp.replace(file)
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
-    kept = remove_recording(folder, file, pass_ok=done) if folder else None
+    kept = remove_recording(folder, result or file) if folder else None
     if kept is not None:
         notify(tr("Meeting transcript NOT saved"), f"{why} {kept_note(kept)}".strip(), ok=False)
         return 0
@@ -875,8 +924,8 @@ def speakers_ended(name: str, file: Path, status: int | None, live: bool = True)
         notify(tr("Speakers not told apart"),
                why + " " + tr("The transcript stays as it was written during the meeting: {file}", file=file), ok=False)
     elif done and not live:
-        notify(tr("Meeting transcript saved"), str(file))
-    summarize_auto(file)   # (whatever the pass's status: a failed one still leaves the live copy)
+        notify(tr("Meeting transcript saved"), str(result))
+    summarize_auto(result or file)   # (whatever the pass's status: a failed one still leaves the live copy)
     return 0
 
 

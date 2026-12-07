@@ -36,19 +36,20 @@ run_dir="$(getconf DARWIN_USER_TEMP_DIR)bmeet"
 . "$src/macos/meeting-busy.sh"
 py="$root/venv/bin/python"
 runner="$src/macos/bmeet-meeting"
-# A meeting being recorded, still being saved (a stop says "idle" long before it is done), cut
-# short before it was, or whose speaker pass runs, would lose its transcript or its audio below,
-# and so would a recording kept on the RAM disk: meeting_safe refuses then.
+# The state catches a meeting being recorded; the busy probe below also catches saves and
+# speaker passes. Even when idle, do not detach a RAM disk that still holds a recording.
 meeting_safe() {
     case "$(head -n1 "$run_dir/meeting_state" 2>/dev/null || echo idle)" in
         recording|paused) echo "A meeting is being recorded - stop it first (⌃⌥M or bmeet-ctl meeting stop), then run this again once BMeet says it is saved." >&2; exit 1 ;;
     esac
-    local kept
-    kept="$(kept_on_ram "$run_dir")"
-    if [ -n "$kept" ]; then
-        echo "A meeting recording is kept on BMeet's RAM disk, which uninstalling would delete:" >&2
-        printf '  %s\n' "$kept" >&2
-        echo "Copy that folder somewhere else (in Finder: Go > Go to Folder), delete it there, then run this again." >&2
+}
+recordings_safe() {
+    local recordings
+    recordings="$(recordings_on_ram "$run_dir")"
+    if [ -n "$recordings" ]; then
+        echo "A meeting recording is still on BMeet's RAM disk, which uninstalling would delete:" >&2
+        printf '  %s\n' "$recordings" >&2
+        echo "Copy each folder somewhere else (in Finder: Go > Go to Folder), delete the original, then run this again." >&2
         exit 1
     fi
 }
@@ -58,11 +59,11 @@ if meeting_busy "$py" "$runner" "$run_dir"; then
         "(if it still says so, run bmeet-ctl meeting stop first: it finishes a meeting whose stop was cut short)." >&2
     exit 1
 fi
+recordings_safe
 
 say "BMeet.app"
 pkill -TERM -f "$app/Contents/MacOS/BMeet" 2>/dev/null && sleep 1   # (it quits cleanly on SIGTERM)
 pkill -KILL -f "$app/Contents/MacOS/BMeet" 2>/dev/null || true
-pkill -f "$root/bin/bmeet-whisper" 2>/dev/null || true
 if [ -d "$app" ]; then
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
         -u "$app" >/dev/null 2>&1 || true
@@ -79,11 +80,13 @@ say "Chrome extension's helper"
 # bmeet-ctl in the second between this and the unmount is not covered.)
 meeting_safe
 if ! wait_while_busy "$py" "$runner" "$run_dir" 300; then
-    echo "BMeet is still saving a meeting or telling its speakers apart after 5 minutes; BMeet.app is removed," \
-        "nothing else. Run this again later (if it still says so, run bmeet-ctl meeting stop first)." >&2
+    echo "BMeet is still saving a meeting or telling its speakers apart after 5 minutes; the app and Chrome helper may already be removed," \
+        "but the recording and program files have been left in place. Run this again later." >&2
     exit 1
 fi
 meeting_safe
+recordings_safe
+pkill -f "$root/bin/bmeet-whisper" 2>/dev/null || true
 
 say "Commands, program files, Python environment"
 for f in npu-transcribe bmeet-ctl bmeet-summarize bmeet bmeet-chrome-host; do

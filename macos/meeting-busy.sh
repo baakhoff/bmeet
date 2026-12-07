@@ -10,8 +10,9 @@
 # the stamp names, a speaker-pass marker whose pass runs or has no pid file yet.
 meeting_busy() {
     local py="$1" runner="$2" run_dir="$3" status=0 name marker pid
-    if [ -x "$py" ]; then
-        "$py" -I "$runner" busy >/dev/null 2>&1 || status=$?
+    if [ -x "$py" ] && [ -r "$runner" ]; then
+        # A stuck interpreter or filesystem must not prevent the wait from giving up.
+        /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 126' 5 "$py" -I "$runner" busy >/dev/null 2>&1 || status=$?
     else
         status=127   # (macOS's bash 3.2 under set -e says 1, not 127, for a program that is not there)
     fi
@@ -38,28 +39,29 @@ meeting_busy() {
     return 1
 }
 
-# kept_on_ram RUN_DIR: the recordings kept on the RAM disk (a "kept" file in them: nothing else
-# holds their words, and they could not be moved off it), one per line. Detaching the RAM disk
-# deletes them.
-kept_on_ram() {
-    local kept
-    for kept in "$1"/meeting-audio/*/kept; do
-        if [ -f "$kept" ]; then
-            dirname "$kept"
+# recordings_on_ram RUN_DIR: every remaining recording folder, not just ones with a kept
+# marker. A killed speaker pass, or a full RAM disk, can leave the only copy unmarked.
+recordings_on_ram() {
+    local folder
+    for folder in "$1"/meeting-audio/*; do
+        if [ -d "$folder" ]; then
+            printf '%s\n' "$folder"
         fi
     done
 }
 
 # wait_while_busy PYTHON RUNNER RUN_DIR SECONDS: waits while meeting_busy says a meeting would be
-# lost, saying so once; status 1 if it still does after about SECONDS.
+# lost, saying so once; status 1 if it still does at the deadline.
 wait_while_busy() {
-    local waited=0
+    local deadline=$((SECONDS + $4)) announced= remaining
     while meeting_busy "$1" "$2" "$3"; do
-        [ "$waited" -lt "$4" ] || return 1
-        if [ "$waited" -eq 0 ]; then
+        remaining=$((deadline - SECONDS))
+        [ "$remaining" -gt 0 ] || return 1
+        if [ -z "$announced" ]; then
             echo "  BMeet is still saving a meeting or telling its speakers apart: waiting for it (up to $4 s)" >&2
+            announced=1
         fi
-        sleep 5
-        waited=$((waited + 5))
+        if [ "$remaining" -gt 5 ]; then remaining=5; fi
+        sleep "$remaining"
     done
 }

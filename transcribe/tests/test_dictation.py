@@ -333,6 +333,39 @@ while True:
             nt.MicSource.COMMAND = old
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_pipe_closed_just_after_the_stop_limit_keeps_the_audio(self):
+        # The recorder keeps sending until just before the limit and closes its pipe shortly
+        # after it. Use a clock and a stand-in for select so the order does not depend on load.
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb", buffering=0) as stdout, os.fdopen(write_fd, "wb", buffering=0) as writer:
+            proc = mock.Mock(stdout=stdout)
+            proc.poll.side_effect = lambda: 0 if writer.closed else None
+            now = 0.0
+            events = [(0.5, b"\x01\x00"), (1.25, b"\x02\x00"), (1.75, b"\x03\x00"), (2.25, None)]
+
+            def ready(readers, _writers, _errors, timeout):
+                nonlocal now
+                at, data = events[0]
+                if now + timeout < at:
+                    now += timeout
+                    return [], [], []
+                events.pop(0)
+                now = at
+                if data is None:
+                    writer.close()
+                else:
+                    writer.write(data)
+                return readers, [], []
+
+            with mock.patch.object(nt.subprocess, "Popen", return_value=proc), \
+                 mock.patch.object(nt.time, "monotonic", side_effect=lambda: now), \
+                 mock.patch.object(nt.select, "select", side_effect=ready):
+                mic = nt.MicSource()
+                mic.STOP_LIMIT, mic.STOP_STALL = 2.0, 1.0
+                self.assertEqual(mic.close().tolist(), [1 / 32768, 2 / 32768, 3 / 32768])
+                self.assertFalse(events)
+                proc.kill.assert_not_called()
+
 
 # A stand-in for the microphone's recorder (bmeet-record raw, pw-record): it "hears" the speech in
 # the folder it is given (said-N.wav for the Nth recording, else said.wav) at the speed in

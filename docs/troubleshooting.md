@@ -63,7 +63,7 @@ speakers apart…" until it is done.
 | The app shows "From voxtype's meeting database (no Markdown copy)" for a finished meeting | Before 0.5.1 the app missed a transcript stamped a minute before voxtype's start time; it is in `~/Documents/Meetings` all the same. Otherwise the speaker pass failed: see its log above. |
 | Fillers or repeated words are missing where you need them verbatim | Transcripts are tidied (docs/npu-transcribe.md, *Tidying the text*). For a file: `npu-transcribe --verbatim FILE`. |
 | *Rename…* is greyed out | The meeting is still recording or has just stopped and is being saved, its speaker pass is running (its transcript is replaced when it ends) or a summary is being made for it from the window; the tooltip says which. It is for the BMeet window ([docs/voxtype.md](voxtype.md#meeting-mode)). |
-| *Name speakers…* is greyed out | The meeting is still recording, its speaker pass is running, or the transcript has no speakers (voxtype's *You* / *Remote* version). |
+| *Name speakers…* is greyed out | The meeting is still recording, its speaker pass is running, a summary is being made for it from the window, or the transcript has no speakers (voxtype's *You* / *Remote* version). The tooltip says which. |
 
 When you open an issue, include the output of `verify.sh` and
 `journalctl --user -u voxtype -b -n 50`.

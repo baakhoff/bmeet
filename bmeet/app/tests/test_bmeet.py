@@ -2976,6 +2976,111 @@ class G0_RenameTests(unittest.TestCase):
         self.assertEqual((path.read_text().splitlines()[0], twin.read_text().splitlines()[0]),
                          ("# Newer", "# Newer"))
 
+    def test_name_speakers_refuses_after_a_summary_arrives(self):
+        path, before = self.speakers_file()
+        after = before.replace(b"## Transcript", b"## Summary\n\n#### Overview\nA short talk.\n\n## Transcript")
+        self.assert_refused_speaker_names(path, lambda: path.write_bytes(after))
+        self.assertEqual(path.read_bytes(), after)
+
+    def test_name_speakers_refuses_an_edit(self):
+        path, before = self.speakers_file()
+        after = before.replace(b"Hello", b"Salut")
+        self.assert_refused_speaker_names(path, lambda: path.write_bytes(after))
+        self.assertEqual(path.read_bytes(), after)
+
+    def test_name_speakers_refuses_a_deleted_file(self):
+        path, _ = self.speakers_file()
+        self.assert_refused_speaker_names(path, path.unlink)
+        self.assertFalse(path.exists())
+        self.assertEqual(list(self.md.iterdir()), [])
+
+    def test_name_speakers_refuses_a_now_read_only_file(self):
+        path, before = self.speakers_file()
+        self.assert_refused_speaker_names(path, lambda: path.chmod(0o440), "read-only")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o440)
+
+    def test_name_speakers_refuses_a_read_only_file_before_the_dialog(self):
+        path, before = self.speakers_file()
+        path.chmod(0o440)
+        self.assert_refused_unreadable_speakers(path, before, "read-only")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o440)
+
+    def test_name_speakers_refuses_invalid_utf8(self):
+        path, before = self.speakers_file(b"\xff")
+        self.assert_refused_unreadable_speakers(path, before, "not valid UTF-8")
+
+    def test_name_speakers_refuses_a_file_over_the_limit(self):
+        path, before = self.speakers_file(b"!")
+        limit = len(before) - 1
+        with (mock.patch.object(vn, "TEXT_READ_LIMIT", limit, create=True),
+              mock.patch.object(vn.read_text, "__defaults__", (limit,))):
+            self.assert_refused_unreadable_speakers(path, before, "too large")
+
+    def test_name_speakers_keeps_line_endings_other_bytes_and_mode(self):
+        path, before = self.speakers_file(eol=b"\r\n")
+        path.chmod(0o640)
+        self.page.ask_names = lambda *args: ({"Person 1": "Анна"}, False)
+        self.page.act_names.trigger()
+        expected = before.replace(b"Person 1  ,", "Анна  ,".encode()).replace(b"### Person 1", "### Анна".encode())
+        self.assertEqual(self.errors, [])
+        self.assertEqual(path.read_bytes(), expected)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(list(self.md.iterdir()), [path])
+
+    def test_name_speakers_is_disabled_while_the_window_summarises(self):
+        path, _ = self.speakers_file()
+        page = self.page
+        self.assertTrue(page.act_names.isEnabled())
+        done = []
+        with (mock.patch.object(vn, "summaries_on", return_value=True),
+              mock.patch.object(vn, "run_command", side_effect=lambda _w, _cmd, fn, **kw: done.append(fn))):
+            page.update_summary_action(page.current())
+            page.act_summary.trigger()
+            self.assertIn(str(path), page.summarising)
+            for lang, why in (("en", "Summarising…"), ("ru", "Составляем резюме…")):
+                with mock.patch.object(vn.texts, "_current", lang):
+                    page.update_summary_action(page.current())
+                    self.assertFalse(page.act_names.isEnabled())
+                    self.assertEqual(page.act_names.toolTip(), why)
+            done[0](0, "", "")
+            self.assertTrue(page.act_names.isEnabled())
+
+    def speakers_file(self, suffix=b"", eol=b"\n"):
+        t = epoch(2026, 11, 30, 9, 0, 5)
+        data = eol.join((b"# Old", b"", b"## Meeting Info", b"", b"- **Speakers:** You, Person 1  ,  Person 2",
+                         b"", b"## Transcript", b"", b"### Person 1  ", b"", b"*[00:01]* Hello Person 1")) + suffix
+        path = self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md", data)
+        assert path is not None
+        self.pick("a")
+        self.assertTrue(self.page.act_names.isEnabled())
+        return path, data
+
+    def assert_refused_speaker_names(self, path, change, reason="changed while you were naming speakers"):
+        def ask(speakers, *_):
+            self.assertEqual(speakers[0][0], "Person 1")
+            change()
+            return {"Person 1": "Anna"}, True
+
+        self.page.ask_names = ask
+        with (mock.patch.object(vn, "remember_named") as fingerprints,
+              mock.patch.object(vn, "set_remember_voices") as settings):
+            self.page.act_names.trigger()
+            fingerprints.assert_not_called()
+            settings.assert_not_called()
+        self.assertEqual(self.errors[0][0], "Could not rename the speakers")
+        self.assertIn(reason, self.errors[0][1])
+        self.assertEqual(self.messages, [])
+        self.assertEqual(list(self.md.glob(f".{path.name}.*")), [])
+
+    def assert_refused_unreadable_speakers(self, path, before, reason):
+        self.page.ask_names = mock.Mock(return_value=({"Person 1": "Anna"}, False))
+        self.page.act_names.trigger()
+        self.assertEqual(path.read_bytes(), before)
+        self.page.ask_names.assert_not_called()
+        self.assertEqual(self.errors[0][0], "Could not rename the speakers")
+        self.assertIn(reason, self.errors[0][1])
+
     def test_summarise_keeps_the_title(self):
         t = epoch(2026, 11, 30, 9, 0, 5)
         path = self.add("a", "Old", t, f"{minute_stamp(t)}-meeting.md",

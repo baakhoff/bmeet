@@ -16,12 +16,16 @@ import json
 import os
 import select
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import unittest
 import wave
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -236,6 +240,17 @@ class Drafts(unittest.TestCase):
         events, d = dictate(s, FakeGigaAM(), stop_at=stop)
         self.assertEqual(d.text(), "Alpha bravo charlie delta")
 
+    def test_stop_after_a_long_gigaam_load_does_not_truncate_the_tail(self):
+        class FirstThirtySeconds(FakeGigaAM):
+            def words(self, block):
+                return super().words(block[:30 * RATE])
+
+        speech = Speech().say("First words are here.", pause=31).say("And the last words.")
+        d = nt.Dictation(FirstThirtySeconds(), {})
+        d.append(speech.x)
+        d.step(over=True)
+        self.assertEqual(d.text(), "First words are here. And the last words.")
+
     def test_silence_costs_nothing(self):
         s = Speech()
         s.x = np.concatenate([s.x, quiet(10, 3)])
@@ -319,11 +334,171 @@ while True:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+# A stand-in for the microphone's recorder (bmeet-record raw, pw-record): it "hears" the speech in
+# the folder it is given (said-N.wav for the Nth recording, else said.wav) at the speed in
+# said.json, and writes it out as s16 as it is heard, keeping what the pipe cannot take yet. Its
+# files there: mic-N (its pid), mic-N.mark (it has heard said.json's "mark" samples) and, when it
+# is stopped (SIGTERM), mic-N.handed (all it heard is written out, as bmeet-record does) and then
+# mic-N.stopped (how many samples it heard: it is going). A kill leaves no .stopped. It goes by
+# itself after a minute. Files in the folder make it misbehave, before the stop is sent:
+#   hang-on-stop   at the stop it is stuck: it sends nothing more and does not exit
+#   record-on      it does not stop: it goes on recording and sending
+#   backlog        it holds everything it hears in its own memory and sends it only at the stop
+#   tail-pace      "[bytes, seconds]": at the stop it hands over `bytes` at a time, `seconds` apart
+#   slow-exit      "seconds": it exits that long after its last byte (its pipe stays open until then)
+RECORDER = r"""
+import json, os, signal, sys, time, wave
+folder = sys.argv[1]
+n = 1
+while True:
+    try:
+        os.close(os.open(os.path.join(folder, f"mic-{n}.taken"), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        break
+    except FileExistsError:
+        n += 1
+name = os.path.join(folder, f"mic-{n}")
+said = json.load(open(os.path.join(folder, "said.json")))
+wav = os.path.join(folder, f"said-{n}.wav")
+with wave.open(wav if os.path.exists(wav) else os.path.join(folder, "said.wav")) as w:
+    audio = w.readframes(w.getnframes())
+t0, stopped, sent, marked = time.monotonic(), None, 0, False
+heard = lambda: min(len(audio) // 2, int((time.monotonic() - t0) * said["speed"] * 16000))
+has = lambda what: os.path.exists(os.path.join(folder, what))
+def stop(*_):
+    global stopped
+    if has("record-on"):
+        return
+    if has("hang-on-stop"):
+        open(name + ".stopping", "w").close()
+        signal.alarm(15)  # (also exit if a failing test cannot stop the recorder)
+        signal.pause()   # (does not release the microphone or finish flushing)
+    stopped = heard()
+signal.signal(signal.SIGTERM, stop)
+open(name + ".tmp", "w").write(str(os.getpid()))
+os.replace(name + ".tmp", name)
+os.set_blocking(1, False)
+try:
+    while stopped is None and time.monotonic() - t0 < 60:
+        upto = heard()
+        if upto >= said["mark"] and not marked:
+            open(name + ".mark", "w").close()
+            marked = True
+        try:
+            if not has("backlog"):
+                sent += os.write(1, audio[sent:2 * upto])
+        except BlockingIOError:
+            pass
+        time.sleep(0.005)
+    if stopped is not None:
+        os.set_blocking(1, True)
+        chunk, gap = json.load(open(os.path.join(folder, "tail-pace"))) if has("tail-pace") else (1 << 30, 0)
+        while sent < 2 * stopped:
+            sent += os.write(1, audio[sent:min(2 * stopped, sent + chunk)])
+            time.sleep(gap)
+        open(name + ".handed", "w").write(str(sent // 2))
+        if has("slow-exit"):
+            time.sleep(float(open(os.path.join(folder, "slow-exit")).read()))
+        open(name + ".tmp", "w").write(str(stopped))
+        os.replace(name + ".tmp", name + ".stopped")
+except BrokenPipeError:   # (the engine has gone)
+    pass
+"""
+
+
+class WhisperServer:
+    """A stand-in for bmeet-whisper on its socket (macos/Sources/bmeet-whisper's protocol: one
+    request per connection, a JSON line and its samples, a JSON line back). It answers the ops in
+    `answer` (a load; any other with the text "Hello there.") and holds the rest unanswered, as a
+    server stuck in a load or a request does, until it is closed. `asked`: the ops it was asked."""
+
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(str(path))
+        self.sock.listen()
+        self.answer, self.asked, self.held = {"load", "transcribe"}, [], []
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:   # (closed)
+                return
+            threading.Thread(target=self.one, args=(conn,), daemon=True).start()
+
+    def one(self, conn: socket.socket) -> None:
+        f = conn.makefile("rb")
+        request = json.loads(f.readline())
+        f.read(4 * int(request.get("samples") or 0))
+        self.asked.append(request["op"])
+        if request["op"] not in self.answer:
+            self.held.append(conn)
+            return
+        reply = {"ok": True, "device": "ane"}
+        if request["op"] != "load":
+            reply.update(text="Hello there.", language="en", segments=[])
+        conn.sendall(json.dumps(reply).encode() + b"\n")
+        conn.close()
+
+    def close(self) -> None:
+        self.sock.close()
+        for conn in self.held:
+            conn.close()
+
+
+class WhisperDeadlines(unittest.TestCase):
+    def test_partial_replies_do_not_extend_the_deadline(self):
+        loader = importlib.machinery.SourceFileLoader("bmeetmac_test", str(HERE.parents[1] / "macos/bmeetmac.py"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mac = importlib.util.module_from_spec(spec)
+        loader.exec_module(mac)
+        reply = b'{"ok":true}\n'
+        sock = mock.MagicMock()
+        sock.__enter__.return_value = sock
+        sock.makefile.return_value = io.BytesIO(reply)
+        sock.recv.side_effect = [reply[:1], reply[1:]]
+        with mock.patch.object(mac, "whisper_socket", return_value=HERE / "unused.sock"), \
+             mock.patch.object(mac, "_connect", return_value=sock), \
+             mock.patch.object(mac.time, "monotonic", side_effect=[0.0, 0.0, 0.5, 1.1]):
+            with self.assertRaises(TimeoutError):
+                mac.whisper({"op": "load"}, timeout=1.0)
+        self.assertEqual(sock.recv.call_count, 1)
+
+    def test_only_pipe_dictation_has_a_deadline_and_long_audio_gets_more_time(self):
+        # Compare budgets through the real engine factory; the model call itself is a stand-in.
+        client = mock.Mock()
+        client.whisper.return_value = {"device": "ane", "text": "Hello", "segments": []}
+        short, long = np.zeros(5 * RATE, np.float32), np.zeros(300 * RATE, np.float32)
+        with mock.patch.object(nt, "MAC", True), mock.patch.object(nt, "bmeetmac", client, create=True), \
+             mock.patch.object(nt, "speaker_models_missing", return_value=[]):
+            for flags in (["--dictate"], ["--dictate-file", "input.wav"], ["input.wav"],
+                          ["--meeting", "rec", "--output", "result.md"], ["--live", "rec"]):
+                with self.subTest(flags=flags):
+                    client.whisper.reset_mock()
+                    args = nt.parse_args(flags)
+                    whisper = nt.Engines(args, nt.MODELS["small"], ["NPU"]).whisper()
+                    whisper.generate(short)
+                    whisper.generate(long)
+                    load, draft, final = [c.kwargs["timeout"] for c in client.whisper.call_args_list]
+                    if args.dictate:
+                        self.assertEqual((load, draft, final), (600.0, 60.0, 168.0))
+                    else:
+                        self.assertEqual((load, draft, final), (None, None, None))
+
+
 class Server(unittest.TestCase):
     """--dictate: commands on stdin, events on stdout (the fake model, a file instead of the microphone).
     The harness says on stderr when the engine loads a model ("harness: load ru") and lets go of
     them ("harness: release"); macOS's memory pressure is "warning" while HARNESS_PRESSURE names a
-    file that exists, and the engine looks every HARNESS_TICK seconds while it waits."""
+    file that exists, and the engine looks every HARNESS_TICK seconds while it waits. With
+    HARNESS_HOLD (a named pipe) each load waits until the test lets it go (release()); with
+    HARNESS_MIC (a folder: recorder()) the microphone is RECORDER, else none can be opened, and
+    HARNESS_STOP and HARNESS_LIMIT are MicSource's STOP_STALL and STOP_LIMIT; with
+    HARNESS_SERVER the Whisper is the real client of bmeet-whisper (WhisperANE), the server the
+    test's WhisperServer (none is ever started), and a dictation waits HARNESS_ANSWER s for an
+    answer and HARNESS_LOAD s for a load."""
     HARNESS = r"""
 import importlib.machinery, importlib.util, os, sys
 sys.path.insert(0, sys.argv[1])
@@ -331,11 +506,36 @@ import json
 import test_dictation as t
 nt = t.nt
 t.VOCAB.words = json.loads(sys.argv[2])
+mic = os.environ.get("HARNESS_MIC")
+nt.MicSource.COMMAND = [sys.executable, "-I", "-c", t.RECORDER, mic] if mic else \
+    [sys.executable, "-I", "-c", "raise SystemExit(1)"]   # (never the real microphone)
+if os.environ.get("HARNESS_STOP"):
+    nt.MicSource.STOP_STALL = float(os.environ["HARNESS_STOP"])
+if os.environ.get("HARNESS_LIMIT"):
+    nt.MicSource.STOP_LIMIT = float(os.environ["HARNESS_LIMIT"])
+if os.environ.get("HARNESS_SERVER"):
+    if not hasattr(nt, "bmeetmac"):   # (Linux: the client is the Mac's, the server the test's)
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(sys.argv[1])), "macos"))
+        import bmeetmac
+        nt.bmeetmac = bmeetmac
+    def start_whisper():
+        raise RuntimeError("harness: no bmeet-whisper is started")
+    nt.bmeetmac.start_whisper = start_whisper
+    nt.DICTATE_WHISPER_ANSWER = float(os.environ.get("HARNESS_ANSWER", "60"))
+    nt.DICTATE_WHISPER_LOAD = float(os.environ.get("HARNESS_LOAD", "600"))
+def loading(name):
+    print(f"harness: load {name}", file=sys.stderr, flush=True)
+    if os.environ.get("HARNESS_HOLD"):   # (until the test lets it go)
+        open(os.environ["HARNESS_HOLD"]).read()
+        print(f"harness: loaded {name}", file=sys.stderr, flush=True)
 class Engines:
     _whisper = _gigaam = None
     def whisper(self, words=False):
         if self._whisper is None:
             print("harness: load whisper", file=sys.stderr, flush=True)
+            if os.environ.get("HARNESS_SERVER"):
+                self._whisper = nt.WhisperANE(nt.MODELS["small"], ["NPU"], words, 2, dictation=True)
+                return self._whisper
             self._whisper = t.FakeWhisper(json.loads(os.environ.get("HARNESS_DETECT", '"ru"')))
             self._whisper.detect_among_ = self._whisper.detect_among
             def detect(samples, languages, w=self._whisper):
@@ -344,7 +544,7 @@ class Engines:
             self._whisper.detect_among = detect
         return self._whisper
     def for_language(self, language, words=False):
-        print(f"harness: load {language}", file=sys.stderr, flush=True)
+        loading(language)
         if language == "ru":
             self._gigaam = self._gigaam or t.FakeGigaAM()
             return self._gigaam, language
@@ -355,6 +555,20 @@ class Engines:
         print("harness: release " + "+".join(held), file=sys.stderr, flush=True)
 nt.memory_pressure = lambda: "warning" if os.path.exists(os.environ.get("HARNESS_PRESSURE", "/nonexistent")) else ""
 nt.IDLE_TICK = float(os.environ.get("HARNESS_TICK", nt.IDLE_TICK))
+if os.environ.get("HARNESS_WAIT"):
+    init = nt.DictationCommands.__init__
+    def init_commands(self):
+        init(self)
+        get = self.queue.get
+        def held_get(*args, timeout=None):
+            if timeout is not None and 0 < timeout <= nt.DICTATE_TICK and not held_get.waited:
+                held_get.waited = True
+                print("harness: waiting for commands", file=sys.stderr, flush=True)
+                open(os.environ["HARNESS_WAIT"]).read()
+            return get(*args, timeout=timeout)
+        held_get.waited = False
+        self.queue.get = held_get
+    nt.DictationCommands.__init__ = init_commands
 args = nt.parse_args(["--dictate"] + (["--language", "ru"] if os.environ.get("HARNESS_FIXED", "1") == "1" else []))
 sys.exit(nt.dictate_serve(args, Engines()))
 """
@@ -430,6 +644,297 @@ sys.exit(nt.dictate_serve(args, Engines()))
             if key in out[-1]:
                 return out
         self.fail(f"no {key!r} event: {out}")
+
+    # (a stop, a cancel and the end of stdin while the engine is busy: issue #46)
+
+    def send(self, proc, cmd: dict) -> None:
+        proc.stdin.write(json.dumps(cmd) + "\n")
+        proc.stdin.flush()
+
+    def recorder(self, *speeches: Speech, speed: float = 2.0, mark: float = 0.0) -> Path:
+        """The folder of RECORDER: the Nth recording hears speeches[N-1] (the last one after
+        that) at `speed`, and says when it has heard `mark` s of it."""
+        folder = self.tmp / "mic"
+        folder.mkdir()
+        for i, speech in enumerate(speeches, 1):
+            write_wav(folder / f"said-{i}.wav", speech.x)
+        write_wav(folder / "said.wav", speeches[-1].x)
+        (folder / "said.json").write_text(json.dumps({"speed": speed, "mark": int(mark * RATE)}))
+        return folder
+
+    def hold(self) -> Path:
+        """A named pipe for HARNESS_HOLD: each load waits on it until release()."""
+        fifo = self.tmp / "hold"
+        os.mkfifo(fifo)
+        return fifo
+
+    def release(self, fifo: Path, timeout: float = 5.0) -> None:
+        """Let the load that waits on `fifo` go on (it reads the pipe to its end)."""
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                return
+            except OSError:   # (ENXIO: nobody waits on it yet)
+                if time.monotonic() > end:
+                    self.fail("no load waits to be let go")
+                time.sleep(0.05)
+
+    def wait_file(self, path: Path, why: str, timeout: float = 5.0) -> str:
+        end = time.monotonic() + timeout
+        while not path.exists():
+            if time.monotonic() > end:
+                self.fail(why)
+            time.sleep(0.02)
+        return path.read_text()
+
+    def recording(self, mic: Path, n: int) -> int:
+        """The pid of the Nth recording, once it has started."""
+        return int(self.wait_file(mic / f"mic-{n}", f"recording {n} never started"))
+
+    def wait_gone(self, pid: int, why: str, timeout: float = 5.0) -> None:
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            if time.monotonic() > end:
+                self.fail(why)
+            time.sleep(0.02)
+
+    def test_stop_while_the_model_loads_ends_the_recording_there(self):
+        # the model is loaded when you start (after unload-after, or the first time): you stop
+        # after one sentence and say another; the recording ends at the stop, not when the model
+        # is there, and the text is all that was said before the stop and nothing after it
+        s = Speech().say("Alpha bravo charlie.", pause=3.0).say("Delta echo.", pause=0.5)
+        mic = self.recorder(s, mark=s.words[2][2] + 0.2)
+        hold = self.hold()
+        proc = self.engine(HARNESS_FIXED="0", HARNESS_MIC=str(mic), HARNESS_HOLD=str(hold))
+        self.read_until(proc, "ready")
+        self.send(proc, {"start": {"language": "ru"}})
+        self.wait_said("harness: load ru", 1)
+        self.wait_file(mic / "mic-1.mark", "the first sentence was never heard", timeout=10.0)
+        self.send(proc, {"stop": {}})
+        heard = int(self.wait_file(mic / "mic-1.stopped", "the microphone still records while the model loads"))
+        self.assertNotIn("harness: loaded ru", self.said())   # (it really was still loading)
+        self.assertLess(heard, s.words[3][1] * RATE)            # (stopped before the second sentence)
+        self.release(hold)
+        events = self.read_until(proc, "done")
+        self.assertEqual(events[-1]["text"], "Alpha bravo charlie.")
+        self.assertEqual(events[-1]["audio"], round(heard / RATE, 3))   # everything up to the stop, kept
+        self.assertEqual([k for e in events for k in e if k in ("started", "done")], ["started", "done"])
+
+    def stop_during_a_load(self, s: Speech, files: dict, **env):
+        """Start, let the model load (held) while the recorder hears `s` (with the `files` in its
+        folder), stop, and let the load go: (proc, the recorder's folder, its pid, the engine's events
+        up to its end)."""
+        mic = self.recorder(s, speed=4.0, mark=s.words[-1][2] + 0.2)
+        for name, content in files.items():
+            (mic / name).write_text(content)
+        hold = self.hold()
+        proc = self.engine(HARNESS_FIXED="0", HARNESS_MIC=str(mic), HARNESS_HOLD=str(hold), **env)
+        self.read_until(proc, "ready")
+        self.send(proc, {"start": {"language": "ru"}})
+        self.wait_said("harness: load ru", 1)
+        pid = self.recording(mic, 1)
+        self.wait_file(mic / "mic-1.mark", "the speech was never heard", timeout=10.0)
+        self.send(proc, {"stop": {}})
+        return proc, mic, pid, hold
+
+    def test_a_slow_recorder_that_is_handing_over_loses_nothing_at_stop(self):
+        # it holds all the speech in its own memory during the load (nobody reads its pipe) and
+        # hands it over at the stop slowly but steadily: a second of sound every 0.3 s. STOP_STALL
+        # is 1 s here and STOP_LIMIT 2 s, the hand-over takes longer than either: only silence is
+        # bounded, and the limit grows with the backlog (what was recorded and not yet sent)
+        s = Speech()
+        for _ in range(6):
+            s.say("Alpha bravo charlie.", pause=0.7)
+        proc, mic, pid, hold = self.stop_during_a_load(
+            s, {"backlog": "", "tail-pace": json.dumps([32000, 0.3])}, HARNESS_STOP="1", HARNESS_LIMIT="2")
+        handed = int(self.wait_file(mic / "mic-1.handed", "the recorder never finished its hand-over", timeout=10.0))
+        self.assertGreater(handed / RATE * 0.3, 2.5)   # (the hand-over took longer than the limit: 0.3 s a second)
+        self.release(hold)
+        done = self.read_until(proc, "done")[-1]
+        self.assertEqual(done["audio"], round(handed / RATE, 3))   # all of it, none thrown away
+        self.assertEqual(done["text"], " ".join(["Alpha bravo charlie."] * 6))
+
+    def test_a_recorder_that_exits_late_after_its_last_byte_costs_no_words(self):
+        # its last byte is out at once, its exit is 3 s later (its pipe stays open): it is killed
+        # after STOP_STALL (1 s), and what it sent, which is everything, is typed
+        s = Speech().say("Alpha bravo charlie.")
+        proc, mic, pid, hold = self.stop_during_a_load(s, {"slow-exit": "3"}, HARNESS_STOP="1")
+        handed = int(self.wait_file(mic / "mic-1.handed", "the recorder never handed its audio over"))
+        self.wait_gone(pid, "the recorder that did not exit was not killed")
+        self.assertFalse((mic / "mic-1.stopped").exists())   # (it was killed, it did not exit by itself)
+        self.release(hold)
+        done = self.read_until(proc, "done")[-1]
+        self.assertEqual(done["audio"], round(handed / RATE, 3))
+        self.assertEqual(done["text"], "Alpha bravo charlie.")
+
+    def test_a_recorder_that_exits_soon_after_its_last_byte_is_waited_for(self):
+        s = Speech().say("Alpha bravo charlie.")
+        proc, mic, pid, hold = self.stop_during_a_load(s, {"slow-exit": "0.5"}, HARNESS_STOP="1.5")
+        self.wait_file(mic / "mic-1.stopped", "the recorder did not exit by itself")
+        self.release(hold)
+        self.assertEqual(self.read_until(proc, "done")[-1]["text"], "Alpha bravo charlie.")
+
+    def test_a_recorder_that_is_stuck_at_stop_is_killed_and_what_it_sent_is_kept(self):
+        s = Speech().say("Alpha bravo charlie.")
+        proc, mic, pid, hold = self.stop_during_a_load(s, {"hang-on-stop": ""}, HARNESS_STOP="1")
+        self.wait_file(mic / "mic-1.stopping", "the recorder never got Stop")
+        self.wait_gone(pid, "the recorder survived its deadline")
+        self.assertNotIn("harness: loaded ru", self.said())   # (while the model still loads)
+        self.release(hold)
+        self.assertEqual(self.read_until(proc, "done")[-1]["text"], "Alpha bravo charlie.")
+        (mic / "hang-on-stop").unlink()
+        self.send(proc, {"start": {"language": "ru"}})   # (and the next dictation is recorded)
+        self.recording(mic, 2)
+        self.send(proc, {"cancel": {}})
+        self.assertEqual(self.read_until(proc, "cancelled")[-1], {"cancelled": True})
+
+    def test_a_recorder_that_does_not_stop_is_killed_and_the_dictation_fails(self):
+        # it ignores the stop and records on (and sends): words after the stop are not wanted,
+        # and nothing tells where the stop was in what it sent: no text, an error with a reason
+        s = Speech().say("Alpha bravo charlie.", pause=20.0)
+        proc, mic, pid, hold = self.stop_during_a_load(s, {"record-on": ""}, HARNESS_STOP="1", HARNESS_LIMIT="2")
+        events = self.read_until(proc, "error", timeout=8.0)
+        self.assertIn("recorder did not stop", events[-1]["error"])
+        self.assertEqual(events[-1]["reason"], "recorder-timeout")
+        self.wait_gone(pid, "the recorder that does not stop survived its deadline")
+        self.assertNotIn("harness: loaded ru", self.said())
+        (mic / "record-on").unlink()
+        self.send(proc, {"start": {"language": "ru"}})
+        self.recording(mic, 2)
+        self.release(hold)
+        events = self.read_until(proc, "started")
+        self.assertEqual(events, [events[-1]])
+        self.send(proc, {"cancel": {}})
+        self.assertEqual(self.read_until(proc, "cancelled"), [{"cancelled": True}])
+
+    def test_cancel_while_the_model_loads(self):
+        # cancelled at once, while the model still loads: the microphone goes then, nothing of
+        # that dictation comes when the load is over, and the next one is heard
+        first, then = Speech().say("Alpha bravo charlie.", pause=0.5), Speech().say("Delta echo.", pause=0.8)
+        mic = self.recorder(first, then, mark=then.words[-1][2] + 0.2)
+        hold = self.hold()
+        proc = self.engine(HARNESS_FIXED="0", HARNESS_MIC=str(mic), HARNESS_HOLD=str(hold))
+        self.read_until(proc, "ready")
+        self.send(proc, {"start": {"language": "ru"}})
+        self.wait_said("harness: load ru", 1)
+        pid = self.recording(mic, 1)
+        self.send(proc, {"cancel": {}})
+        self.assertEqual(self.read_until(proc, "cancelled", timeout=5.0), [{"cancelled": True}])
+        self.wait_gone(pid, "the microphone still records after the cancel")
+        self.assertFalse((mic / "mic-1.stopped").exists())   # (killed: nothing of it is kept)
+        self.assertNotIn("harness: loaded ru", self.said())
+        self.release(hold)
+        self.wait_said("harness: loaded ru", 1)
+        self.send(proc, {"start": {"language": "ru"}})
+        events = self.read_until(proc, "started")
+        self.assertEqual(events, [events[-1]])   # (nothing of the cancelled one, not even its start)
+        self.wait_file(mic / "mic-2.mark", "the next dictation was never heard", timeout=10.0)
+        self.send(proc, {"stop": {}})
+        self.assertEqual(self.read_until(proc, "done")[-1]["text"], "Delta echo.")
+
+    def test_start_cancel_start_while_the_first_load_is_held(self):
+        # all three come while the first load is held: the first recording goes at the cancel,
+        # before the second starts (never two at once), the second is kept from its start, and the
+        # one load serves it
+        first, then = Speech().say("Alpha bravo charlie.", pause=0.5), Speech().say("Delta echo.", pause=0.8)
+        mic = self.recorder(first, then, mark=then.words[-1][2] + 0.2)
+        hold = self.hold()
+        proc = self.engine(HARNESS_FIXED="0", HARNESS_MIC=str(mic), HARNESS_HOLD=str(hold))
+        self.read_until(proc, "ready")
+        self.send(proc, {"start": {"language": "ru"}})
+        self.wait_said("harness: load ru", 1)
+        pid = self.recording(mic, 1)
+        self.send(proc, {"cancel": {}})
+        self.send(proc, {"start": {"language": "ru"}})
+        self.assertEqual(self.read_until(proc, "cancelled", timeout=5.0), [{"cancelled": True}])
+        self.recording(mic, 2)
+        self.wait_gone(pid, "two recordings at once", timeout=0.1)
+        self.wait_file(mic / "mic-2.mark", "the second dictation was never heard", timeout=10.0)
+        self.assertNotIn("harness: loaded ru", self.said())
+        self.release(hold)
+        self.read_until(proc, "started")
+        self.send(proc, {"stop": {}})
+        events = self.read_until(proc, "done")
+        self.assertEqual(events[-1]["text"], "Delta echo.")
+        self.assertEqual(sum(x == "harness: load ru" for x in self.said()), 1)
+
+    def test_a_new_fixed_language_does_not_use_the_cancelled_auto_fallback(self):
+        mic = self.recorder(Speech().say("Alpha bravo charlie."))
+        hold = self.hold()
+        proc = self.engine(HARNESS_FIXED="0", HARNESS_MIC=str(mic), HARNESS_WAIT=str(hold))
+        self.read_until(proc, "ready")
+        self.send(proc, {"start": {"language": "auto", "languages": ["en", "ru"]}})
+        self.read_until(proc, "started")
+        self.wait_said("harness: waiting for commands", 1)
+        self.recording(mic, 1)
+        self.send(proc, {"cancel": {}})
+        self.assertEqual(self.read_until(proc, "cancelled"), [{"cancelled": True}])
+        self.send(proc, {"start": {"language": "ru"}})
+        self.recording(mic, 2)
+        self.send(proc, {"stop": {}})
+        self.wait_file(mic / "mic-2.stopped", "the second dictation did not stop")
+        self.release(hold)
+        events = self.read_until(proc, "done")
+        self.assertEqual([e["language"] for e in events if "started" in e or "done" in e], ["ru", "ru"])
+
+    def test_a_whisper_server_that_never_answers_ends_the_dictation(self):
+        # bmeet-whisper takes the request and never answers (a load, then a transcription): each
+        # time the dictation ends with an error after its deadline (shortened here), the
+        # microphone goes, and the engine goes on serving; when the server answers, it is heard
+        s = Speech().say("Alpha bravo charlie.", pause=1.0)
+        mic = self.recorder(s, mark=s.words[-1][2] + 0.2)
+        root = Path(tempfile.mkdtemp(prefix="bm-"))   # (short: a socket's path is at most 104 bytes)
+        self.addCleanup(shutil.rmtree, root, True)
+        server = WhisperServer(root / "bmeet/whisper.sock")
+        self.addCleanup(server.close)
+        proc = self.engine(HARNESS_FIXED="0", HARNESS_MIC=str(mic), HARNESS_SERVER="1", BMEET_RUNTIME_ROOT=str(root),
+                           HARNESS_LOAD="1", HARNESS_ANSWER="1")
+        self.read_until(proc, "ready")
+        server.answer = set()   # a load that never comes back
+        self.send(proc, {"start": {"language": "en"}})
+        pid = self.recording(mic, 1)
+        event = self.read_until(proc, "error", timeout=10.0)[-1]
+        self.assertIn("bmeet-whisper did not answer in 1 s", event["error"])
+        self.assertEqual(event["reason"], "whisper-timeout")
+        self.wait_gone(pid, "the microphone still records after the error")
+        server.answer = {"load"}   # then a transcription that never comes back
+        self.send(proc, {"start": {"language": "en"}})
+        pid = self.recording(mic, 2)
+        events = self.read_until(proc, "error", timeout=10.0)
+        self.assertEqual([k for e in events for k in e if k in ("started", "error")], ["started", "error"])
+        self.assertIn("bmeet-whisper did not answer in 1 s", events[-1]["error"])
+        self.assertEqual(events[-1]["reason"], "whisper-timeout")
+        self.wait_gone(pid, "the microphone still records after the error")
+        self.assertEqual(server.asked, ["load", "load", "transcribe"])   # (one try each: no retry of a late one)
+        server.answer = {"load", "transcribe"}
+        self.send(proc, {"start": {"language": "en"}})
+        self.recording(mic, 3)
+        self.read_until(proc, "started")
+        self.wait_file(mic / "mic-3.mark", "the dictation was never heard", timeout=10.0)
+        self.send(proc, {"stop": {}})
+        self.assertEqual(self.read_until(proc, "done", timeout=10.0)[-1]["text"], "Hello there.")
+
+    def test_end_of_stdin_while_the_model_loads_ends_the_engine(self):
+        # the service quits (BMeet.app ends its engine by closing its stdin) while a model loads:
+        # the engine and its recording end now, not when the load is over
+        mic = self.recorder(Speech().say("Alpha bravo charlie.", pause=0.5))
+        hold = self.hold()
+        proc = self.engine(HARNESS_FIXED="0", HARNESS_MIC=str(mic), HARNESS_HOLD=str(hold))
+        self.read_until(proc, "ready")
+        self.send(proc, {"start": {"language": "ru"}})
+        self.wait_said("harness: load ru", 1)
+        pid = self.recording(mic, 1)
+        proc.stdin.close()
+        try:
+            self.assertEqual(proc.wait(5), 0)
+        except subprocess.TimeoutExpired:
+            self.fail("the engine goes on while the model loads, after its stdin has ended")
+        self.wait_gone(pid, "the microphone still records after the engine has ended")
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
     def test_start_stop_cancel(self):

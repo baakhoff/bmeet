@@ -67,6 +67,8 @@
 "Dictation stopped" = "Диктовка остановлена";
 "The speech engine ended (see ~/Library/Logs/BMeet/dictation.log)." = "Распознавание речи завершилось (см. ~/Library/Logs/BMeet/dictation.log).";
 "Dictation failed" = "Диктовка не удалась";
+"Whisper did not answer in time. Try dictating again." = "Whisper не ответил вовремя. Попробуйте продиктовать еще раз.";
+"The microphone recorder did not stop in time. The dictation was discarded." = "Не удалось вовремя остановить запись с микрофона. Диктовка отменена.";
 "Could not start npu-transcribe: %@" = "Не удалось запустить npu-transcribe: %@";
 "Dictation copied" = "Диктовка скопирована";
 "Dictation copied: press ⌘V" = "Диктовка скопирована: нажмите ⌘V";

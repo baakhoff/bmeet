@@ -252,7 +252,16 @@ final class Dictation {
             return
         }
         if let error = ev["error"] as? String {
-            notify(L("Dictation failed"), error)
+            let detail: String
+            switch ev["reason"] as? String {
+            case "whisper-timeout":
+                detail = L("Whisper did not answer in time. Try dictating again.")
+            case "recorder-timeout":
+                detail = L("The microphone recorder did not stop in time. The dictation was discarded.")
+            default:
+                detail = error
+            }
+            notify(L("Dictation failed"), detail)
             finish()
         } else if ev["done"] != nil {
             guard state == .transcribing else { return }   // (nobody waits for this text any more)

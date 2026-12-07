@@ -160,7 +160,8 @@ def _connect(path: Path, timeout: float | None) -> socket.socket:
 
 def whisper(request: dict, samples=None, timeout: float | None = None) -> dict:
     """One request to the Whisper server (started if it is not running): `request` as JSON,
-    then the float32 samples. Raises RuntimeError with the server's error."""
+    then the float32 samples. A timeout bounds the whole exchange once connected. Raises
+    RuntimeError with the server's error."""
     data = b""
     if samples is not None:
         import numpy as np
@@ -180,9 +181,30 @@ def whisper(request: dict, samples=None, timeout: float | None = None) -> dict:
                 if time.monotonic() > deadline:
                     raise RuntimeError(f"bmeet-whisper did not start (see {runtime() / 'whisper.log'})")
     with s:
-        s.settimeout(timeout)
-        s.sendall(json.dumps(request).encode() + b"\n" + data)
-        line = s.makefile("rb").readline()
+        payload = json.dumps(request).encode() + b"\n" + data
+        if timeout is None:
+            s.settimeout(None)
+            s.sendall(payload)
+            line = s.makefile("rb").readline()
+        else:
+            deadline = time.monotonic() + timeout
+
+            def remaining() -> float:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("bmeet-whisper request timed out")
+                return left
+
+            s.settimeout(remaining())
+            s.sendall(payload)
+            line = bytearray()
+            while True:
+                s.settimeout(remaining())
+                part = s.recv(65536)
+                before, newline, _ = part.partition(b"\n")
+                line.extend(before)
+                if newline or not part:
+                    break
     if not line:
         raise RuntimeError("bmeet-whisper closed the connection (see " + str(runtime() / "whisper.log") + ")")
     answer = json.loads(line)

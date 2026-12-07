@@ -26,12 +26,22 @@ It is off until you do. The audio and the voices never leave the computer.
 
   The summary is in the transcript's language: the overview, the decisions, the action items (who,
   what, by when when it was said) and the open questions, nothing that was not said, people named as
-  the transcript names them. Summarising again replaces the section; nothing else in the file
-  changes, byte for byte. The file is written atomically and only if it is still what was read: a
-  speaker pass or a rename that lands meanwhile wins, and the run says so.
-- The model's reply is used as Markdown text and nothing else. Its headings are made level four
-  (`####`), so nothing in it can become a section or a speaker of the transcript; the window,
-  `bmeet-ctl`, *Name speakers…* and the exports ignore the section.
+  the transcript names them. Summarising again replaces only the first `## Summary` section above
+  the first `## Transcript` line (up to the next `## ` heading): BMeet takes it to be its own,
+  whoever wrote it, and writes the new one just above `## Transcript`, with that line's line
+  ending. A `## Summary` heading in the transcript and all the text after it stay in the
+  file and go to the model with the rest of the transcript. Everything outside BMeet's summary
+  stays as it was, byte for byte, including line endings. Without a `## Transcript` heading, a
+  manual run reports an error and an automatic run skips the file; neither changes it. The file is
+  written atomically and only if it is still what was read: a speaker pass or a rename that lands
+  meanwhile wins, and the run says so.
+- The model's reply is used as Markdown text and nothing else. Headings above level four, even
+  bare `#`, `##` or `###` lines, are made level four (`####`), so they cannot end the summary early
+  or become a speaker heading. The window, `bmeet-ctl`, *Name speakers…* and the exports ignore
+  BMeet's summary section. The window still takes a `## Summary` heading in the transcript for a
+  summary in two places: the button says *Summarise Again*, and the plain-text and JSON exports
+  leave out the text under it, up to the next `## ` heading. The Markdown file is not changed by
+  either.
 - **When:** once a transcript is final, on both systems: after the speaker pass, whatever way it
   ended (a failed pass still leaves a transcript), or at once when speakers are off. The meeting
   programs call `bmeet-summarize --auto FILE`, which starts the run detached, so the meeting never

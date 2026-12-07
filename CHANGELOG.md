@@ -7,6 +7,11 @@ All notable changes to BMeet for Linux are documented here: its releases are the
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **Summarising could erase transcript text:** with a `## Summary` heading typed into a transcript, the next summary, the automatic one too, deleted everything from that heading to the next `## ` heading or the end of the file; and a reply with a bare `##` line left part of the old summary behind, to be read as transcript the next time. BMeet now replaces only its own `## Summary` above `## Transcript`, sends the transcript whole and never changes it ([#47](https://github.com/baakhoff/bmeet/issues/47)).
+
 ## [0.10.0] - 2026-12-02
 
 ### Added

@@ -96,9 +96,11 @@ DETAILED_FORMAT = f"""1. The short result: one paragraph of three to five senten
 agreed, what happens next and by when, and what was discussed but not agreed.
 2. The topics: one numbered section per topic ("#### 1. Topic"), in the order they were discussed.
 Use short paragraphs, each starting with a bold lead (the sub-topic, or the local equivalent of
-"Decision:"). Keep numbers, dates and names as said. End each paragraph with a range from the
-transcript's time marks, [mm:ss–mm:ss]. Give both positions when people disagree. Say when
-something is unclear, may have been misheard or was not settled; do not pick a reading.
+"Decision:"). Keep numbers, dates and names as said. End each paragraph with a range using the
+transcript's own time marks: [mm:ss] before one hour and [h:mm:ss] from then on. Join the
+two marks with a dash, keeping each mark's form even if the range crosses the one-hour point.
+Give both positions when people disagree. Say when something is unclear, may have been misheard
+or was not settled; do not pick a reading.
 3. The task register: one checkbox entry for every task, then indented lines for who, by when,
 what to do, and where in the recording. Use "not assigned" and "not set" in the transcript's
 language if nobody took it or no date was said. Do not use a table.
@@ -182,9 +184,31 @@ def config_dir() -> Path:
     return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "bmeet"
 
 
+class NotRegularFile(OSError):
+    pass
+
+
+def open_setting(name: str, *, newline: str | None = None):
+    def regular_only(path, flags):
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise NotRegularFile
+        # A replacement FIFO must not hang the reader between stat and open either.
+        fd = os.open(path, flags | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise NotRegularFile
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    return open(config_dir() / name, encoding="utf-8", newline=newline, opener=regular_only)
+
+
 def setting(name: str, default: str = "") -> str:
     try:
-        return (config_dir() / name).read_text(encoding="utf-8").splitlines()[0].strip() or default
+        with open_setting(name) as f:
+            return f.read().splitlines()[0].strip() or default
     except (OSError, IndexError, UnicodeDecodeError):
         return default
 
@@ -200,16 +224,18 @@ def configured_format() -> str:
 
 
 def custom_format() -> str:
-    path = config_dir() / "summary-format.md"
     try:
-        if not stat.S_ISREG(path.stat().st_mode):
-            raise OSError
-        with path.open(encoding="utf-8", newline="") as f:
+        with open_setting("summary-format.md", newline="") as f:
             text = f.read(MAX_FORMAT_CHARS + 1)
     except FileNotFoundError:
         raise Fail(N_("summary-format.md is missing: set it in {where}"), where=where()) from None
-    except (OSError, UnicodeDecodeError):
-        raise Fail(N_("summary-format.md cannot be read as UTF-8: check it in {where}"), where=where()) from None
+    except NotRegularFile:
+        raise Fail(N_("summary-format.md is not a regular file: check it in {where}"), where=where()) from None
+    except OSError:
+        raise Fail(N_("summary-format.md cannot be read: check the file and its permissions in {where}"),
+                   where=where()) from None
+    except UnicodeDecodeError:
+        raise Fail(N_("summary-format.md is not valid UTF-8: save it as UTF-8 in {where}"), where=where()) from None
     if len(text) > MAX_FORMAT_CHARS:
         raise Fail(N_("summary-format.md must have at most {chars} characters: shorten it in {where}"),
                    chars=MAX_FORMAT_CHARS, where=where())
@@ -222,11 +248,12 @@ def custom_format() -> str:
 
 def configured_name() -> str:
     try:
-        with (config_dir() / "name").open(encoding="utf-8") as f:
+        with open_setting("name") as f:
             line = f.readline()
     except (OSError, UnicodeDecodeError):
         return ""
-    return "".join(c for c in line if unicodedata.category(c) not in {"Cc", "Cf", "Zl", "Zp"}).strip()[:80]
+    return "".join(c for c in line if c in "\u200c\u200d" or
+                   unicodedata.category(c) not in {"Cc", "Cf", "Zl", "Zp"}).strip()[:80]
 
 
 def system_prompt() -> str:
@@ -688,17 +715,17 @@ def read_summary(path: Path, as_json: bool) -> str:
 def tidy(reply: str) -> str:
     """The model's reply as the body of the section: no fences around it, and no heading above
     level four, so nothing in it can become a section or a speaker of the transcript."""
-    body = strip_blank_lines(reply.replace("\r\n", "\n").replace("\r", "\n"))
-    m = re.fullmatch(r"```(?:markdown|md)?[ \t]*\n(.*?)\n```[ \t]*", body, re.S)
+    body = reply.replace("\r\n", "\n").replace("\r", "\n").strip()
+    m = re.fullmatch(r"```(?:markdown|md)?[ \t]*\n(.*?)\n```", body, re.S)
     if m:
-        body = strip_blank_lines(m[1])
+        body = m[1].strip()
     lines = []
     for line in body.splitlines():
         # (any indentation: the window reads the file with each line stripped, so "    ## Transcript"
         # would still start a section there)
         h = re.fullmatch(r"\s*#{1,3}(?:[ \t]+(.*?)\s*#*\s*)?", line)
         lines.append(f"#### {h[1] or ''}".rstrip() if h else line)
-    return "\n".join(lines)
+    return "\n".join(lines).strip()
 
 
 def summary_block(body: str, route: str, model: str, now: float | None = None) -> str:

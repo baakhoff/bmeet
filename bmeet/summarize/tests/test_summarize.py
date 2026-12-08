@@ -413,7 +413,8 @@ class FormatTests(RigCase):
                          .split("\nGive each part")[0])
         detailed = self.format_text("detailed")
         self.assertIn("<!-- bmeet:short -->", detailed)
-        self.assertIn("[mm:ss–mm:ss]", detailed)
+        self.assertIn("[mm:ss]", detailed)
+        self.assertIn("[h:mm:ss]", detailed)
         self.assertNotIn("The transcript is given between", detailed)
         self.assertEqual(self.rig.run("--format-text", "custom").returncode, 2)
         self.assertEqual(self.rig.runs(), [])
@@ -445,7 +446,7 @@ class FormatTests(RigCase):
         path = self.rig.config / "summary-format.md"
         for content, reason in ((None, "is missing"), (b"  \n\t\r\n", "is empty"),
                                 ("д".encode() * 8001, "at most 8000 characters"),
-                                (b"\xff", "cannot be read as UTF-8")):
+                                (b"\xff", "is not valid UTF-8")):
             with self.subTest(reason=reason):
                 if content is not None:
                     path.write_bytes(content)
@@ -457,6 +458,34 @@ class FormatTests(RigCase):
                 self.assertEqual((self.rig.runs(), md.read_bytes()), ([], before))
         path.write_text("д" * 8000, encoding="utf-8")
         self.assertIn("д" * 8000, self.prompt(md))
+
+    def test_custom_format_distinguishes_non_regular_and_unreadable_files(self):
+        self.rig.set("summary-format", "custom")
+        md = self.rig.meeting()
+        before = md.read_bytes()
+        path = self.rig.config / "summary-format.md"
+
+        def refused(reason):
+            p = self.rig.run(str(md), "--route", "claude", timeout=5)
+            self.assertEqual((p.returncode, p.stdout), (1, ""))
+            self.assertEqual(len(p.stderr.splitlines()), 1, p.stderr)
+            self.assertIn(f"summary-format.md {reason}", p.stderr)
+            self.assertEqual((self.rig.runs(), md.read_bytes()), ([], before))
+
+        path.mkdir()
+        with self.subTest(kind="directory"):
+            refused("is not a regular file")
+        path.rmdir()
+        os.mkfifo(path)
+        with self.subTest(kind="fifo"):
+            refused("is not a regular file")
+        path.unlink()
+        # A mode-000 file is still readable when the tests run as root.
+        if os.geteuid() != 0:
+            path.write_text("Write a result.\n")
+            path.chmod(0)
+            with self.subTest(kind="unreadable"):
+                refused("cannot be read:")
 
     def test_name_is_one_clean_bounded_line_and_only_changes_the_prompt(self):
         md = self.rig.meeting(TRANSCRIPT_RU)
@@ -474,12 +503,61 @@ class FormatTests(RigCase):
         self.assertIn("### You", md.read_text())
 
     def test_empty_name_adds_nothing_to_the_selected_format(self):
-        self.rig.set("summary-format", "detailed")
         md = self.rig.meeting()
-        before = self.prompt(md)
-        self.rig.set("name", "  \t\x00\nA second line")
-        self.assertIn(self.format_text("detailed"), before)
-        self.assertEqual(self.prompt(md).encode(), before.encode())
+        custom = "- Write one sentence about the result."
+        (self.rig.config / "summary-format.md").write_text(custom)
+        start = ORIGINAL_SYSTEM_PROMPT.split("\n- the overview:")[0]
+        end = "Give each part" + ORIGINAL_SYSTEM_PROMPT.split("\nGive each part")[1]
+        follow_up = '''The format changes only the arrangement and selection of what to report; the frame's rules still
+apply. Use these two forms only if the format asks for them:
+- A task entry starts at the left margin with "- [ ] " (or "- [x] " if done), followed by the
+  task line. Indent each detail line immediately under the task.
+- Put <!-- bmeet:short --> alone on its own line, with no indentation or extra spaces.
+  Everything after it is the short version, so place it after all other parts.'''
+        for selected, text in (("detailed", self.format_text("detailed")), ("custom", custom)):
+            self.rig.set("summary-format", selected)
+            expected = f"{start}\n{text}\n{end}\n\n{follow_up}"
+            for name in (None, "", "  \t\x00\nA second line"):
+                with self.subTest(selected=selected, name=name):
+                    if name is None:
+                        (self.rig.config / "name").unlink(missing_ok=True)
+                    else:
+                        self.rig.set("name", name)
+                    self.assertEqual(self.prompt(md), expected)
+
+    def test_name_keeps_join_controls_but_drops_other_invisible_characters(self):
+        self.rig.set("name", "A\u200cB\u200dC\u200bD\u200eE\ufeffF\x7fG\u2028H\u2029I\x00J")
+        expected = 'The speaker shown as "You" is "A\u200cB\u200dCDEFGHIJ"'
+        self.assertIn(expected, self.prompt(self.rig.meeting()))
+
+    def test_settings_fifos_use_defaults_without_waiting_for_a_writer(self):
+        md = self.rig.meeting()
+        for name, args, key, value in (
+            ("summary", ("--check", "--json"), "route", "off"),
+            ("summary-format", ("--check", "--json"), "format", "brief"),
+            ("summary-model", ("--check", "--json"), "model", "default"),
+            ("name", (str(md), "--route", "claude"), None, None),
+            ("summary-auto", ("--auto", str(md)), None, None),
+        ):
+            with self.subTest(name=name):
+                if name in ("summary-model", "summary-auto"):
+                    self.rig.set("summary", "claude")
+                path = self.rig.config / name
+                os.mkfifo(path)
+                try:
+                    if name == "summary-auto":
+                        md.write_text(TRANSCRIPT_EN)
+                    p = self.rig.run(*args, timeout=5)
+                    self.assertEqual((p.returncode, p.stderr), (0, ""), p.stderr)
+                    if key:
+                        self.assertEqual(json.loads(p.stdout)[key], value)
+                    elif name == "name":
+                        argv = self.rig.runs()[-1]["argv"]
+                        self.assertEqual(argv[argv.index("--system-prompt") + 1], ORIGINAL_SYSTEM_PROMPT)
+                    else:
+                        self.assertTrue(self.rig.wait_for(lambda: "## Summary" in md.read_text()))
+                finally:
+                    path.unlink()
 
 
 class PrintTests(RigCase):
@@ -506,18 +584,19 @@ class PrintTests(RigCase):
         self.rig.set("summary", "claude")
         body = "#### Result\n\nThe tray holds four parts."
         md = self.saved(body, eol="\r\n")
-        md.write_bytes(md.read_bytes().replace(b"- **Speakers:**", b"- **Duration:** 00:03\r\n- ignore\r\n- **Speakers:**"))
+        md.write_bytes(md.read_bytes().replace(b"- **Speakers:**", b"- **Duration:** 0m 9s\r\n- ignore\r\n"
+                                                               b"- **Word Count:** 19\r\n- **Speakers:**"))
         with md.open("ab") as f:
             f.write(b"\r\n## Summary\r\nA heading in the transcript.\r\n")
         before = md.read_bytes()
         value = self.read_json(md)
         self.assertEqual(value, {
-            "title": "Weekly sync", "info": {"Date": "2026-11-30 10:00", "Duration": "00:03",
-                                              "Speakers": "Person 1, Person 2"},
+            "title": "Weekly sync", "info": {"Date": "2026-11-30 10:00", "Duration": "0m 9s",
+                                              "Word Count": "19", "Speakers": "Person 1, Person 2"},
             "made": self.MADE, "summary": body.replace("\n", "\r\n"), "short": None, "tasks": [],
             "transcript": self.SPEECH.strip("\n").replace("\n", "\r\n") + "\r\n\r\n## Summary\r\nA heading in the transcript.",
         })
-        self.assertEqual(list(value["info"]), ["Date", "Duration", "Speakers"])
+        self.assertEqual(list(value["info"]), ["Date", "Duration", "Word Count", "Speakers"])
         p = self.rig.run("--print", str(md))
         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, body + "\n", ""))
         self.assertEqual((self.rig.runs(), md.read_bytes()), ([], before))
@@ -567,6 +646,16 @@ class ClaudeRouteTests(RigCase):
         super().setUp()
         self.rig.standin("claude", CLAUDE_STANDIN)
         self.rig.set("summary", "claude")
+
+    def test_reply_edges_are_trimmed_without_touching_internal_task_details(self):
+        body = "The slots need labels.\n\n- [ ] Label the slots\n    Who: Person 2\n\n<!-- bmeet:short -->\n\nLabel them."
+        for reply in (f"    {body}  ", f"```markdown\n    {body}  \n```"):
+            with self.subTest(fenced=reply.startswith("```")):
+                self.rig.mode(result=reply)
+                md = self.rig.meeting()
+                p = self.rig.run(str(md))
+                self.assertEqual((p.returncode, p.stderr), (0, ""), p.stderr)
+                self.assertIn(f"\n\n{body}\n\n## Transcript\n".encode(), md.read_bytes())
 
     def test_summary_is_written_and_the_run_is_isolated(self):
         md = self.rig.meeting()
@@ -1233,6 +1322,20 @@ os.execv(argv[0], argv)
         self.assertEqual({call.args[0][0] for call in popen.call_args_list}, {str(self.rig.bin / "claude")})
         self.assertNotIn("## Summary", md.read_text())
         self.assertTrue(md.read_text().endswith("changed meanwhile\n"))
+
+    def test_failed_model_does_not_start_hooks(self):
+        md = self.rig.meeting()
+        before = md.read_bytes()
+        for name in ("notes", "slack"):
+            self.hook(name)
+        self.rig.mode(is_error=True, result="Not logged in · Please run /login")
+        tool = load_tool()
+        with patch.dict(os.environ, self.rig.env, clear=True), patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
+            with self.assertRaisesRegex(tool.Fail, "not signed in"):
+                tool.summarize(md, "claude", "")
+        self.assertTrue(any("-p" in run["argv"] for run in self.rig.runs()))
+        self.assertEqual({Path(call.args[0][0]).name for call in popen.call_args_list}, {"claude"})
+        self.assertEqual(md.read_bytes(), before)
 
     def test_overrides_are_ignored_when_either_test_folder_is_not_set(self):
         tool = load_tool()

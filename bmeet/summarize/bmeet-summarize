@@ -12,6 +12,8 @@
         Is the route ready? One JSON object (--json), else a few lines. Nothing is sent unless
         --test, which sends one tiny made-up prompt and says whether an answer came. --localized:
         "detail" in the interface language (the Settings window asks for that).
+  bmeet-summarize --print FILE.md [--json]       Read an existing summary without sending anything.
+  bmeet-summarize --format-text brief|detailed   Print the format text alone.
   bmeet-summarize --set-key anthropic|openai      the API key from stdin (never from the command line)
   bmeet-summarize --remove-key anthropic|openai
 
@@ -593,12 +595,16 @@ def probe_login(route: str, program: str) -> tuple[bool, str | None]:
 
 # --------------------------------------------------------------------------- the file
 
+MARKDOWN_LINE = re.compile(r"([^\r\n]*)(?:\r\n?|\n|$)")
+MEETING_INFO = "## Meeting Info"
+
+
 def split_blocks(text: str) -> tuple[int, int, int]:
     """(start, end, transcript) as offsets into `text`: the existing `## Summary` section is
     text[start:end] (start == end: none), and `## Transcript` begins at `transcript`. Only look
     for a summary above the transcript, and only at the start of a Markdown line."""
     start = end = -1
-    for line in re.finditer(r"([^\r\n]*)(?:\r\n?|\n|$)", text):
+    for line in MARKDOWN_LINE.finditer(text):
         bare, pos = line[1], line.start()
         if bare == TRANSCRIPT:
             if start < 0:
@@ -611,20 +617,88 @@ def split_blocks(text: str) -> tuple[int, int, int]:
     return 0, 0, -1
 
 
+def strip_blank_lines(text: str) -> str:
+    """Remove section padding, not indentation, trailing spaces or internal line endings."""
+    start = end = 0
+    for line in MARKDOWN_LINE.finditer(text):
+        if line[1].strip(" \t"):
+            if not end:
+                start = line.start()
+            end = line.end(1)
+    return text[start:end]
+
+
+def meeting_info(header: str) -> dict[str, str]:
+    info = {}
+    in_info = False
+    for line in MARKDOWN_LINE.finditer(header):
+        bare = line[1]
+        if bare == MEETING_INFO:
+            in_info = True
+        elif in_info:
+            if bare.startswith("## ") or bare == "##":
+                break
+            if field := re.fullmatch(r"- \*\*([^:]+):\*\* (.*)", bare):
+                info[field[1]] = field[2]
+    return info
+
+
+def follow_up_parts(body: str) -> tuple[str | None, list[dict]]:
+    """Recognise the two forms line by line, without interpreting Markdown."""
+    tasks = []
+    details = None
+    for line in MARKDOWN_LINE.finditer(body):
+        bare = line[1]
+        if bare == SHORT_MARKER:
+            return strip_blank_lines(body[line.end():]), tasks
+        if bare.startswith(("- [ ] ", "- [x] ")):
+            details = []
+            tasks.append({"line": bare[6:], "details": details})
+        elif details is not None and bare.startswith((" ", "\t")) and bare.strip(" \t"):
+            details.append(bare.lstrip(" \t"))
+        else:
+            details = None
+    return None, tasks
+
+
+def read_summary(path: Path, as_json: bool) -> str:
+    _, text = read_transcript(path)
+    start, end, transcript = split_blocks(text)
+    if start == end:
+        raise Fail(N_("the file has no summary"))
+    body = strip_blank_lines(text[start + len(SECTION):end])
+    made = ""
+    first = MARKDOWN_LINE.match(body)
+    if first and (attribution := re.fullmatch(r"\*(Summarised by .+)\*", first[1])):
+        made = attribution[1]
+        body = strip_blank_lines(body[first.end():])
+    if not body.strip():
+        raise Fail(N_("the file has no summary"))
+    if not as_json:
+        return body
+    header = text[:start]
+    first = MARKDOWN_LINE.match(header)[1]
+    title = first[2:] if first.startswith("# ") else ""
+    short, tasks = follow_up_parts(body)
+    return json.dumps({"title": title, "info": meeting_info(header), "made": made, "summary": body,
+                       "short": short, "tasks": tasks,
+                       "transcript": strip_blank_lines(text[transcript + len(TRANSCRIPT):])}, ensure_ascii=False)
+
+
 def tidy(reply: str) -> str:
     """The model's reply as the body of the section: no fences around it, and no heading above
     level four, so nothing in it can become a section or a speaker of the transcript."""
-    body = reply.strip()
-    m = re.fullmatch(r"```(?:markdown|md)?[ \t]*\n(.*?)\n```", body, re.S)
+    body = strip_blank_lines(reply.replace("\r\n", "\n").replace("\r", "\n"))
+    m = re.fullmatch(r"```(?:markdown|md)?[ \t]*\n(.*?)\n```[ \t]*", body, re.S)
     if m:
-        body = m[1].strip()
+        body = strip_blank_lines(m[1])
     lines = []
     for line in body.splitlines():
         # (any indentation: the window reads the file with each line stripped, so "    ## Transcript"
         # would still start a section there)
         h = re.fullmatch(r"\s*#{1,3}(?:[ \t]+(.*?)\s*#*\s*)?", line)
         lines.append(f"#### {h[1] or ''}".rstrip() if h else line)
-    return "\n".join(lines).strip()
+    return "\n".join(lines)
 
 
 def summary_block(body: str, route: str, model: str, now: float | None = None) -> str:
@@ -685,7 +759,7 @@ def summarize(path: Path, route: str, model: str) -> str:
              "\n</transcript>"
     reply = ask(route, model, system_prompt(), prompt)
     body = tidy(reply)
-    if not body:
+    if not body.strip():
         raise Fail(N_("{route} answered with nothing"), route=LABELS[route])
     start, end, transcript = split_blocks(text)
     rest = text[:start] + text[end:]
@@ -788,6 +862,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--auto", action="store_true")
     ap.add_argument("--auto-run", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--print", action="store_true", dest="print_summary", help="Read the summary in FILE without sending anything.")
     ap.add_argument("--format-text", choices=BUILTIN_FORMATS, help="Print a built-in format without sending anything.")
     ap.add_argument("--test", action="store_true")
     ap.add_argument("--json", action="store_true")
@@ -799,6 +874,11 @@ def main(argv: list[str]) -> int:
     try:
         if args.format_text:
             print(BUILTIN_FORMATS[args.format_text])
+            return 0
+        if args.print_summary:
+            if not args.file:
+                ap.error("--print needs a file")
+            print(read_summary(Path(args.file), args.json))
             return 0
         if args.set_key:
             store_key(args.set_key, sys.stdin.readline())

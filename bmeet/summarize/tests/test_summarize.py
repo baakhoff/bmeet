@@ -479,6 +479,86 @@ class FormatTests(RigCase):
         self.assertEqual(self.prompt(md).encode(), before.encode())
 
 
+class PrintTests(RigCase):
+    MADE = "Summarised by Anthropic API on 2026-11-30 10:20."
+    HEADER, _, SPEECH = TRANSCRIPT_EN.partition("## Transcript")
+
+    def saved(self, body: str, *, made: str = MADE, eol: str = "\n") -> Path:
+        text = self.HEADER + "## Summary\n\n" + (f"*{made}*\n\n" if made else "")
+        return self.rig.meeting((text + body + "\n\n## Transcript" + self.SPEECH).replace("\n", eol))
+
+    def read_json(self, md: Path) -> dict:
+        p = self.rig.run("--print", str(md), "--json")
+        self.assertEqual((p.returncode, p.stderr), (0, ""), p.stderr)
+        return json.loads(p.stdout)
+
+    def test_plain_print_reads_only_the_summary_without_a_route(self):
+        body = "#### Result\n\nThe tray holds four parts.  \nNext: label the slots."
+        md = self.saved(body)
+        p = self.rig.run("--print", str(md))
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, body + "\n", ""), p.stderr)
+
+    def test_json_print_has_the_whole_contract_and_starts_no_model(self):
+        self.rig.standin("claude", CLAUDE_STANDIN)
+        self.rig.set("summary", "claude")
+        body = "#### Result\n\nThe tray holds four parts."
+        md = self.saved(body, eol="\r\n")
+        md.write_bytes(md.read_bytes().replace(b"- **Speakers:**", b"- **Duration:** 00:03\r\n- ignore\r\n- **Speakers:**"))
+        with md.open("ab") as f:
+            f.write(b"\r\n## Summary\r\nA heading in the transcript.\r\n")
+        before = md.read_bytes()
+        value = self.read_json(md)
+        self.assertEqual(value, {
+            "title": "Weekly sync", "info": {"Date": "2026-11-30 10:00", "Duration": "00:03",
+                                              "Speakers": "Person 1, Person 2"},
+            "made": self.MADE, "summary": body.replace("\n", "\r\n"), "short": None, "tasks": [],
+            "transcript": self.SPEECH.strip("\n").replace("\n", "\r\n") + "\r\n\r\n## Summary\r\nA heading in the transcript.",
+        })
+        self.assertEqual(list(value["info"]), ["Date", "Duration", "Speakers"])
+        p = self.rig.run("--print", str(md))
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, body + "\n", ""))
+        self.assertEqual((self.rig.runs(), md.read_bytes()), ([], before))
+
+    def test_no_summary_is_one_error_line_in_either_mode(self):
+        md = self.rig.meeting(TRANSCRIPT_EN + "\n## Summary\n\nOnly in the transcript.\n")
+        for flags in ((), ("--json",)):
+            with self.subTest(flags=flags):
+                p = self.rig.run("--print", str(md), *flags)
+                self.assertEqual((p.returncode, p.stdout), (1, ""))
+                self.assertEqual(len(p.stderr.splitlines()), 1, p.stderr)
+                self.assertIn("no summary", p.stderr)
+
+    def test_tasks_are_left_margin_entries_before_the_exact_short_marker(self):
+        pre = ("#### Tasks\n\n- [ ] Mark the slots\n  Who: Person 2\n\tWhen: Friday\n\n"
+               "- [x] Count the parts\n- [X] Not a task\n - [ ] Not at the left margin\n"
+               " <!-- bmeet:short -->\n<!-- bmeet:short --> \n- [ ] Stack the trays\n")
+        short = "#### Short version\n\nReady for labeling.\n- [ ] Mark the slots."
+        body = pre + "<!-- bmeet:short -->\n\n" + short
+        data = self.read_json(self.saved(body, made="", eol="\r"))
+        self.assertEqual(data["summary"], body.replace("\n", "\r"))
+        self.assertEqual(data["made"], "")
+        self.assertEqual(data["short"], short.replace("\n", "\r"))
+        self.assertEqual(data["tasks"], [
+            {"line": "Mark the slots", "details": ["Who: Person 2", "When: Friday"]},
+            {"line": "Count the parts", "details": []},
+            {"line": "Stack the trays", "details": []},
+        ])
+
+    def test_written_markdown_keeps_the_marker_and_task_indent(self):
+        body = ("#### Tasks\n\n- [ ] Sort the pieces\n    Who: Person 1\n\tWhen: Friday\n\n"
+                "<!-- bmeet:short -->\n\nSort the pieces by Friday.")
+        self.rig.standin("claude", CLAUDE_STANDIN, result=f"```markdown\n{body}\n```")
+        md = self.rig.meeting()
+        p = self.rig.run(str(md), "--route", "claude")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(body.encode(), md.read_bytes())
+        data = self.read_json(md)
+        self.assertEqual(data["summary"], body)
+        self.assertEqual(data["short"], "Sort the pieces by Friday.")
+        self.assertEqual(data["tasks"], [{"line": "Sort the pieces", "details": ["Who: Person 1", "When: Friday"]}])
+        self.assertEqual(len(self.rig.runs()), 1)
+
+
 class ClaudeRouteTests(RigCase):
     def setUp(self):
         super().setUp()

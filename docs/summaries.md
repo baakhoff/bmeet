@@ -5,9 +5,10 @@ the Claude Code you installed and signed in to), your **ChatGPT subscription** (
 an **Anthropic or OpenAI API key**. It goes into the meeting's own Markdown file, above the
 transcript.
 
-**This is the one feature that sends something off your computer.** It sends the transcript's
-text, to Anthropic or OpenAI, depending on how you connect, and only while you have turned it on.
-It is off until you do. The audio and the voices never leave the computer.
+**Meeting summaries send text off your computer.** When you turn them on, the transcript's text,
+the format instructions and the name you set (if any) go to Anthropic or OpenAI, depending on how
+you connect. Summaries are off until you turn them on. The audio and the voices never leave the
+computer.
 
 ## What it does
 
@@ -24,17 +25,15 @@ It is off until you do. The audio and the voices never leave the computer.
   …
   ```
 
-  The summary is in the transcript's language: the overview, the decisions, the action items (who,
-  what, by when when it was said) and the open questions, nothing that was not said, people named as
-  the transcript names them. Summarising again replaces only the first `## Summary` section above
-  the first `## Transcript` line (up to the next `## ` heading): BMeet takes it to be its own,
-  whoever wrote it, and writes the new one just above `## Transcript`, with that line's line
-  ending. A `## Summary` heading in the transcript and all the text after it stay in the
-  file and go to the model with the rest of the transcript. Everything outside BMeet's summary
-  stays as it was, byte for byte, including line endings. Without a `## Transcript` heading, a
-  manual run reports an error and an automatic run skips the file; neither changes it. The file is
-  written atomically and only if it is still what was read: a speaker pass or a rename that lands
-  meanwhile wins, and the run says so.
+  The summary is in the transcript's language and uses only what was said. Summarising again
+  replaces only the first `## Summary` section above the first `## Transcript` line (up to the
+  next `## ` heading): BMeet takes it to be its own, whoever wrote it, and writes the new one just
+  above `## Transcript`, with that line's line ending. A `## Summary` heading in the transcript
+  and all the text after it stay in the file and go to the model with the rest of the transcript.
+  Everything outside BMeet's summary stays as it was, byte for byte, including line endings.
+  Without a `## Transcript` heading, a manual run reports an error and an automatic run skips the
+  file; neither changes it. The file is written atomically and only if it is still what was read:
+  a speaker pass or a rename that lands meanwhile wins, and the run says so.
 - The model's reply is used as Markdown text and nothing else. Headings above level four, even
   bare `#`, `##` or `###` lines, are made level four (`####`), so they cannot end the summary early
   or become a speaker heading. The window, `bmeet-ctl`, *Name speakers…* and the exports ignore
@@ -50,6 +49,46 @@ It is off until you do. The audio and the voices never leave the computer.
   reason, while summaries are off, a speaker pass runs or a summary is being made), and
   `bmeet-ctl summarize ID|FILE`. After *Name speakers…* the summary still has the old names: the
   window says so, and *Summarise Again* updates it. A meeting renamed in the window keeps its new title through both: the title line is not part of what a summary changes.
+- After either kind of run saves a summary, `bmeet-summarize` starts `bmeet-notes` and `bmeet-slack`
+  with `--auto FILE.md` if those tools are present in BMeet's program files. Each checks its own
+  settings. Missing tools are skipped, and the summary never waits for them. A launch error is
+  reported on stderr without undoing the saved summary.
+
+## Choose a format
+
+Write the format you want on the first line of `~/.config/bmeet/summary-format`, on either system:
+
+- `brief` (the default): overview, decisions, action items and open questions.
+- `detailed`: a short result, numbered topics with time ranges, a task register, open questions
+  and limits, and a short version for a chat. It asks the model to say what was not agreed, keep
+  both sides of disagreements and leave private remarks out.
+- `custom`: your own list of parts in `~/.config/bmeet/summary-format.md`. BMeet reads the whole
+  file as UTF-8, up to 8,000 characters. If it is missing, blank, too long or unreadable, BMeet
+  tells you where to fix it and sends nothing. It does not switch to another format.
+
+To start a format of your own, print a built-in one with `bmeet-summarize --format-text detailed`
+(or `brief`), save that text as `summary-format.md`, edit it, and set `summary-format` to `custom`.
+The format tells the model which parts to write and in what order. BMeet still tells it to use
+the transcript's language and treat the transcript as data, not instructions.
+
+Ask for either of these forms if you want it; you can also leave both out:
+
+- **Tasks:** put `- [ ] ` (or `- [x] ` for done) at the left margin, followed by the task. Indent
+  any details immediately below it. For example:
+
+  ```markdown
+  - [ ] Label the tray slots
+      Who: Person 2
+      When: Before the next count
+  ```
+
+- **Short version:** put `<!-- bmeet:short -->` alone on a line, without indentation or extra
+  spaces, after all other parts. Everything under it is the short version. Checkboxes there do
+  not go into the task register.
+
+To have the summary name you instead of calling you “You”, put your name on the first line of
+`~/.config/bmeet/name`. BMeet removes control characters and uses at most 80 characters. If the
+name is empty, nothing changes. It goes into the prompt, not the transcript.
 
 ## Set it up
 
@@ -77,6 +116,9 @@ Files in `~/.config/bmeet/`, one value on the first line, a missing file meaning
 | `summary` | `off`, `claude`, `codex`, `anthropic`, `openai` | `off` |
 | `summary-model` | a model name, or empty for the route's default | empty |
 | `summary-auto` | `on` / `off`: summarise each meeting by itself once its transcript is final | `on` |
+| `summary-format` | `brief`, `detailed`, `custom` | `brief` |
+| `summary-format.md` | the whole file, not just the first line; used with `custom` | absent |
+| `name` | your name for “You” in the summary | empty |
 
 **Keys are never in these files.** macOS: the login Keychain, a generic password with the service
 `com.bmeet.bmeet.summary` and the account `anthropic` or `openai`. Linux: a file only you can read,
@@ -91,6 +133,8 @@ Commands:
 |---|---|
 | `bmeet-summarize FILE.md [--route R] [--model M]` | writes the summary into FILE and exits 0; otherwise non-zero with one plain line on stderr (not installed, not signed in, no key, limit reached, no network, declined, the file changed meanwhile) |
 | `bmeet-summarize --auto FILE.md` | what the meeting programs call: nothing (exit 0) unless `summary` is not `off` and `summary-auto` is `on`; the run is detached |
+| `bmeet-summarize --print FILE.md [--json]` | reads a saved summary, even with summaries off; sends nothing |
+| `bmeet-summarize --format-text brief\|detailed` | prints just the built-in format text and exits 0; sends nothing |
 | `bmeet-summarize --check [--route R] [--test] [--json] [--localized]` | the check below; nothing is sent unless `--test`; `--localized`: `detail` in the interface language (the Settings page asks for that) |
 | `bmeet-summarize --set-key anthropic\|openai` / `--remove-key …` | the key from stdin / remove it |
 | `bmeet-ctl summarize ID\|FILE [--route R] [--model M]` | the same for a meeting's id, with BMeet's Python |
@@ -100,13 +144,37 @@ Commands:
 
 ```json
 {"route": "claude", "ready": true, "program": "/opt/homebrew/bin/claude", "signed_in": true,
- "account": "anna@example.com (max)", "key": null, "model": "default", "detail": "Ready"}
+ "account": "account@example.invalid (max)", "key": null, "model": "default", "format": "brief",
+ "detail": "Ready"}
 ```
 
 `program`, `signed_in` and `account` are for `claude` and `codex` (`null` otherwise), `key` for the
 API routes (`null` otherwise); `model` is the one in `summary-model`, else the route's default
 (`claude-opus-5-5` for Anthropic, `gpt-6.2-astra` for OpenAI, `default` for the two programs, which
-choose their own). With `--test`, `ready` says whether an answer came and `detail` how it went.
+choose their own). `format` is the selected summary format, even when the route is off. With
+`--test`, `ready` says whether an answer came and `detail` how it went.
+
+`--print` prints the saved summary's Markdown body, without its “Summarised by …” line. A file
+without a summary gives one line on stderr and exits 1, with or without `--json`. With `--json`,
+stdout is one object:
+
+```json
+{
+  "title": "Tray layout",
+  "info": {"Date": "2026-11-30 10:00", "Duration": "00:04:00"},
+  "made": "Summarised by Claude (Claude Code) on 2026-11-30 10:20.",
+  "summary": "#### Result\n\nThe tray slots need labels.\n\n- [ ] Label the slots\n    Who: Person 2\n\n<!-- bmeet:short -->\n\nLabel the slots before the next count.",
+  "short": "Label the slots before the next count.",
+  "tasks": [{"line": "Label the slots", "details": ["Who: Person 2"]}],
+  "transcript": "### Person 2\n\nI'll label the slots before the next count."
+}
+```
+
+`info` takes the `- **Key:** value` lines in `## Meeting Info` in file order. `made` has no
+asterisks and is empty if that line is absent. `summary` keeps the whole Markdown body, including
+the marker and anything after it; `transcript` is the text under `## Transcript`. `short` is
+`null` without the marker. `tasks` only takes entries before it, in file order; each has a `line`
+without the checkbox and `details` without their indents, or an empty list if there are none.
 
 ## How each route runs
 
@@ -183,7 +251,7 @@ as it can read any item made that way. Test runs use a stand-in program for `sec
 
 ## Data and dependencies
 
-- Owns: the three files above, the key (Keychain or `~/.local/share/bmeet/keys`), and the
+- Owns: the settings files above, the key (Keychain or `~/.local/share/bmeet/keys`), and the
   `## Summary` sections it writes. Nothing else is kept: no log of what was sent.
 - Depends on: BMeet's Python environment (`~/.local/share/bmeet/venv`, with the pinned SDKs), and for
   the programs' routes `claude` or `codex`, signed in.

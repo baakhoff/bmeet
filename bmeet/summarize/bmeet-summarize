@@ -776,9 +776,11 @@ def summarize(path: Path, route: str, model: str) -> str:
 # --------------------------------------------------------------------------- notifications, auto
 
 def start_detached(argv: list[str], unit: str) -> None:
-    if not MAC and not os.environ.get("BMEET_SUMMARY_NO_SYSTEMD") and shutil.which("systemd-run"):
-        # What the calling unit leaves running is ended with it, even in a new session.
-        argv = ["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", "-p", "Nice=10", *argv]
+    if not MAC and not os.environ.get("BMEET_SUMMARY_NO_SYSTEMD"):
+        if launcher := shutil.which("systemd-run"):
+            # What the calling unit leaves running is ended with it, even in a new session.
+            # Run the launcher we found; searching PATH again could hide its failure to exec.
+            argv = [launcher, "--user", "--quiet", "--collect", f"--unit={unit}", "-p", "Nice=10", *argv]
     subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True, close_fds=True)
 

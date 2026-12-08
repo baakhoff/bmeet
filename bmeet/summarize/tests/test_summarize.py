@@ -1206,6 +1206,13 @@ os.execv(argv[0], argv)
         md = self.rig.meeting()
         self.hook("notes")
         self.systemd("#!/no-such-interpreter-for-bmeet-tests\n")
+        # exec with a bare name can skip the broken launcher and try the next one in PATH.
+        fallback = self.rig.root / "fallback"
+        fallback.mkdir()
+        launcher = fallback / "systemd-run"
+        launcher.write_text("#!/bin/sh\nexit 0\n")
+        launcher.chmod(0o755)
+        self.rig.env["PATH"] = os.pathsep.join(map(str, (self.rig.bin, fallback)))
         p = self.rig.run(str(md))
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn(SUMMARY_REPLY, md.read_text())

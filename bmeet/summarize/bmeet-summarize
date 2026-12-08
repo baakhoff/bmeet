@@ -28,7 +28,7 @@ empty folder. The model's reply is used as Markdown text and nothing else.
 
 The check --json answer:
   {"route": R, "ready": bool, "program": path|null, "signed_in": bool|null, "account": str|null,
-   "key": bool|null, "model": str, "detail": str}
+   "key": bool|null, "model": str, "format": str, "detail": str}
 """
 from __future__ import annotations
 
@@ -523,7 +523,7 @@ def ask(route: str, model: str, system: str, prompt: str) -> str:
 
 def check(route: str, model: str, test: bool) -> dict:
     result = {"route": route, "ready": False, "program": None, "signed_in": None, "account": None, "key": None,
-              "model": model or DEFAULT_MODELS.get(route, ""), "detail": ""}
+              "model": model or DEFAULT_MODELS.get(route, ""), "format": configured_format(), "detail": ""}
     if route == "off":
         result["detail"] = say(N_("Summaries are off"))
         return result

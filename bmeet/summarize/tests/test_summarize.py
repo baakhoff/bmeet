@@ -1250,7 +1250,17 @@ os.execv(argv[0], argv)
 
 
 class CheckTests(RigCase):
-    KEYS = {"route", "ready", "program", "signed_in", "account", "key", "model", "detail"}
+    KEYS = {"route", "ready", "program", "signed_in", "account", "key", "model", "format", "detail"}
+
+    def test_json_reports_the_configured_format_even_when_summaries_are_off(self):
+        for value, expected in ((None, "brief"), ("detailed\ncustom", "detailed"),
+                                ("custom", "custom"), ("not-a-format", "brief")):
+            with self.subTest(value=value):
+                if value is not None:
+                    self.rig.set("summary-format", value)
+                result = self.rig.check()
+                self.assertEqual((result.get("format"), result["route"], result["ready"]), (expected, "off", False))
+                self.assertEqual(set(result), self.KEYS)
 
     def test_off(self):
         r = self.rig.check()

@@ -60,8 +60,9 @@ Write the format you want on the first line of `~/.config/bmeet/summary-format`,
 
 - `brief` (the default): overview, decisions, action items and open questions.
 - `detailed`: a short result, numbered topics with time ranges, a task register, open questions
-  and limits, and a short version for a chat. It asks the model to say what was not agreed, keep
-  both sides of disagreements and leave private remarks out.
+  and limits, and a short version for a chat. Time ranges use the transcript's own marks:
+  `[mm:ss]` before one hour and `[h:mm:ss]` from one hour on. The format asks the model to say
+  what was not agreed, keep both sides of disagreements and leave private remarks out.
 - `custom`: your own list of parts in `~/.config/bmeet/summary-format.md`. BMeet reads the whole
   file as UTF-8, up to 8,000 characters. If it is missing, blank, too long or unreadable, BMeet
   tells you where to fix it and sends nothing. It does not switch to another format.
@@ -87,8 +88,10 @@ Ask for either of these forms if you want it; you can also leave both out:
   not go into the task register.
 
 To have the summary name you instead of calling you “You”, put your name on the first line of
-`~/.config/bmeet/name`. BMeet removes control characters and uses at most 80 characters. If the
-name is empty, nothing changes. It goes into the prompt, not the transcript.
+`~/.config/bmeet/name`. BMeet drops Unicode control and format characters and line and paragraph
+separators, but keeps the zero-width non-joiner (U+200C) and joiner (U+200D). It trims surrounding
+whitespace and keeps at most 80 characters. If the name is empty, nothing changes. It goes into
+the prompt, not the transcript.
 
 ## Set it up
 
@@ -161,12 +164,14 @@ stdout is one object:
 ```json
 {
   "title": "Tray layout",
-  "info": {"Date": "2026-11-30 10:00", "Duration": "00:04:00"},
+  "info": {"Date": "2026-11-30 10:00", "Duration": "4m 0s", "Word Count": "16",
+           "Speakers": "Person 1, Person 2", "Language": "en",
+           "Transcribed": "whisper-small-int8-ov on CPU in 00:00:08; voices told apart on CPU"},
   "made": "Summarised by Claude (Claude Code) on 2026-11-30 10:20.",
   "summary": "#### Result\n\nThe tray slots need labels.\n\n- [ ] Label the slots\n    Who: Person 2\n\n<!-- bmeet:short -->\n\nLabel the slots before the next count.",
   "short": "Label the slots before the next count.",
   "tasks": [{"line": "Label the slots", "details": ["Who: Person 2"]}],
-  "transcript": "### Person 2\n\nI'll label the slots before the next count."
+  "transcript": "### Person 1\n\n*[00:10]* The slots need labels.\n\n### Person 2\n\n*[01:20]* I'll label the slots before the next count.\n\n*[03:55]* That's it for today."
 }
 ```
 

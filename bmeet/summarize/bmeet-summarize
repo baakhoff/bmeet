@@ -174,7 +174,7 @@ def scrub(text: str) -> str:
 
 def testing() -> bool:
     """A test's own folders, as the check modes of BMeet.app require. Only then do the test-only
-    switches below (BMEET_SUMMARY_PATH, BMEET_SUMMARY_API_BASE, BMEET_SECURITY) work."""
+    overrides for the model programs, API, Keychain and after-summary tools work."""
     return bool(os.environ.get("BMEET_RUNTIME_ROOT")) and bool(os.environ.get("XDG_CONFIG_HOME"))
 
 
@@ -769,10 +769,35 @@ def summarize(path: Path, route: str, model: str) -> str:
     block = summary_block(body, route, model or DEFAULT_MODELS[route]).replace("\n", eol)
     new_text = rest[:at] + block + rest[at:]
     write_summary(path, raw, new_text)
+    after_summary(path)
     return f"{LABELS[route]} {model or DEFAULT_MODELS[route]}"
 
 
 # --------------------------------------------------------------------------- notifications, auto
+
+def start_detached(argv: list[str], unit: str) -> None:
+    if not MAC and not os.environ.get("BMEET_SUMMARY_NO_SYSTEMD") and shutil.which("systemd-run"):
+        # What the calling unit leaves running is ended with it, even in a new session.
+        argv = ["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", "-p", "Nice=10", *argv]
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True, close_fds=True)
+
+
+def after_summary(path: Path) -> None:
+    """Let each installed follow-up tool decide whether it has work, without waiting for it."""
+    for name in ("notes", "slack"):
+        program = f"bmeet-{name}"
+        override = os.environ.get(f"BMEET_{name.upper()}") if testing() else None
+        script = Path(override) if override else ROOT / "bmeet" / name / program
+        try:
+            if script.is_file():
+                # A user can ask for another summary while an earlier follow-up is still running.
+                start_detached([sys.executable, "-I", str(script.absolute()), "--auto", str(path.absolute())],
+                               f"{program}-{os.getpid()}")
+        except OSError as exc:
+            why = " ".join((exc.strerror or str(exc)).splitlines())
+            print(f"{PROG}: " + say(N_("could not start {program}: {why}"), program=program, why=why), file=sys.stderr)
+
 
 def notify(title: str, body: str) -> None:
     """One notification: BMeet.app's on a Mac (bmeetmac), notify-send on Linux. Tests:
@@ -797,14 +822,9 @@ def auto(path: Path) -> int:
     if route == "off" or not auto_on():
         return 0
     argv = [sys.executable, "-I", str(Path(__file__).resolve()), "--auto-run", str(path)]
+    unit = "bmeet-summary-" + re.sub(r"[^A-Za-z0-9_-]", "_", path.stem)[:60]
     try:
-        if not MAC and not os.environ.get("BMEET_SUMMARY_NO_SYSTEMD") and shutil.which("systemd-run"):
-            # (the speaker pass's unit calls this from its ExecStopPost: what that unit left running
-            # would be ended with it, so the run is a unit of its own)
-            unit = "bmeet-summary-" + re.sub(r"[^A-Za-z0-9_-]", "_", path.stem)[:60]
-            argv = ["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", "-p", "Nice=10", *argv]
-        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True, close_fds=True)
+        start_detached(argv, unit)
     except OSError as exc:
         print(f"{PROG}: could not start the summary: {exc}", file=sys.stderr)
     return 0

@@ -22,6 +22,7 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -31,6 +32,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 
@@ -305,6 +307,7 @@ class Rig:
         self.env = {"HOME": str(self.home), "XDG_CONFIG_HOME": str(self.root / "cfg"), "XDG_DATA_HOME": str(self.data),
                     "BMEET_RUNTIME_ROOT": str(self.root / "run"), "BMEET_SUMMARY_PATH": str(self.bin),
                     "BMEET_NOTIFY_LOG": str(self.log), "BMEET_SUMMARY_NO_SYSTEMD": "1", "PATH": "/usr/bin:/bin",
+                    "BMEET_NOTES": str(self.bin / "bmeet-notes"), "BMEET_SLACK": str(self.bin / "bmeet-slack"),
                     "LANG": "en_US.UTF-8", **SECRET_VARS}
         if platform == "linux":
             self.env["BMEET_PLATFORM"] = "linux"
@@ -1102,6 +1105,148 @@ class AutoTests(RigCase):
             os.environ.pop("BMEET_RUNTIME_ROOT")
             os.environ.pop("XDG_CONFIG_HOME")
         self.assertEqual((self.rig.runs(), self.rig.notifications()), ([], []))
+
+
+class HookTests(RigCase):
+    def setUp(self):
+        super().setUp()
+        self.rig.standin("claude", CLAUDE_STANDIN)
+        self.rig.set("summary", "claude")
+
+    def hook(self, name: str, *, code=0, port=None) -> Path:
+        path = self.rig.bin / f"bmeet-{name}"
+        call = path.with_suffix(".json")
+        path.write_text(f'''import json, os, socket, sys
+from pathlib import Path
+argv = sys.argv[1:]
+text = Path(argv[1]).read_text()
+call = Path({str(call)!r})
+tmp = call.with_suffix(".tmp")
+tmp.write_text(json.dumps([argv, text, sys.flags.isolated, os.getsid(0) == os.getpid()]))
+tmp.replace(call)
+if {port is not None}:
+    with socket.create_connection(("127.0.0.1", {port}), timeout=20) as conn:
+        conn.recv(1)
+sys.exit({code})
+''')
+        return call
+
+    def assert_hook(self, call: Path, md: Path, detached=True):
+        self.assertTrue(self.rig.wait_for(call.is_file, seconds=5), call)
+        argv, text, isolated, own_session = json.loads(call.read_text())
+        self.assertEqual(argv, ["--auto", str(md)])
+        self.assertIn("## Summary", text)
+        self.assertIn(SUMMARY_REPLY, text)
+        self.assertEqual(text, md.read_text())
+        self.assertEqual(isolated, 1)
+        if detached:
+            self.assertTrue(own_session)
+
+    def systemd(self, script: str) -> Path:
+        launcher = self.rig.bin / "systemd-run"
+        launcher.write_text(script)
+        launcher.chmod(0o755)
+        self.rig.env.pop("BMEET_SUMMARY_NO_SYSTEMD")
+        self.rig.env["PATH"] = str(self.rig.bin) + ":/usr/bin:/bin"
+        return launcher
+
+    def test_manual_summary_starts_both_tools_without_waiting(self):
+        md = self.rig.meeting()
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(2)
+            server.settimeout(5)
+            port = server.getsockname()[1]
+            calls = [self.hook(name, port=port) for name in ("notes", "slack")]
+            p = self.rig.run(str(md), timeout=10)
+            self.assertEqual((p.returncode, p.stderr), (0, ""))
+            for call in calls:
+                self.assert_hook(call, md)
+            # The children cannot finish until after the summary command has returned.
+            for _ in calls:
+                conn, _ = server.accept()
+                conn.close()
+
+    def test_automatic_summary_starts_separate_linux_units(self):
+        md = self.rig.meeting()
+        calls = [self.hook(name) for name in ("notes", "slack")]
+        self.systemd(f'''#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+argv = args[args.index("-I") - 1:]
+log = Path(__file__).with_name(Path(argv[2]).name + ".unit.json")
+log.write_text(json.dumps(args))
+os.execv(argv[0], argv)
+''')
+        p = self.rig.run("--auto", str(md))
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        units = []
+        for call in calls:
+            self.assert_hook(call, md, detached=False)
+            args = json.loads(call.with_suffix(".unit.json").read_text())
+            self.assertIn("--user", args)
+            self.assertNotIn("--wait", args)
+            units.append(next(arg for arg in args if arg.startswith("--unit=")))
+        summary = json.loads((self.rig.bin / "bmeet-summarize.unit.json").read_text())
+        units.append(next(arg for arg in summary if arg.startswith("--unit=")))
+        self.assertEqual(len(set(units)), len(units))
+
+    def test_exit_one_and_missing_tool_leave_the_summary_alone(self):
+        md = self.rig.meeting()
+        call = self.hook("slack", code=1)   # no notes tool
+        p = self.rig.run(str(md))
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        self.assert_hook(call, md)
+        prefix, _, transcript = TRANSCRIPT_EN.partition("## Transcript")
+        self.assertTrue(md.read_text().startswith(prefix + "## Summary\n"))
+        self.assertTrue(md.read_text().endswith("\n\n## Transcript" + transcript))
+
+    def test_launch_failure_is_one_line_and_does_not_fail_the_summary(self):
+        md = self.rig.meeting()
+        self.hook("notes")
+        self.systemd("#!/no-such-interpreter-for-bmeet-tests\n")
+        p = self.rig.run(str(md))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(SUMMARY_REPLY, md.read_text())
+        self.assertEqual(len(p.stderr.splitlines()), 1, p.stderr)
+        self.assertIn("could not start bmeet-notes", p.stderr)
+
+    def test_failed_write_does_not_start_hooks(self):
+        md = self.rig.meeting()
+        tool = load_tool()
+        for name in ("notes", "slack"):
+            self.hook(name)
+        # Use the real write path with a file changed by the model stand-in.
+        self.rig.mode(touch=str(md))
+        with patch.dict(os.environ, self.rig.env, clear=True), patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
+            with self.assertRaisesRegex(tool.Fail, "changed while"):
+                tool.summarize(md, "claude", "")
+        self.assertTrue(popen.call_args_list)
+        self.assertEqual({call.args[0][0] for call in popen.call_args_list}, {str(self.rig.bin / "claude")})
+        self.assertNotIn("## Summary", md.read_text())
+        self.assertTrue(md.read_text().endswith("changed meanwhile\n"))
+
+    def test_overrides_are_ignored_when_either_test_folder_is_not_set(self):
+        tool = load_tool()
+        root = self.rig.root / "programs"
+        for name in ("notes", "slack"):
+            self.hook(name)
+            bundled = root / "bmeet" / name / f"bmeet-{name}"
+            bundled.parent.mkdir(parents=True)
+            bundled.touch()
+        md = self.rig.meeting()
+        for absent in ("BMEET_RUNTIME_ROOT", "XDG_CONFIG_HOME"):
+            with self.subTest(absent=absent):
+                env = dict(self.rig.env)
+                del env[absent]
+                # These are the only launches in this test; no installed tool is in this copy of ROOT.
+                with patch.dict(os.environ, env, clear=True), patch.object(tool, "ROOT", root), \
+                        patch.object(subprocess, "Popen") as popen:
+                    tool.after_summary(md)
+                self.assertEqual([call.args[0] for call in popen.call_args_list], [
+                    [sys.executable, "-I", str(root / "bmeet" / name / f"bmeet-{name}"), "--auto", str(md)]
+                    for name in ("notes", "slack")])
 
 
 class CheckTests(RigCase):

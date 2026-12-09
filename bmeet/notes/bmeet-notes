@@ -89,13 +89,15 @@ def data_dir():
 def setting(name, default=""):
     path = config_dir() / name
     try:
-        with regular_file(path, os.O_RDONLY) as (fd, _):
-            with os.fdopen(fd, encoding="utf-8", closefd=False) as f:
-                return f.readline().strip() or default
-    except FileNotFoundError:
-        return default
-    except OSError as exc:
-        raise access_error(exc, path) from None
+        # Settings may be symlinks. A FIFO swapped in after stat must not block.
+        if stat.S_ISREG(path.stat().st_mode):
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            with os.fdopen(fd, encoding="utf-8") as f:
+                if stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    return f.read().splitlines()[0].strip() or default
+    except (OSError, IndexError, UnicodeDecodeError):
+        pass
+    return default
 
 
 def on(name):

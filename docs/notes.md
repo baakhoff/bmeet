@@ -44,6 +44,7 @@ Write the value on the first line of each file under `~/.config/bmeet/` on macOS
   a replacement note. BMeet publishes a finished new note with a hard link so it cannot take a
   name another app just used. If the folder does not support hard links, BMeet creates the name
   exclusively and writes to it directly, so a new note there may be visible before it is complete.
+  If the run is killed during that write, an unfinished note can remain under its final name.
   Refreshes use a same-folder replace after checking that the old file still matches the bytes
   BMeet read.
 - **The tasks note:** `Meeting tasks.md` is a flat Markdown checklist. Each entry has a stable

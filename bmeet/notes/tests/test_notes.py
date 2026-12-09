@@ -425,6 +425,43 @@ with patch.dict(ns, follow_up=read_together, snapshot=read_state):
         self.assertFalse(self.data.exists())
         self.assertEqual(list(self.folder.iterdir()), [])
 
+    def test_symlinked_notes_folder_is_used(self):
+        setting = self.config / "notes-folder"
+        target = setting.rename(self.root / "folder setting")
+        setting.symlink_to(target)
+        self.saved(self.call("--auto", self.transcript))
+
+    def test_symlinked_notes_auto_is_used(self):
+        target = self.root / "auto setting"
+        target.write_text("off\n", encoding="utf-8")
+        (self.config / "notes-auto").symlink_to(target)
+        self.silent(self.call("--auto", self.transcript))
+        self.assertFalse(self.note.exists())
+        target.write_text("on\n", encoding="utf-8")
+        self.saved(self.call("--auto", self.transcript))
+
+    def test_invalid_notes_folder_setting_uses_default(self):
+        setting = self.config / "notes-folder"
+        setting.unlink()
+        for name, make in (("non-UTF-8", lambda p: p.write_bytes(b"\xff\xfe")),
+                           ("directory", Path.mkdir), ("FIFO", os.mkfifo)):
+            with self.subTest(kind=name):
+                make(setting)
+                try:
+                    with self.subTest(mode="auto"):
+                        self.silent(self.call("--auto", self.transcript))
+                        self.assertFalse(self.note.exists())
+                    with self.subTest(mode="check"):
+                        result = self.call("--check")
+                        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                         (0, "No notes folder is set.\n", ""))
+                finally:
+                    if setting.is_dir():
+                        setting.rmdir()
+                    else:
+                        setting.unlink()
+                    self.log.unlink(missing_ok=True)
+
     def test_no_summary_is_an_ordinary_refusal(self):
         self.meeting(summary=None)
         self.refused(self.call(self.transcript), "the file has no summary")
@@ -599,10 +636,9 @@ with patch.dict(ns, follow_up=read_together, snapshot=read_state):
 
     def test_wrong_file_types_name_the_path(self):
         self.meeting(summary="- [ ] Count the lids")
-        cfg = self.config / "notes-folder"
         tasks = self.folder / "Meeting tasks.md"
         self.state.parent.mkdir(parents=True)
-        for path in (cfg, self.state, tasks):
+        for path in (self.state, tasks):
             for make in (Path.mkdir, os.mkfifo, lambda p: p.symlink_to(self.transcript)):
                 with self.subTest(path=path, make=make):
                     path.unlink(missing_ok=True)
@@ -614,8 +650,6 @@ with patch.dict(ns, follow_up=read_together, snapshot=read_state):
                         path.rmdir()
                     else:
                         path.unlink()
-                    if path == cfg:
-                        self.setting("notes-folder", str(self.folder))
 
     def test_unexpected_error_omits_exception_text(self):
         module = self.load_tool()

@@ -1,5 +1,7 @@
 # Text while you speak (live dictation)
 
+BMeet for Linux is not supported for now — see the [notice in the README](../README.md).
+
 voxtype, which BMeet uses for dictation, types the text only once you stop. BMeet's own dictation shows it while you speak instead: in the text field you are in, on the NPU, with GigaAM v3 for Russian and Whisper for the other languages. It is a prototype, **off by default**.
 
 ```bash

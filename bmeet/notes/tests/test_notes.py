@@ -516,10 +516,80 @@ with patch.dict(ns, follow_up=read_together, snapshot=read_state):
         self.assertIn("Папка заметок не найдена", notice["body"])
         self.assertIn(str(missing), notice["body"])
 
+    def test_wrong_file_types_name_the_path(self):
+        self.meeting(summary="- [ ] Count the lids")
+        cfg = self.config / "notes-folder"
+        tasks = self.folder / "Meeting tasks.md"
+        self.state.parent.mkdir(parents=True)
+        for path in (cfg, self.state, tasks):
+            for make in (Path.mkdir, os.mkfifo, lambda p: p.symlink_to(self.transcript)):
+                with self.subTest(path=path, make=make):
+                    path.unlink(missing_ok=True)
+                    make(path)
+                    result = self.call(self.transcript)
+                    self.refused(result, str(path))
+                    self.assertIn("not a regular file", result.stderr)
+                    if path.is_dir():
+                        path.rmdir()
+                    else:
+                        path.unlink()
+                    if path == cfg:
+                        self.setting("notes-folder", str(self.folder))
+
+    def test_unexpected_error_omits_exception_text(self):
+        module = self.load_tool()
+        with patch.object(module, "follow_up", side_effect=RuntimeError("private program command")):
+            result = self.run_tool(module, "--auto", self.transcript)
+        self.refused(result, "Unexpected error while saving the meeting note.")
+        self.assertNotIn("private program command", result.stderr)
+        self.assertNotIn("private program command", self.log.read_text())
+
+    def test_follow_up_reader_timeout_has_its_own_reason(self):
+        module = self.load_tool()
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["/fake/private-program"], 30)):
+            result = self.run_tool(module, "--auto", self.transcript)
+        self.refused(result, "Reading the follow-up took too long")
+        self.assertIn(str(self.transcript), result.stderr)
+        self.assertNotIn("private-program", result.stderr)
+        self.assertNotIn("private-program", self.log.read_text())
+        self.assertFalse(self.state.exists())
+
+    def test_follow_up_reader_nonsense_has_its_own_reason(self):
+        module = self.load_tool()
+        for text in ("private program text", "{}", json.dumps({"title": "", "summary": "Follow-up",
+                     "info": {"Date": "2020-02-03 04:05"}, "transcript": "", "short": None, "tasks": [1]})):
+            with self.subTest(text=text), patch.object(subprocess, "run", return_value=
+                                                       subprocess.CompletedProcess([], 0, text, "")):
+                result = self.run_tool(module, "--auto", self.transcript)
+                self.refused(result, "The follow-up reader returned an unreadable result")
+                self.assertIn(str(self.transcript), result.stderr)
+                self.assertNotIn("private program text", self.log.read_text())
+        self.assertFalse(self.state.exists())
+
+    def test_empty_record_starts_fresh(self):
+        self.state.parent.mkdir(parents=True)
+        self.state.touch()
+        self.saved(self.call(self.transcript))
+        self.assertEqual(set(json.loads(self.state.read_text())), {FILENAME})
+
+    def test_unknown_record_fields_survive_refresh(self):
+        self.saved(self.call(self.transcript))
+        records = json.loads(self.state.read_text())
+        records[FILENAME]["next_version"] = {"flags": [True, "sample"]}
+        self.state.write_text(json.dumps(records))
+        self.meeting(summary="- [ ] Count the lids")
+        self.saved(self.call(self.transcript))
+        updated = json.loads(self.state.read_text())[FILENAME]
+        self.assertEqual(updated.get("next_version"), records[FILENAME]["next_version"])
+        self.assertIs(updated["tasks_added"], True)
+        self.assertNotEqual(updated["sha256"], records[FILENAME]["sha256"])
+
     def test_corrupt_state_fails_closed(self):
         self.state.parent.mkdir(parents=True)
         self.state.write_bytes(b"[null]\n")
-        self.refused(self.call(self.transcript), str(self.state))
+        result = self.call(self.transcript)
+        self.refused(result, str(self.state))
+        self.assertIn("Move it away to start a new record; saved notes stay as they are.", result.stderr)
         self.assertEqual(self.state.read_bytes(), b"[null]\n")
         self.assertEqual(list(self.folder.iterdir()), [])
 

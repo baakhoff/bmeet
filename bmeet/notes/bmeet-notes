@@ -41,8 +41,36 @@ class Changed(Exception):
     """A file no longer matches the version that a write was based on."""
 
 
-class NotRegular(OSError):
-    pass
+class NotRegular(Fail):
+    def __init__(self, path):
+        super().__init__("Expected a file, but this is not a regular file: {file}", file=path)
+
+
+def access_error(exc, path):
+    return Fail("{file} could not be accessed: {why}", file=path,
+                why=os.strerror(exc.errno or errno.EIO))
+
+
+@contextmanager
+def regular_file(path, flags):
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise NotRegular(path) from None
+        raise access_error(exc, path) from None
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError as exc:
+            raise access_error(exc, path) from None
+        if not stat.S_ISREG(info.st_mode):
+            raise NotRegular(path)
+        yield fd, info
+    finally:
+        os.close(fd)
 
 
 def config_dir():
@@ -56,13 +84,13 @@ def data_dir():
 def setting(name, default=""):
     path = config_dir() / name
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with regular_file(path, os.O_RDONLY) as (fd, _):
+            with os.fdopen(fd, encoding="utf-8", closefd=False) as f:
+                return f.readline().strip() or default
     except FileNotFoundError:
         return default
-    with os.fdopen(fd, encoding="utf-8") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-            raise NotRegular(f"Not a regular file: {path}")
-        return f.readline().strip() or default
+    except OSError as exc:
+        raise access_error(exc, path) from None
 
 
 def on(name):
@@ -98,15 +126,45 @@ def validate_folder(path):
         raise Fail("The notes folder is not writable: {folder}", folder=path)
 
 
+def read_result(result):
+    # Check only the reader's envelope, not the Markdown inside it.
+    if not isinstance(result, dict) or not all(isinstance(result.get(key), str)
+                                               for key in ("title", "summary", "transcript")):
+        return False
+    info, tasks = result.get("info"), result.get("tasks")
+    return (isinstance(info, dict) and all(isinstance(v, str) for v in info.values())
+            and isinstance(tasks, list)
+            and all(isinstance(task, dict) and isinstance(task.get("line"), str)
+                    and isinstance(task.get("details"), list)
+                    and all(isinstance(line, str) for line in task["details"]) for task in tasks))
+
+
+def unreadable_result(source):
+    return Fail("The follow-up reader returned an unreadable result: {file}", file=source)
+
+
 def follow_up(source):
-    result = subprocess.run([sys.executable, "-I", "-B", str(READER), "--print", "--json", str(source)],
-                            capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+    try:
+        result = subprocess.run([sys.executable, "-I", "-B", str(READER), "--print", "--json", str(source)],
+                                capture_output=True, encoding="utf-8", timeout=30)
+    except subprocess.TimeoutExpired:
+        raise Fail("Reading the follow-up took too long: {file}", file=source) from None
+    except UnicodeDecodeError:
+        raise unreadable_result(source) from None
+    except OSError:
+        raise Fail("The follow-up could not be read: {file}", file=source) from None
     if result.returncode:
         reason = result.stderr.strip().removeprefix("bmeet-summarize: ")
         if result.returncode == 1 and reason == "the file has no summary":
             raise Fail("the file has no summary", quiet=True)
         raise Fail("The follow-up could not be read: {file}", file=source)
-    return json.loads(result.stdout)
+    try:
+        payload = json.loads(result.stdout)
+    except (ValueError, RecursionError):
+        raise unreadable_result(source) from None
+    if not read_result(payload):
+        raise unreadable_result(source)
+    return payload
 
 
 def meeting_date(info, source):
@@ -158,14 +216,13 @@ class Snapshot:
 
 def snapshot(path):
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with regular_file(path, os.O_RDONLY) as (fd, info):
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                return Snapshot(f.read(), info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode))
     except FileNotFoundError:
         return None
-    with os.fdopen(fd, "rb") as f:
-        info = os.fstat(f.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise NotRegular(f"Not a regular file: {path}")
-        return Snapshot(f.read(), info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode))
+    except OSError as exc:
+        raise access_error(exc, path) from None
 
 
 def write_file(fd, data, mode=None):
@@ -226,21 +283,20 @@ def atomic_write(path, data, before, *, record=False):
             Path(name).unlink(missing_ok=True)
     except OSError as exc:
         # Report the destination, not a descriptor or the temporary file's name.
-        raise OSError(exc.errno, exc.strerror or os.strerror(errno.EIO), path) from None
+        raise access_error(exc, path) from None
 
 
 @contextmanager
 def lock(directory):
     # The lock has its own inode: replacing notes.json must not release the lock.
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(directory / "notes.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise NotRegular("The notes lock is not a regular file.")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    path = directory / "notes.lock"
+    with regular_file(path, os.O_CREAT | os.O_RDWR) as (fd, _):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise access_error(exc, path) from None
         yield
-    finally:
-        os.close(fd)
 
 
 def digest(data):
@@ -313,7 +369,7 @@ def append_tasks(path, source, note, date, tasks):
 
 
 def load_records(path, before):
-    if before is None:
+    if before is None or not before.data:
         return {}
     try:
         records = json.loads(before.data)
@@ -327,7 +383,8 @@ def load_records(path, before):
             return records
     except (ValueError, RecursionError):
         pass
-    raise Fail("The notes record could not be read and was left alone: {file}", file=path)
+    raise Fail("The notes record could not be read: {file}. "
+               "Move it away to start a new record; saved notes stay as they are.", file=path)
 
 
 def save_records(path, records, before):
@@ -347,7 +404,8 @@ def save(source, folder, auto):
         records = load_records(state, before)
         record = records.get(source.name, {})
         note = save_note(folder, name, content, record, auto)
-        updated = {"path": str(note), "sha256": digest(content), "tasks_added": record.get("tasks_added", False)}
+        updated = {**record, "path": str(note), "sha256": digest(content),
+                   "tasks_added": record.get("tasks_added", False)}
         if updated != record:
             records[source.name] = updated
             save_records(state, records, before)
@@ -418,10 +476,10 @@ def main(argv):
             detail = exc
         elif isinstance(exc, Changed):
             detail = Fail("The notes record changed while saving. Try again.")
-        elif isinstance(exc, OSError) and exc.filename:
-            detail = Fail("{file} could not be accessed: {why}", file=exc.filename, why=exc.strerror)
+        elif isinstance(exc, OSError) and isinstance(exc.filename, (str, Path)):
+            detail = access_error(exc, exc.filename)
         else:
-            detail = Fail("an unexpected error: {why}", why=str(exc))
+            detail = Fail("Unexpected error while saving the meeting note.")
         if not args.check:
             if args.auto and detail.quiet:
                 return 0

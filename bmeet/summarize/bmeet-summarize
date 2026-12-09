@@ -97,8 +97,8 @@ agreed, what happens next and by when, and what was discussed but not agreed.
 2. The topics: one numbered section per topic ("#### 1. Topic"), in the order they were discussed.
 Use short paragraphs, each starting with a bold lead (the sub-topic, or the local equivalent of
 "Decision:"). Keep numbers, dates and names as said. End each paragraph with a range using the
-transcript's own time marks: [mm:ss] before one hour and [h:mm:ss] from then on. Join the
-two marks with a dash, keeping each mark's form even if the range crosses the one-hour point.
+transcript's own time marks: [mm:ss] before one hour and [h:mm:ss] from then on. Join the two
+times with an en dash inside one pair of brackets, for example [59:40–1:00:10].
 Give both positions when people disagree. Say when something is unclear, may have been misheard
 or was not settled; do not pick a reading.
 3. The task register: one checkbox entry for every task, then indented lines for who, by when,
@@ -252,8 +252,10 @@ def configured_name() -> str:
             line = f.readline()
     except (OSError, UnicodeDecodeError):
         return ""
-    return "".join(c for c in line if c in "\u200c\u200d" or
-                   unicodedata.category(c) not in {"Cc", "Cf", "Zl", "Zp"}).strip()[:80]
+    joiners = "\u200c\u200d"
+    name = "".join(c for c in line if c in joiners or unicodedata.category(c) not in {"Cc", "Cf", "Zl", "Zp"})
+    name = name.strip()[:80].rstrip()
+    return name if any(c not in joiners and not c.isspace() for c in name) else ""
 
 
 def system_prompt() -> str:

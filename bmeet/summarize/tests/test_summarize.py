@@ -415,6 +415,8 @@ class FormatTests(RigCase):
         self.assertIn("<!-- bmeet:short -->", detailed)
         self.assertIn("[mm:ss]", detailed)
         self.assertIn("[h:mm:ss]", detailed)
+        self.assertIn("one pair of brackets", detailed)
+        self.assertIn("[59:40–1:00:10]", detailed)
         self.assertNotIn("The transcript is given between", detailed)
         self.assertEqual(self.rig.run("--format-text", "custom").returncode, 2)
         self.assertEqual(self.rig.runs(), [])
@@ -530,6 +532,17 @@ apply. Use these two forms only if the format asks for them:
         expected = 'The speaker shown as "You" is "A\u200cB\u200dCDEFGHIJ"'
         self.assertIn(expected, self.prompt(self.rig.meeting()))
 
+    def test_joiners_without_visible_name_add_no_sentence(self):
+        for name in ("\u200c", "\u200d", " \u200c \t \u200d \u200c "):
+            with self.subTest(name=name):
+                self.rig.set("name", name)
+                self.assertEqual(self.prompt(self.rig.meeting()), ORIGINAL_SYSTEM_PROMPT)
+
+    def test_name_does_not_end_in_whitespace_after_cutting_to_80_characters(self):
+        name = "Z" * 79
+        self.rig.set("name", f"{name} Q")
+        self.assertIn(f'The speaker shown as "You" is "{name}"', self.prompt(self.rig.meeting()))
+
     def test_settings_fifos_use_defaults_without_waiting_for_a_writer(self):
         md = self.rig.meeting()
         for name, args, key, value in (
@@ -639,6 +652,15 @@ class PrintTests(RigCase):
         self.assertEqual(data["short"], "Sort the pieces by Friday.")
         self.assertEqual(data["tasks"], [{"line": "Sort the pieces", "details": ["Who: Person 1", "When: Friday"]}])
         self.assertEqual(len(self.rig.runs()), 1)
+
+    def test_fenced_crlf_reply_is_saved_without_fences_and_keeps_task_indent(self):
+        body = "- [ ] Sort the pieces\n    Who: Person 1"
+        reply = f"```markdown\n{body}\n```".replace("\n", "\r\n")
+        self.rig.standin("claude", CLAUDE_STANDIN, result=reply)
+        md = self.rig.meeting()
+        p = self.rig.run(str(md), "--route", "claude")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(f"\n\n{body}\n\n## Transcript\n".encode(), md.read_bytes())
 
 
 class ClaudeRouteTests(RigCase):

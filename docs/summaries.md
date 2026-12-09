@@ -61,8 +61,9 @@ Write the format you want on the first line of `~/.config/bmeet/summary-format`,
 - `brief` (the default): overview, decisions, action items and open questions.
 - `detailed`: a short result, numbered topics with time ranges, a task register, open questions
   and limits, and a short version for a chat. Time ranges use the transcript's own marks:
-  `[mm:ss]` before one hour and `[h:mm:ss]` from one hour on. The format asks the model to say
-  what was not agreed, keep both sides of disagreements and leave private remarks out.
+  `[mm:ss]` before one hour and `[h:mm:ss]` from one hour on. Both times go inside one pair of
+  brackets, for example `[59:40–1:00:10]`. The format asks the model to say what was not agreed,
+  keep both sides of disagreements and leave private remarks out.
 - `custom`: your own list of parts in `~/.config/bmeet/summary-format.md`. BMeet reads the whole
   file as UTF-8, up to 8,000 characters. If it is missing, blank, too long or unreadable, BMeet
   tells you where to fix it and sends nothing. It does not switch to another format.
@@ -90,8 +91,9 @@ Ask for either of these forms if you want it; you can also leave both out:
 To have the summary name you instead of calling you “You”, put your name on the first line of
 `~/.config/bmeet/name`. BMeet drops Unicode control and format characters and line and paragraph
 separators, but keeps the zero-width non-joiner (U+200C) and joiner (U+200D). It trims surrounding
-whitespace and keeps at most 80 characters. If the name is empty, nothing changes. It goes into
-the prompt, not the transcript.
+whitespace, keeps at most 80 characters, then trims any trailing whitespace left by the cut.
+An empty name or one with only joiners and whitespace adds nothing. A name goes into the prompt,
+not the transcript.
 
 ## Set it up
 

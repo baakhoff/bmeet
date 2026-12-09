@@ -864,7 +864,11 @@ def main(argv: list[str]) -> int:
     LOCALIZED = args.localized
     try:
         if args.set_token:
-            store_token(sys.stdin.readline())
+            if sys.stdin.isatty():      # (typed or pasted: not shown on the screen)
+                import getpass
+                store_token(getpass.getpass("Bot User OAuth Token: "))
+            else:
+                store_token(sys.stdin.readline())
             return 0
         if args.remove_token:
             remove_token()

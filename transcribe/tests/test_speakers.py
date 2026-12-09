@@ -1033,6 +1033,12 @@ class MeetingLanguage(unittest.TestCase):
                 self.assertTrue(any(f"meeting language: {language} ({reason};" in line.args[0]
                                     for line in self.log.call_args_list))
 
+    def test_without_probabilities_the_most_frequent_free_guess_wins(self):
+        self.whisper.answers = {10: ("en", None), 20: ("ru", None)}
+        self.assertIn("- **Language:** ru\n", self.detect_over(10, 20, 20, candidates="en ru"))
+        self.assertTrue(any("meeting language: ru (free guesses among your languages;" in line.args[0]
+                            for line in self.log.call_args_list))
+
     def test_probability_sum_not_the_number_of_candidate_wins(self):
         self.whisper.answers = {10: ("en", {"en": 0.55, "ru": 0.45}),
                                 20: ("ru", {"en": 0.01, "ru": 0.99})}

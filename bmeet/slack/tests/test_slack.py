@@ -34,7 +34,9 @@ import sys
 import tempfile
 import threading
 import unittest
+import time
 import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -144,6 +146,7 @@ class FakeSlack:
     def __init__(self) -> None:
         self.requests: list[dict] = []
         self.script: dict[str, list[tuple[int, dict, dict]]] = {}
+        self.delay = 0.0                 # (seconds each chat.postMessage takes to answer)
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -157,6 +160,8 @@ class FakeSlack:
                 outer.requests.append({"path": self.path, "verb": self.command, "method": method,
                                        "headers": {k.lower(): v for k, v in self.headers.items()},
                                        "raw": raw.decode("utf-8", "replace"), "body": body})
+                if method == "chat.postMessage":
+                    time.sleep(outer.delay)
                 status, answer, headers = outer.answer(method, body)
                 data = json.dumps(answer).encode("utf-8")
                 self.send_response(status)
@@ -345,6 +350,7 @@ class MessageTests(RigCase):
         for text in (*(r["raw"] for r in self.rig.slack.requests), p.stdout):
             for word in TRANSCRIPT_WORDS.split():
                 self.assertNotIn(word, text)
+            self.assertNotIn("U0FAKEPPL01", text)      # (the transcript's word as a mention would be its ID)
             self.assertNotIn("Fine by me", text)
 
     def test_the_short_version_is_sent_when_there_is_one(self):
@@ -360,6 +366,13 @@ class MessageTests(RigCase):
         text = self.rig.slack.posts()[0]["text"]
         for line in ("• Keep the old export for one more release.", "☐ Write the release notes", "*Overview*"):
             self.assertIn(line, text)
+
+    def test_an_empty_short_version_counts_as_none(self):
+        self.send(SUMMARY + "\n<!-- bmeet:short -->\n\n\n")
+        text = self.rig.slack.posts()[0]["text"]
+        for line in ("• Keep the old export for one more release.", "☐ Write the release notes", "*Overview*"):
+            self.assertIn(line, text)
+        self.assertNotIn("bmeet:short", text)
 
     def test_a_table_arrives_as_its_rows(self):
         self.send("| Who | What | When |\n|:---|---|---:|\n| Person 1 | notes | Friday |\n")
@@ -383,6 +396,15 @@ class MessageTests(RigCase):
         self.assertIn("&lt;https://phish.example/login|the plan&gt;", text)    # (the address shows)
         self.assertIn("&amp;", text)
         self.assertFalse(body.get("link_names", False))
+
+    def test_a_web_address_stays_as_written_and_a_link_shows_where_it_goes(self):
+        self.send("See https://example.com/notes?a=1 and [docs](https://alt.example/a) and [](https://alt.example/b).\n")
+        body = self.rig.slack.posts()[0]
+        self.assertIn("See https://example.com/notes?a=1 and docs (https://alt.example/a) and https://alt.example/b.",
+                      body["text"])
+        # (Slack makes a web address clickable as it does in any message; no preview of it is shown)
+        self.assertNotIn("parse", body)
+        self.assertEqual((body["unfurl_links"], body["unfurl_media"]), (False, False))
 
     def test_a_listed_name_becomes_a_mention_only_as_a_whole_word(self):
         self.rig.people("# who to mention\nAnna = U0FAKEANNA1\nBen Carter = U0FAKEBEN01   # the lead\n"
@@ -477,11 +499,25 @@ class MessageTests(RigCase):
         self.rig.people("Anna = U0FAKEANNA1\n")
         os.chmod(self.rig.data / "bmeet/keys/slack", 0o644)    # (reading it now would be refused)
         path = self.rig.meeting(meeting_text("Anna & Ben: <!here> **done**\n"))
-        p = self.rig.run("--preview", str(path), env={"BMEET_SLACK_API_BASE": DEAD})
+        p = self.rig.run("--preview", str(path))
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout, "*Beta planning*\n2026-11-30 10:00\n\n@Anna & Ben: <!here> *done*\n")
         self.assertEqual(self.rig.slack.requests, [])
         self.assertNoToken(p.stdout, p.stderr)
+        mod = load_tool()        # (and where the token is kept, on either system, nothing is even looked at)
+        os.chmod(self.rig.data / "bmeet/keys/slack", 0o600)
+        looked: list[str] = []
+
+        def key_file():
+            looked.append("key file")
+            return self.rig.data / "bmeet/keys/slack"
+        for mac in (True, False):
+            with patch.dict(os.environ, self.rig.env, clear=True), patch.object(mod, "MAC", mac), \
+                    patch.object(mod, "_security", side_effect=lambda *a, **k: looked.append("security")), \
+                    patch.object(mod, "key_file", key_file), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(mod.main(["--preview", str(path)]), 0)
+            self.assertEqual(out.getvalue(), p.stdout)
+        self.assertEqual(looked, [])
 
 
 # ============================================================================ where it goes, and why not
@@ -604,6 +640,22 @@ class SendTests(RigCase):
         self.assertEqual(caught.exception.english(),
                          "the certificate of slack.com could not be checked: made up second line (token)")
 
+    def test_slacks_certificate_and_its_name_are_checked(self):
+        mod = load_tool()
+        handlers: list = []
+        real = urllib.request.build_opener
+
+        def build_opener(*given):
+            handlers.extend(given)
+            return real(*given)
+        with patch.dict(os.environ, self.rig.env, clear=True), \
+                patch.object(mod.urllib.request, "build_opener", build_opener):
+            self.assertTrue(mod.call("auth.test", TOKEN, {})["ok"])
+        [https] = [h for h in handlers if isinstance(h, urllib.request.HTTPSHandler)]
+        self.assertEqual(https._context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(https._context.check_hostname)
+        self.assertEqual(len(self.rig.slack.requests), 1)
+
     def test_a_redirect_is_not_followed_with_the_token(self):
         elsewhere = FakeSlack()
         self.addCleanup(elsewhere.close)
@@ -670,6 +722,14 @@ class TokenTests(RigCase):
         self.assertEqual(self.rig.run("--remove-token").returncode, 0)
         self.assertFalse(key.exists())
         self.assertFalse(self.rig.check()["token"])
+
+    def test_a_key_folder_that_others_could_open_is_closed_when_a_token_is_saved(self):
+        keys = self.rig.data / "bmeet/keys"
+        keys.mkdir(parents=True)
+        keys.chmod(0o755)
+        self.rig.set("slack", "on")
+        self.assertEqual(self.rig.run("--set-token", stdin=TOKEN + "\n").returncode, 0)
+        self.assertEqual(stat.S_IMODE(keys.stat().st_mode), 0o700)
 
     def test_a_personal_or_a_malformed_token_is_refused(self):
         for token, why in ((PERSONAL, "that is a personal token (xoxp-): BMeet would write as you"),
@@ -907,6 +967,30 @@ class AutoTests(RigCase):
         self.assertEqual(len(self.rig.slack.posts()), 3)
         self.assertEqual([e["kind"] for e in self.rig.sent_log()], ["auto", "auto", "asked"])
         self.assertEqual(self.rig.notifications(), [])
+
+    def test_two_automatic_sends_of_one_meeting_at_once_post_it_once(self):
+        self.rig.slack.delay = 1.5       # (long enough for both to be past reading slack.json without the lock)
+        runs = [subprocess.Popen([sys.executable, "-I", str(TOOL), "--auto", self.path], env=self.rig.env, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+        outs = [r.communicate(timeout=120) for r in runs]
+        self.assertEqual([r.returncode for r in runs], [0, 0], outs)
+        self.assertEqual(len(self.rig.slack.posts()), 1)
+        self.assertEqual(len(self.rig.sent_log()), 1)
+
+    def test_a_partial_automatic_send_is_remembered_and_not_sent_again(self):
+        long = "\n".join(f"- Point {n}: " + "text " * 40 for n in range(60))
+        path = str(self.rig.meeting(meeting_text(long)))
+        self.rig.slack.script["chat.postMessage"] = [
+            (200, {"ok": True, "channel": "D0FAKEDM001", "ts": "1700000000.000001"}, {}),
+            (200, {"ok": False, "error": "channel_not_found"}, {})]
+        p = self.rig.run("--auto", path)
+        self.assertEqual(p.returncode, 1)
+        [note] = self.rig.notifications()
+        self.assertIn("only 1 of", note["body"])
+        [entry] = self.rig.sent_log()
+        self.assertEqual((entry["kind"], entry["parts"], entry["to"]), ("auto", 1, ME))
+        self.assertEqual(self.rig.run("--auto", path).returncode, 0)
+        self.assertEqual(len(self.rig.slack.posts()), 2)
 
     def test_a_channel_in_slack_me_is_refused_because_automatic_follow_ups_go_to_a_person(self):
         for value in (CHANNEL, "https://example-team.slack.com/archives/C0FAKECHAN1"):

@@ -946,6 +946,110 @@ class MeetingLanguage(unittest.TestCase):
         self.assertEqual(dictate.call_args.args[0].language, "auto")
         self.assertEqual(self.whisper.spoken, [(15, "<|en|>")])
 
+    def blocks(self, *levels):
+        return np.repeat(np.array(levels, dtype=np.float32) / 100, 30 * RATE)
+
+    def detect_over(self, *levels, candidates: str | None = "en ru", mac=True):
+        from unittest import mock
+
+        if candidates is not None:
+            (self.config / "languages").write_text(candidates)
+        self.whisper.calls.clear()
+        self.whisper.spoken.clear()
+        self.log.reset_mock()
+        # Distinct levels identify the windows. Real cuts can land a little before 30 s;
+        # these synthetic boundaries are already quiet, so test sampling without shifting them.
+        with mock.patch.object(nt, "MAC", mac), \
+             mock.patch.object(nt, "quietest_cut", side_effect=lambda samples, _: samples.size):
+            return self.speaker_pass(self.blocks(*levels))
+
+    def test_first_sample_does_not_decide_the_language(self):
+        for first, rest in (("en", "ru"), ("ru", "en")):
+            with self.subTest(first=first):
+                self.whisper.answers = {10: (first, {first: 0.9, rest: 0.1}),
+                                        20: (rest, {first: 0.1, rest: 0.9})}
+                md = self.detect_over(10, 20, 20, 20)
+                self.assertIn(f"- **Language:** {rest}\n", md)
+                self.assertEqual({language for _, language in self.whisper.spoken}, {f"<|{rest}|>"})
+                choices = [line.args[0] for line in self.log.call_args_list
+                           if "meeting language:" in line.args[0]]
+                self.assertEqual(len(choices), 1)
+                for message in ("4/4 samples", f"{first} 25%", f"{rest} 75%", f"first sample: {first}"):
+                    self.assertIn(message, choices[0])
+
+    def test_only_a_strict_foreign_majority_overrides_probabilities(self):
+        self.whisper.answers = {10: ("de", {"en": 0.1, "ru": 0.9}),
+                                20: ("en", {"en": 0.4, "ru": 0.6})}
+        for levels, winner in (((10, 10, 20), "de"), ((10, 20), "ru"), ((10, 20, 20), "ru")):
+            with self.subTest(levels=levels):
+                self.assertIn(f"- **Language:** {winner}\n", self.detect_over(*levels))
+
+    def test_candidate_probability_sums_use_configuration_order_on_a_tie(self):
+        self.whisper.answers = {10: ("en", {"en": 0.75, "ru": 0.25}),
+                                20: ("ru", {"en": 0.25, "ru": 0.75})}
+        self.assertIn("- **Language:** ru\n", self.detect_over(10, 20, candidates="ru en"))
+        self.assertIn("- **Language:** en\n", self.detect_over(20, 10, candidates="en ru"))
+
+    def test_probability_sum_not_the_number_of_candidate_wins(self):
+        self.whisper.answers = {10: ("en", {"en": 0.55, "ru": 0.45}),
+                                20: ("ru", {"en": 0.01, "ru": 0.99})}
+        self.assertIn("- **Language:** ru\n", self.detect_over(10, 10, 20))
+
+    def test_one_configured_language_unless_a_foreign_language_has_a_majority(self):
+        self.whisper.answers = {10: ("de", None), 20: ("fr", None)}
+        self.assertIn("- **Language:** ru\n", self.detect_over(10, 20, candidates="ru"))
+        self.assertFalse(any(call[0] == "among" for call in self.whisper.calls))
+        self.assertIn("- **Language:** fr\n", self.detect_over(10, 20, 20, candidates="ru"))
+
+    def test_without_languages_most_free_guesses_win_and_the_first_breaks_a_tie(self):
+        self.whisper.answers = {10: ("en", None), 20: ("ru", None), 30: ("de", None)}
+        self.assertIn("- **Language:** ru\n", self.detect_over(10, 20, 20, 30, candidates=None))
+        self.assertFalse(any(call[0] == "among" for call in self.whisper.calls))
+        self.assertIn("- **Language:** en\n", self.detect_over(10, 20, 30, candidates=None))
+
+    def test_one_nonsilent_block_keeps_the_free_guess(self):
+        self.whisper.answers = {10: ("en", {"en": 0.1, "ru": 0.9})}
+        self.assertIn("- **Language:** en\n", self.detect_over(0, 10, 0))
+        self.assertEqual([c[:2] for c in self.whisper.calls if c[0] in ("free", "among")],
+                         [("free", 10), ("among", 10)])
+
+    def test_silence_or_no_answers_leave_the_language_unknown(self):
+        self.whisper.answers = {10: (None, None), 20: (None, None)}
+        md = self.detect_over(0, 0)
+        # The microphone has sound: when the system track is silent it is the fallback.
+        self.assertNotIn(("free", 0, 30 * RATE), self.whisper.calls)
+        self.assertIn("- **Language:** en\n", md)
+        for remote in (self.blocks(0), self.blocks(10, 20)):
+            self.whisper.calls.clear()
+            self.log.reset_mock()
+            self.speaker_pass(remote, self.blocks(0))
+            self.assertTrue(any("meeting language: ?" in line.args[0] for line in self.log.call_args_list))
+            self.assertFalse(any(call[0] == "free" for call in self.whisper.calls) if not remote.any()
+                             else any(call[1] == 0 for call in self.whisper.calls if call[0] == "free"))
+
+    def test_unanswered_sample_does_not_count_against_a_foreign_majority(self):
+        self.whisper.answers = {10: ("de", {"en": 0.1, "ru": 0.9}), 20: (None, None),
+                                30: ("en", {"en": 0.1, "ru": 0.9})}
+        self.assertIn("- **Language:** de\n", self.detect_over(10, 20, 20, 30, 10))
+        self.assertTrue(any("3/5 samples" in line.args[0] for line in self.log.call_args_list))
+
+    def test_samples_cover_the_track_without_exceeding_fourteen_requests(self):
+        levels = (0, *range(10, 17), 0, 0, *range(17, 23), 0)
+        self.detect_over(*levels)
+        free = [call[1:] for call in self.whisper.calls if call[0] == "free"]
+        among = [call[1:] for call in self.whisper.calls if call[0] == "among"]
+        expected = [10, 12, 15, 16, 17, 20, 22]
+        self.assertEqual(free, [(level, 30 * RATE) for level in expected])
+        self.assertEqual(among, [(level, ("en", "ru")) for level in expected])
+
+    def test_openvino_still_checks_only_the_first_and_next_nonsilent_blocks(self):
+        self.whisper.answers = {10: ("de", None), 20: ("ru", None), 30: ("en", None)}
+        self.assertIn("- **Language:** ru\n", self.detect_over(0, 10, 0, 20, 30, mac=False))
+        self.assertEqual(self.whisper.calls, [
+            ("ready",), ("openvino", 10, {"return_timestamps": False, "task": "transcribe"}),
+            ("ready",), ("openvino", 20, {"return_timestamps": False, "task": "transcribe"}),
+        ])
+
 
 class Live(unittest.TestCase):
     """--live: the transcript while a meeting is recorded (LiveMeeting, LiveTrack)."""

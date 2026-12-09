@@ -89,6 +89,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -2543,6 +2544,27 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
+# Seven windows can outvote the opening without making more than 14 detection requests.
+MEETING_LANGUAGE_SAMPLES = 7
+
+
+def meeting_language_samples(audio: np.ndarray) -> list[np.ndarray]:
+    """Blocks with sound nearest to evenly spaced points on the audible track."""
+    audible = [(at, block) for at, block in array_blocks(audio) if peak_dbfs(block) >= SILENCE_DBFS]
+    if len(audible) <= MEETING_LANGUAGE_SAMPLES:
+        return [block for _, block in audible]
+    first, last = audible[0][0], audible[-1][0]
+    picked, start = [], 0
+    for i in range(MEETING_LANGUAGE_SAMPLES):
+        target = first + (last - first) * i / (MEETING_LANGUAGE_SAMPLES - 1)
+        # Leave enough distinct blocks for the remaining points, even across a long pause.
+        stop = len(audible) - (MEETING_LANGUAGE_SAMPLES - i - 1)
+        index = min(range(start, stop), key=lambda j: abs(audible[j][0] - target))
+        picked.append(audible[index][1])
+        start = index + 1
+    return picked
+
+
 class Engines:
     """The models, each loaded when first needed (on the NPU; the CPU only without one):
     Whisper (language detection, every language but Russian, translation), GigaAM
@@ -2633,6 +2655,49 @@ class Engines:
         finally:
             blocks.close()
         return first or "?"
+
+    def detect_meeting(self, audio: np.ndarray) -> str:
+        """Mac speaker pass: choose once from speech across the recorded track."""
+        blocks = meeting_language_samples(audio)
+        yours = user_language_list()
+        guesses: list[str | None] = []
+        probabilities: list[dict[str, float]] = []
+        answered = 0
+        for block in blocks:
+            whisper = self.whisper()
+            guess = whisper.detect(block)
+            guesses.append(guess)
+            answer = whisper.detect_among(block, yours) if len(yours) > 1 else None
+            scores = (answer or {}).get("probabilities")
+            if scores:
+                probabilities.append(scores)
+            if guess or scores:
+                answered += 1
+
+        votes = Counter(guess for guess in guesses if guess)
+        most = max(votes, key=votes.__getitem__, default="?")
+        first = (guesses[0] or "?") if guesses else "?"
+        totals = {code: math.fsum(p.get(code, 0.0) for p in probabilities) for code in yours}
+        if not answered:
+            language, reason = "?", "no answer"
+        elif len(blocks) == 1:
+            language, reason = first, "only one block with sound"
+        elif most not in yours and votes[most] * 2 > answered:
+            language, reason = most, "majority outside your languages"
+        elif len(yours) > 1:
+            language, reason = max(yours, key=totals.__getitem__), "probabilities among your languages"
+        elif yours:
+            language, reason = yours[0], "your only language"
+        else:
+            language, reason = most, "most free guesses"
+
+        free = ", ".join(f"{code} {count / votes.total():.0%}" for code, count in votes.items())
+        among = ", ".join(f"{code} {total / len(probabilities):.0%}" for code, total in totals.items()) \
+            if probabilities else ""
+        log(f"meeting language: {language} ({reason}; {answered}/{len(blocks)} samples answered; "
+            f"free guesses: {free or 'none'}" + (f"; among yours: {among}" if among else "")
+            + (f"; first sample: {first}" if first != language else "") + ")")
+        return language
 
     def choose(self, language: str, blocks) -> tuple[Whisper | GigaAM, str]:
         """(the model for this recording, its language): GigaAM for Russian unless told
@@ -2762,8 +2827,12 @@ def transcribe_meeting(args: argparse.Namespace, engines: Engines, gen_kwargs: d
         remembered = load_voices(voices_dir) if voices_dir else {}
         # One language per meeting, detected on the other side (your track may hold little
         # speech of your own; detected there it went wrong, and Whisper then translated).
-        engine, language = engines.choose(args.language, array_blocks(
-            remote if audible["system audio"] else mic))
+        if MAC and args.language == "auto" and args.engine != "gigaam":
+            language = engines.detect_meeting(remote if audible["system audio"] else mic)
+            engine, language = engines.for_language(language)
+        else:
+            engine, language = engines.choose(args.language, array_blocks(
+                remote if audible["system audio"] else mic))
         if not isinstance(engine, GigaAM) and language not in ("auto", "?"):
             gen_kwargs = dict(gen_kwargs, language=f"<|{language}|>")
         heard = {}

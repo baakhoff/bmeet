@@ -29,6 +29,11 @@ TASKS_NAME = "Meeting tasks.md"
 UNSAFE = '/\\:*?"<>|#^[]'
 
 
+def N_(text):
+    """Mark a message for translation without loading any language settings yet."""
+    return text
+
+
 class Fail(Exception):
     """A reason for not saving. Ordinary refusals are quiet in automatic runs."""
 
@@ -43,11 +48,11 @@ class Changed(Exception):
 
 class NotRegular(Fail):
     def __init__(self, path):
-        super().__init__("Expected a file, but this is not a regular file: {file}", file=path)
+        super().__init__(N_("Expected a file, but this is not a regular file: {file}"), file=path)
 
 
 def access_error(exc, path):
-    return Fail("{file} could not be accessed: {why}", file=path,
+    return Fail(N_("{file} could not be accessed: {why}"), file=path,
                 why=os.strerror(exc.errno or errno.EIO))
 
 
@@ -100,7 +105,7 @@ def on(name):
 def notes_folder(value):
     path = Path(value).expanduser() if value.startswith("~/") else Path(value)
     if not path.is_absolute():
-        raise Fail("Use an absolute path or start the notes folder with ~/.")
+        raise Fail(N_("Use an absolute path or start the notes folder with ~/."))
     return path.resolve()
 
 
@@ -119,11 +124,11 @@ def validate_folder(path):
         return Path(unicodedata.normalize("NFD", str(p)).casefold()) if MAC else p
 
     if any(comparable(path).is_relative_to(comparable(root.resolve())) for root in roots):
-        raise Fail("The notes folder cannot be inside the meetings folder: {folder}", folder=path)
+        raise Fail(N_("The notes folder cannot be inside the meetings folder: {folder}"), folder=path)
     if not path.is_dir():
-        raise Fail("The notes folder does not exist or is not a folder: {folder}", folder=path)
+        raise Fail(N_("The notes folder does not exist or is not a folder: {folder}"), folder=path)
     if not os.access(path, os.W_OK | os.X_OK):
-        raise Fail("The notes folder is not writable: {folder}", folder=path)
+        raise Fail(N_("The notes folder is not writable: {folder}"), folder=path)
 
 
 def read_result(result):
@@ -140,7 +145,7 @@ def read_result(result):
 
 
 def unreadable_result(source):
-    return Fail("The follow-up reader returned an unreadable result: {file}", file=source)
+    return Fail(N_("The follow-up reader returned an unreadable result: {file}"), file=source)
 
 
 def follow_up(source):
@@ -148,16 +153,16 @@ def follow_up(source):
         result = subprocess.run([sys.executable, "-I", "-B", str(READER), "--print", "--json", str(source)],
                                 capture_output=True, encoding="utf-8", timeout=30)
     except subprocess.TimeoutExpired:
-        raise Fail("Reading the follow-up took too long: {file}", file=source) from None
+        raise Fail(N_("Reading the follow-up took too long: {file}"), file=source) from None
     except UnicodeDecodeError:
         raise unreadable_result(source) from None
     except OSError:
-        raise Fail("The follow-up could not be read: {file}", file=source) from None
+        raise Fail(N_("The follow-up could not be read: {file}"), file=source) from None
     if result.returncode:
         reason = result.stderr.strip().removeprefix("bmeet-summarize: ")
         if result.returncode == 1 and reason == "the file has no summary":
-            raise Fail("the file has no summary", quiet=True)
-        raise Fail("The follow-up could not be read: {file}", file=source)
+            raise Fail(N_("the file has no summary"), quiet=True)
+        raise Fail(N_("The follow-up could not be read: {file}"), file=source)
     try:
         payload = json.loads(result.stdout)
     except (ValueError, RecursionError):
@@ -177,7 +182,7 @@ def meeting_date(info, source):
     try:
         return datetime.strptime(value, "%Y-%m-%d %H:%M")
     except ValueError:
-        raise Fail("The meeting has no usable date: {file}", file=source) from None
+        raise Fail(N_("The meeting has no usable date: {file}"), file=source) from None
 
 
 def safe_title(title):
@@ -328,7 +333,7 @@ def new_note(folder, name, content):
 
 
 def edited(note):
-    return Fail("The meeting note was edited and was left alone: {file}", quiet=True, file=note)
+    return Fail(N_("The meeting note was edited and was left alone: {file}"), quiet=True, file=note)
 
 
 def save_note(folder, name, content, record, auto):
@@ -351,7 +356,7 @@ def save_note(folder, name, content, record, auto):
                         raise edited(note) from None
                 return note
         if auto:
-            raise Fail("The meeting note is no longer in the notes folder: {file}", quiet=True, file=note)
+            raise Fail(N_("The meeting note is no longer in the notes folder: {file}"), quiet=True, file=note)
     return new_note(folder, name, content)
 
 
@@ -377,7 +382,7 @@ def append_tasks(path, source, note, date, tasks):
             return
         except Changed:
             continue
-    raise Fail("The tasks note kept changing and was left alone: {file}", file=path)
+    raise Fail(N_("The tasks note kept changing and was left alone: {file}"), file=path)
 
 
 def load_records(path, before):
@@ -395,8 +400,8 @@ def load_records(path, before):
             return records
     except (ValueError, RecursionError):
         pass
-    raise Fail("The notes record could not be read: {file}. "
-               "Move it away to start a new record; saved notes stay as they are.", file=path)
+    raise Fail(N_("The notes record could not be read: {file}. "
+                  "Move it away to start a new record; saved notes stay as they are."), file=path)
 
 
 def save_records(path, records, before):
@@ -434,13 +439,13 @@ def translate(text, **fields):
     app = str(ROOT / "bmeet/app")
     if app not in sys.path:
         sys.path.insert(0, app)
-    from bmeettext import tr
-    return tr(text, **fields)
+    from bmeettext import tr as render
+    return render(text, **fields)
 
 
 def notify(source, reason):
-    title = translate("Meeting note not saved")
-    body = translate("{file}: {reason}", file=source.name, reason=reason)
+    title = translate(N_("Meeting note not saved"))
+    body = translate(N_("{file}: {reason}"), file=source.name, reason=reason)
     if log := os.environ.get("BMEET_NOTIFY_LOG"):
         with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps({"title": title, "body": body, "ok": False}, ensure_ascii=False) + "\n")
@@ -476,22 +481,22 @@ def main(argv):
         if args.auto and (not value or not on("notes-auto")):
             return 0
         if not value:
-            raise Fail("No notes folder is set.")
+            raise Fail(N_("No notes folder is set."))
         folder = notes_folder(value)
         validate_folder(folder)
         if not args.check:
             print(save(args.file.absolute(), folder, args.auto))
             return 0
-        ready, detail = True, Fail("The notes folder is ready.")
+        ready, detail = True, Fail(N_("The notes folder is ready."))
     except Exception as exc:
         if isinstance(exc, Fail):
             detail = exc
         elif isinstance(exc, Changed):
-            detail = Fail("The notes record changed while saving. Try again.")
+            detail = Fail(N_("The notes record changed while saving. Try again."))
         elif isinstance(exc, OSError) and isinstance(exc.filename, (str, Path)):
             detail = access_error(exc, exc.filename)
         else:
-            detail = Fail("Unexpected error while saving the meeting note.")
+            detail = Fail(N_("Unexpected error while saving the meeting note."))
         if not args.check:
             if args.auto and detail.quiet:
                 return 0

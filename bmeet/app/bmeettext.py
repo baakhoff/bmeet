@@ -628,14 +628,20 @@ RU: dict[str, str | tuple[str, str, str]] = {
         "Папка заметок не найдена или по этому пути находится файл: {folder}",
     "The notes folder is not writable: {folder}": "Нет доступа на запись в папку заметок: {folder}",
     "The follow-up could not be read: {file}": "Не удалось прочитать резюме встречи: {file}",
+    "Reading the follow-up took too long: {file}": "Чтение резюме заняло слишком много времени: {file}",
+    "The follow-up reader returned an unreadable result: {file}":
+        "Не удалось разобрать данные резюме: {file}",
+    "Expected a file, but this is not a regular file: {file}": "Ожидался обычный файл: {file}",
+    "Unexpected error while saving the meeting note.": "Непредвиденная ошибка при сохранении заметки о встрече.",
     "The meeting has no usable date: {file}": "Не удалось прочитать дату встречи: {file}",
     "The meeting note was edited and was left alone: {file}":
         "Заметка о встрече была изменена. BMeet ее не тронул: {file}",
     "The meeting note is no longer in the notes folder: {file}": "Заметки о встрече больше нет в папке: {file}",
     "The tasks note kept changing and was left alone: {file}":
         "Заметка с задачами менялась во время записи. BMeet ее не тронул: {file}",
-    "The notes record could not be read and was left alone: {file}":
-        "Не удалось прочитать учет заметок. BMeet не изменил файл: {file}",
+    "The notes record could not be read: {file}. Move it away to start a new record; saved notes stay as they are.":
+        "Не удалось прочитать учет заметок: {file}. Переместите этот файл, чтобы начать новый учет. "
+        "Сохраненные заметки останутся как есть.",
     "The notes record changed while saving. Try again.": "Учет заметок изменился во время записи. Попробуйте еще раз.",
     "{file} could not be accessed: {why}": "Нет доступа к {file}: {why}",
     "summary-format.md is missing: set it in {where}": "Файл summary-format.md не найден. Создайте его: {where}",

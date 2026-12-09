@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+from urllib.parse import quote
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -224,6 +225,35 @@ def save_note(folder, name, content, record, auto):
     return new_note(folder, name, content)
 
 
+def append_tasks(path, source, note, date, tasks):
+    stem = quote(source.stem, safe="-_.")
+    marker = f"<!-- bmeet-task:{stem}-"
+    existing = re.compile(re.escape(marker.encode()) + rb"[1-9][0-9]* -->")
+    lines = []
+    for n, task in enumerate(tasks, 1):
+        lines.append(f"- [ ] {task['line']} {marker}{n} -->")
+        lines.extend(f"    - {detail}" for detail in task["details"])
+        lines.append(f"    - [[{note.stem}]] · {date:%Y-%m-%d}")
+    entries = ("\n".join(lines) + "\n").encode("utf-8")
+    for _ in range(2):
+        before = snapshot(path)
+        raw = before.data if before is not None else b""
+        # The markers also cover a run that saved the tasks but stopped before recording that fact.
+        if existing.search(raw):
+            return
+        separator = b"\n" if raw and not raw.endswith((b"\n", b"\r")) else b""
+        try:
+            atomic_write(path, raw + separator + entries, before)
+            return
+        except Changed:
+            continue
+    raise Fail("The tasks note kept changing and was left alone: {file}", file=path)
+
+
+def save_records(path, records, before):
+    atomic_write(path, (json.dumps(records, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), before)
+
+
 def save(source, folder, auto):
     followup = follow_up(source)
     date = meeting_date(followup["info"], source)
@@ -240,7 +270,12 @@ def save(source, folder, auto):
         updated = {"path": str(note), "sha256": digest(content), "tasks_added": record.get("tasks_added", False)}
         if updated != record:
             records[source.name] = updated
-            atomic_write(state, (json.dumps(records, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), before)
+            save_records(state, records, before)
+            before = snapshot(state)
+        if followup["tasks"] and not updated["tasks_added"] and on("notes-tasks"):
+            append_tasks(folder / TASKS_NAME, source, note, date, followup["tasks"])
+            updated["tasks_added"] = True
+            save_records(state, records, before)
     return note
 
 

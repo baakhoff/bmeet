@@ -2,6 +2,8 @@
 """The notes CLI against saved, made-up summaries; nothing reads a real meeting."""
 
 import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 from pathlib import Path
@@ -10,7 +12,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+sys.dont_write_bytecode = True
 
 TOOL = Path(__file__).resolve().parents[1] / "bmeet-notes"
 FILENAME = "2020-02-03_0405-meeting.md"
@@ -165,6 +169,86 @@ class NotesTest(unittest.TestCase):
         self.assertEqual(self.note.read_bytes(), b"Do not replace me.\n")
         self.assertTrue(second.is_symlink())
         self.assertFalse((self.root / "missing.md").exists())
+
+    def test_tasks_are_linked_once_even_if_deleted(self):
+        self.meeting(summary=SUMMARY + "\n\n- [ ] Mark the slots\n    With chalk\n    Use the blue tray\n"
+                     "- [x] Count the lids\n- [ ] Label the boxes\n\n"
+                     "<!-- bmeet:short -->\n\n- [ ] Not an exported task")
+        self.saved(self.call(self.transcript))
+        tasks = self.folder / "Meeting tasks.md"
+        expected = ("- [ ] Mark the slots <!-- bmeet-task:2020-02-03_0405-meeting-1 -->\n"
+                    "    - With chalk\n    - Use the blue tray\n"
+                    "    - [[2020-02-03 0405 Tray layout]] · 2020-02-03\n"
+                    "- [ ] Count the lids <!-- bmeet-task:2020-02-03_0405-meeting-2 -->\n"
+                    "    - [[2020-02-03 0405 Tray layout]] · 2020-02-03\n"
+                    "- [ ] Label the boxes <!-- bmeet-task:2020-02-03_0405-meeting-3 -->\n"
+                    "    - [[2020-02-03 0405 Tray layout]] · 2020-02-03\n").encode()
+        self.assertTrue(tasks.exists())
+        self.assertEqual(tasks.read_bytes(), expected)
+        self.assertIs(json.loads(self.state.read_text())[FILENAME]["tasks_added"], True)
+        self.meeting(summary="- [ ] Fill the top shelf")
+        self.saved(self.call("--auto", self.transcript))
+        self.assertEqual(tasks.read_bytes(), expected)
+        tasks.unlink()
+        self.saved(self.call(self.transcript))
+        self.assertFalse(tasks.exists())
+
+    def test_tasks_preserve_every_byte_of_user_edits(self):
+        self.meeting(summary="- [ ] Mark the slots")
+        self.saved(self.call(self.transcript))
+        tasks = self.folder / "Meeting tasks.md"
+        edit = b"- [x] Marked some slots\r\n\r\n  My tally: 3  "
+        tasks.write_bytes(edit)
+        second = self.meeting(title="Lid layout", summary="- [ ] Count the lids",
+                              filename="2020-02-03_0405-meeting-2.md")
+        self.saved(self.call(second), self.folder / "2020-02-03 0405 Lid layout.md")
+        self.assertTrue(tasks.read_bytes().startswith(edit + b"\n"))
+        self.assertIn(b"- [ ] Count the lids <!-- bmeet-task:2020-02-03_0405-meeting-2-1 -->",
+                      tasks.read_bytes())
+
+    def test_tasks_retry_when_changed_during_write(self):
+        # Change the real file after it has been read but before the publish check.
+        loader = SourceFileLoader("bmeet_notes", str(TOOL))
+        spec = spec_from_loader(loader.name, loader)
+        assert spec is not None
+        module = module_from_spec(spec)
+        with patch.dict(sys.modules, {loader.name: module}):
+            loader.exec_module(module)
+        self.meeting(summary="- [ ] Count the lids")
+        tasks = self.folder / "Meeting tasks.md"
+        tasks.write_bytes(b"- [ ] Old task\n")
+        edit = b"- [x] Renamed while saving\r\n"
+        real_write = module.atomic_write
+        attempts = []
+
+        def edit_during_write(path, data, before):
+            if path == tasks:
+                attempts.append(before.data)
+                if len(attempts) == 1:
+                    tasks.write_bytes(edit)
+            return real_write(path, data, before)
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(module, "atomic_write", edit_during_write):
+            self.assertEqual(module.save(self.transcript, self.folder, False), self.note)
+        self.assertEqual(attempts, [b"- [ ] Old task\n", edit])
+        self.assertTrue(tasks.read_bytes().startswith(edit))
+        self.assertEqual(tasks.read_bytes().count(b"- [ ] Count the lids"), 1)
+
+    def test_no_task_entries_do_not_create_tasks_note(self):
+        self.meeting(summary=SUMMARY + "\n\n<!-- bmeet:short -->\n\n- [ ] Not an exported task")
+        self.saved(self.call(self.transcript))
+        self.assertFalse((self.folder / "Meeting tasks.md").exists())
+        self.assertIs(json.loads(self.state.read_text())[FILENAME]["tasks_added"], False)
+
+    def test_tasks_setting_off_leaves_tasks_note_alone(self):
+        self.setting("notes-tasks", "off")
+        self.meeting(summary="- [ ] Mark the slots")
+        self.saved(self.call(self.transcript))
+        tasks = self.folder / "Meeting tasks.md"
+        self.assertFalse(tasks.exists())
+        self.setting("notes-tasks", "on")
+        self.saved(self.call(self.transcript))
+        self.assertTrue(tasks.exists())
 
 
 if __name__ == "__main__":

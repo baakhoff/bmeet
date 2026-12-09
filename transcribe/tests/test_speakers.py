@@ -917,6 +917,21 @@ class MeetingLanguage(unittest.TestCase):
                     if "meeting-language" in line.args[0]]
         self.assertEqual(warnings, ["WARNING: meeting-language: cannot read the model's languages; using auto"])
 
+    def test_meeting_language_with_a_utf8_bom_is_used_without_detection(self):
+        self.setting.write_text("ru", encoding="utf-8-sig")
+        self.assertIn("- **Language:** ru\n", self.speaker_pass())
+        self.assertEqual(self.whisper.calls, [])
+
+    def test_unknown_meeting_language_warning_shows_at_most_40_characters(self):
+        word = "x" * 80
+        self.setting.write_text(word)
+        self.speaker_pass()
+        warnings = [line.args[0] for line in self.log.call_args_list
+                    if "meeting-language" in line.args[0]]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(word[:40], warnings[0])
+        self.assertNotIn(word[:41], warnings[0])
+
     def test_explicit_language_wins_in_each_pass_without_reading_the_setting(self):
         from unittest import mock
 

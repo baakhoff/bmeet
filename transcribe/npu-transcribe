@@ -2768,7 +2768,7 @@ def meeting_language(model_dir: Path) -> str:
     """Read the meeting-only override. A bad setting must not stop a meeting pass."""
     path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "bmeet/meeting-language"
     try:
-        language = path.read_text(encoding="utf-8").split()[0].lower() if path.is_file() else "auto"
+        language = path.read_text(encoding="utf-8-sig").split()[0].lower() if path.is_file() else "auto"
     except (OSError, UnicodeDecodeError, IndexError):
         return "auto"
     if language != "auto":
@@ -2780,7 +2780,7 @@ def meeting_language(model_dir: Path) -> str:
         if language in (known or ()):
             log(f"language: {language} (meeting-language setting; no detection)")
             return language
-        log(f"WARNING: meeting-language {language!r} is not known to the Whisper model; using auto")
+        log(f"WARNING: meeting-language {language[:40]!r} is not known to the Whisper model; using auto")
     return "auto"
 
 

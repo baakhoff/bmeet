@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""The notes CLI against saved, made-up summaries; nothing reads a real meeting."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+TOOL = Path(__file__).resolve().parents[1] / "bmeet-notes"
+FILENAME = "2020-02-03_0405-meeting.md"
+SUMMARY = "#### Result\n\nPut blue trays on the lower shelf."
+TRANSCRIPT = "### Speaker 1\n\n*[00:01]* The blue trays fit below."
+
+
+class NotesTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.home = self.root / "home"
+        self.config = self.root / "config/bmeet"
+        self.folder = self.root / "Tray notes"
+        self.data = self.root / "data"
+        self.meetings = self.home / "Documents/Meetings"
+        self.log = self.root / "notifications.jsonl"
+        for directory in (self.config, self.folder, self.meetings):
+            directory.mkdir(parents=True)
+        # An allowlist: even a broken run has a private home, config, data, runtime and
+        # notification log. No PATH to a desktop or model program; the reader only prints.
+        self.env = {"HOME": str(self.home), "XDG_CONFIG_HOME": str(self.config.parent),
+                    "XDG_DATA_HOME": str(self.data), "BMEET_RUNTIME_ROOT": str(self.root / "run"),
+                    "TMPDIR": str(self.root), "PATH": str(self.root / "no-programs"),
+                    "BMEET_NOTIFY_LOG": str(self.log)}
+        self.setting("interface-language", "en")
+        self.setting("notes-folder", str(self.folder))
+        self.transcript = self.meeting()
+        self.note = self.folder / "2020-02-03 0405 Tray layout.md"
+        self.state = self.data / "bmeet/notes.json"
+
+    def setting(self, name, value):
+        (self.config / name).write_text(value + "\n", encoding="utf-8")
+
+    def meeting(self, title="Tray layout", summary=SUMMARY, filename=FILENAME):
+        path = self.meetings / filename
+        follow_up = f"## Summary\n\n{summary}\n\n" if summary is not None else ""
+        path.write_text(f'# {title}\n\n## Meeting Info\n\n'
+                        '- **Date:** 2020-02-03 04:05\n- **Duration:** 1m 2s\n'
+                        '- **Speakers:** Speaker "1", Shelf: #2\n\n'
+                        f'{follow_up}## Transcript\n\n{TRANSCRIPT}\n', encoding="utf-8")
+        return path
+
+    def call(self, *args):
+        return subprocess.run([sys.executable, "-I", "-B", str(TOOL), *map(str, args)],
+                              env=self.env, capture_output=True, encoding="utf-8", timeout=10)
+
+    def saved(self, result, path=None):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout, f"{path or self.note}\n")
+        self.assertTrue((path or self.note).is_file())
+
+    def silent(self, result):
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertFalse(self.log.exists())
+
+    def refused(self, result, reason):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+        self.assertIn(reason, result.stderr)
+
+    def test_note_name_properties_and_contents(self):
+        self.setting("notes-folder", "~/../Tray notes\n/not/the/first/line")
+        original = self.transcript.read_bytes()
+        self.saved(self.call(self.transcript))
+        self.assertEqual(self.note.read_text(encoding="utf-8"),
+                         '---\ndate: "2020-02-03 04:05"\nduration: "1m 2s"\nspeakers:\n'
+                         '  - "Speaker \\"1\\""\n  - "Shelf: #2"\n'
+                         f'source: {json.dumps(str(self.transcript))}\n---\n\n'
+                         f'# Tray layout\n\n{SUMMARY}\n\n## Transcript\n\n{TRANSCRIPT}\n')
+        self.assertEqual(self.transcript.read_bytes(), original)
+        record = json.loads(self.state.read_text())[FILENAME]
+        self.assertEqual(record, {"path": str(self.note),
+                                  "sha256": hashlib.sha256(self.note.read_bytes()).hexdigest(),
+                                  "tasks_added": False})
+
+    def test_transcript_off_keeps_full_follow_up(self):
+        self.setting("notes-transcript", "off")
+        summary = SUMMARY + "\n\n<!-- bmeet:short -->\n\nBlue trays below."
+        self.meeting(summary=summary)
+        self.saved(self.call(self.transcript))
+        self.assertTrue(self.note.read_text().endswith(summary + "\n"))
+
+    def test_unsafe_title(self):
+        title = '. / \\ : * ? " < > | # ^ [ ] ' + 'Box' * 40
+        self.meeting(title=title)
+        result = self.call(self.transcript)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = Path(result.stdout.rstrip("\n"))
+        self.assertEqual(path.parent, self.folder)
+        name = path.stem.removeprefix("2020-02-03 0405 ")
+        self.assertTrue(name.startswith("Box"), name)
+        self.assertLessEqual(len(name), 80)
+        self.assertFalse(re.search(r'[/\\:*?"<>|#^\[\]]', name))
+        self.assertIn(f"# {title}\n", path.read_text())
+
+    def test_cyrillic_title(self):
+        self.meeting(title="Полки для образцов")
+        self.saved(self.call(self.transcript), self.folder / "2020-02-03 0405 Полки для образцов.md")
+
+    def test_multibyte_title_fits_a_filename(self):
+        self.meeting(title="🟦" * 80)
+        result = self.call(self.transcript)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = Path(result.stdout.rstrip("\n"))
+        self.assertTrue(path.is_file())
+        self.assertLessEqual(len(os.fsencode(path.name)), 255)
+
+    def test_auto_saves_new_note(self):
+        self.saved(self.call("--auto", self.transcript))
+
+    def test_unchanged_note_is_refreshed(self):
+        for flags, body in (((), "First refresh."), (("--auto",), "Second refresh.")):
+            old = self.call(self.transcript)
+            self.saved(old)
+            self.meeting(summary=body)
+            self.saved(self.call(*flags, self.transcript))
+            self.assertIn(body, self.note.read_text())
+        self.assertEqual(list(self.folder.iterdir()), [self.note])
+
+    def test_edited_note_is_never_replaced(self):
+        self.saved(self.call(self.transcript))
+        edit = b"Personal notes\r\n"
+        self.note.write_bytes(edit)
+        self.meeting(summary="New follow-up.")
+        self.silent(self.call("--auto", self.transcript))
+        self.refused(self.call(self.transcript), str(self.note))
+        self.assertEqual(self.note.read_bytes(), edit)
+        self.assertEqual(list(self.folder.iterdir()), [self.note])
+
+    def test_removed_note_is_only_recreated_on_request(self):
+        self.saved(self.call(self.transcript))
+        moved = self.note.with_name("Kept elsewhere.md")
+        self.note.rename(moved)
+        before = moved.read_bytes()
+        self.silent(self.call("--auto", self.transcript))
+        self.assertFalse(self.note.exists())
+        self.meeting(summary="New follow-up.")
+        self.saved(self.call(self.transcript))
+        self.assertIn("New follow-up.", self.note.read_text())
+        self.assertEqual(moved.read_bytes(), before)
+
+    def test_foreign_note_and_dangling_link_get_numbered(self):
+        self.note.write_bytes(b"Do not replace me.\n")
+        second = self.note.with_stem(self.note.stem + " (2)")
+        second.symlink_to(self.root / "missing.md")
+        third = self.note.with_stem(self.note.stem + " (3)")
+        self.saved(self.call(self.transcript), third)
+        self.assertEqual(self.note.read_bytes(), b"Do not replace me.\n")
+        self.assertTrue(second.is_symlink())
+        self.assertFalse((self.root / "missing.md").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

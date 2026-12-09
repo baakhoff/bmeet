@@ -613,6 +613,60 @@ RU: dict[str, str | tuple[str, str, str]] = {
         "BMeet останавливает встречу и сохраняет записанное. Чтобы продолжить, начните новую.",
     "Meeting start or stop already running": "Встреча уже начинается или останавливается",
     "Press again in a moment if you meant another one.": "Если вы хотели другое, нажмите еще раз чуть позже.",
+    # -- Slack (bmeet-slack: its reasons, details and notification)
+    "Settings → Sharing": "Настройки → Выгрузка",
+    "the settings files (docs/slack.md)": "файлы настроек (docs/slack.md)",
+    "Follow-up not sent to Slack": "Резюме встречи не отправлено в Slack",
+    "Sending to Slack is off": "Отправка в Slack выключена",
+    "sending to Slack is off: turn it on in {where}": "отправка в Slack выключена: включите ее: {where}",
+    "Sent to {dest} in Slack": "Отправлено в Slack: {dest}",
+    "Sent to {dest} in Slack, continued in its thread": "Отправлено в Slack: {dest}, продолжение в ветке",
+    "{dest} is not a Slack channel or member ID, nor a channel's link: copy it from Slack (docs/slack.md)":
+        "{dest} не ID канала или участника Slack и не ссылка на канал: скопируйте его в Slack (docs/slack.md)",
+    "slack-me is a channel: automatic follow-ups go to a person, so set your own member ID in {where}":
+        "в slack-me указан канал: резюме сами отправляются только человеку, укажите свой ID участника: {where}",
+    "slack-me is not a member ID: set your own member ID in {where}":
+        "в slack-me не ID участника: укажите свой ID участника: {where}",
+    "slack-people cannot be read: nobody is mentioned": "не удается прочитать slack-people: никто не упомянут",
+    "slack-people: skipped, not Name = MEMBERID: line {lines}":
+        "slack-people: пропущено, не в виде Name = MEMBERID: строка {lines}",
+    "slack-people: {name} is listed for two members and is not mentioned":
+        "slack-people: {name} указан у двух участников и не упоминается",
+    "no Slack token is saved: add one in {where}": "токен Slack не сохранен: добавьте его: {where}",
+    "no Slack token is saved": "токен Slack не сохранен",
+    "the token file {path} is readable by others: run chmod 600 on it":
+        "файл токена {path} могут читать другие: выполните для него chmod 600",
+    "that is a personal token (xoxp-): BMeet would write as you. Copy the app's Bot User OAuth Token, which "
+    "starts with xoxb-": "это личный токен (xoxp-): BMeet писал бы от вашего имени. Скопируйте Bot User OAuth "
+                         "Token приложения, он начинается с xoxb-",
+    "that is a rotating token, which stops working within hours: turn token rotation off for the app and copy "
+    "its Bot User OAuth Token": "это сменяемый токен, он перестает работать через несколько часов: выключите "
+                                "token rotation в приложении и скопируйте его Bot User OAuth Token",
+    "that is not a bot token: copy the app's Bot User OAuth Token, which starts with xoxb-":
+        "это не токен бота: скопируйте Bot User OAuth Token приложения, он начинается с xoxb-",
+    "that does not look like a Slack bot token": "это не похоже на токен бота Slack",
+    "the token could not be saved in the Keychain": "токен не удалось сохранить в Связке ключей",
+    "the token could not be removed from the Keychain": "токен не удалось удалить из Связки ключей",
+    "the certificate of {host} could not be checked: {why}": "сертификат {host} не удалось проверить: {why}",
+    "the BMeet app is not in {dest}: add it to the channel (/invite and the app's name)":
+        "приложения BMeet нет в {dest}: добавьте его в канал (/invite и имя приложения)",
+    "Slack has no {dest} that the app can see: check the ID or link, and add the app to a private channel":
+        "в Slack нет {dest}, видимого приложению: проверьте ID или ссылку, в закрытый канал добавьте приложение",
+    "{dest} is archived": "{dest} в архиве",
+    "Slack refused the token, or it was revoked: make a new one and save it in {where}":
+        "Slack отклонил токен, или он отозван: создайте новый и сохраните его: {where}",
+    "the Slack app lacks the {scope} permission: add it under OAuth & Permissions and reinstall the app":
+        "у приложения Slack нет разрешения {scope}: добавьте его в разделе OAuth & Permissions и "
+        "переустановите приложение",
+    "the Slack app's Messages tab is off: turn it on under App Home, then try again":
+        "вкладка Messages приложения Slack выключена: включите ее в разделе App Home и попробуйте еще раз",
+    "Slack asks to slow down: try again in {seconds} s": "Slack просит отправлять реже: попробуйте через {seconds} с",
+    "Slack refused the message: {why}": "Slack отклонил сообщение: {why}",
+    "only {sent} of {total} parts arrived in {dest}: {why}":
+        "в {dest} дошла только часть сообщения ({sent} из {total}): {why}",
+    "The token works in {workspace}. Set slack-me to get a test message":
+        "Токен работает в {workspace}. Укажите slack-me, чтобы получить тестовое сообщение",
+    "The connection works: a test message went to {me}": "Соединение работает: тестовое сообщение отправлено: {me}",
     # -- summaries (bmeet-summarize: its reasons, details and notifications)
     "Settings → Summaries": "Настройки → Резюме",
     "the settings files (docs/summaries.md)": "файлы настроек (docs/summaries.md)",

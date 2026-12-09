@@ -168,7 +168,8 @@ class FakeSlack:
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 for name, value in headers.items():
                     self.send_header(name, value)
-                self.send_header("Content-Length", str(len(data)))
+                if "Content-Length" not in headers:      # (a longer one given: the answer breaks off)
+                    self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -421,11 +422,11 @@ class MessageTests(RigCase):
 
     def test_a_combining_mark_or_a_joiner_next_to_a_name_makes_another_word(self):
         self.rig.people("Cafe = U0FAKECAFE1\nAnna = U0FAKEANNA1\n")
-        self.send("Cafe\u0301 opens, e\u0301Anna and Anna\u0308 too; Anna\u200dBen, Ben\u200dAnna, Anna\u2060x. "
-                  "Cafe and Anna stay mentioned.\n")
+        self.send("Cafe\u0301 opens, e\u0301Anna and Anna\u0308 too; Anna\u200dBen, Ben\u200dAnna, Anna\u2060x, "
+                  "Anna\u200cx, x\u200cCafe. Cafe and Anna stay mentioned.\n")
         text = self.rig.slack.posts()[0]["text"]
-        self.assertIn("Cafe\u0301 opens, e\u0301Anna and Anna\u0308 too; Anna\u200dBen, Ben\u200dAnna, Anna\u2060x. "
-                      "<@U0FAKECAFE1> and <@U0FAKEANNA1> stay mentioned.", text)
+        self.assertIn("Cafe\u0301 opens, e\u0301Anna and Anna\u0308 too; Anna\u200dBen, Ben\u200dAnna, Anna\u2060x, "
+                      "Anna\u200cx, x\u200cCafe. <@U0FAKECAFE1> and <@U0FAKEANNA1> stay mentioned.", text)
         self.assertEqual(len(re.findall(r"<@", text)), 2)
 
     def test_no_mentions_sends_none(self):
@@ -494,6 +495,27 @@ class MessageTests(RigCase):
         posts = self.rig.slack.posts()
         self.assertGreaterEqual(len(posts), 3)
         self.assertEqual(" ".join(post["text"] for post in posts).split()[4:], words)    # (after the title and date)
+
+    def test_a_token_written_in_the_meeting_is_neither_sent_nor_previewed(self):
+        written = (TOKEN, "xapp-1-A0FAKEAPP01-not-a-real-token", "xoxe.xoxp-1-not-a-real-token-either",
+                   "xwfp-not-a-real-token-at-all", "xoxa-2-not-a-real-token")
+        path = self.rig.meeting(meeting_text(f"- The keys {written[1]} and {written[2]} were pasted by mistake.\n"
+                                             f"- So were {written[3]}, {written[4]} and ({TOKEN}).\n",
+                                             title=f"Keys {TOKEN} check"))
+        preview = self.rig.run("--preview", str(path))
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(self.rig.slack.requests, [])
+        p = self.rig.run(str(path), "--to", CHANNEL)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        [request] = self.rig.slack.requests
+        sent = request["body"]["text"]
+        self.assertEqual(self.rig.run("--preview", str(path)).stdout, preview.stdout)
+        for text in (preview.stdout, request["raw"]):
+            self.assertNotIn("not-a-real-token", text)
+        self.assertEqual(preview.stdout.rstrip("\n"), sent)       # (the preview is still what is sent)
+        self.assertEqual(sent.count("(token)"), 6)
+        self.assertIn("*Keys (token) check*", sent)
+        self.assertIn("• So were (token), (token) and ((token)).", sent)
 
     def test_preview_prints_the_message_with_no_request_and_no_token_read(self):
         self.rig.people("Anna = U0FAKEANNA1\n")
@@ -572,6 +594,41 @@ class SendTests(RigCase):
             self.assertEqual(p.returncode, 1, dest)
             self.assertEqual(len(p.stderr.strip().splitlines()), 1, p.stderr)
             self.assertIn("is a link to a message, not to a channel: copy the channel's link", p.stderr, dest)
+        self.assertEqual(self.rig.slack.requests, [])
+
+    def test_a_channel_link_is_taken_only_in_its_two_exact_forms(self):
+        team = "https://example-team.slack.com/archives/C0FAKECHAN1"
+        client = "https://app.slack.com/client/T0FAKETEAM1/C0FAKECHAN2"
+        for dest, channel in ((team + "/", CHANNEL), ("https://EXAMPLE-TEAM.Slack.COM/archives/C0FAKECHAN1", CHANNEL),
+                              ("https://slack.com/archives/C0FAKECHAN1", CHANNEL), (client + "/", "C0FAKECHAN2"),
+                              ("https://APP.SLACK.COM/client/T0FAKETEAM1/C0FAKECHAN2", "C0FAKECHAN2")):
+            p = self.rig.run(self.path, "--to", dest)
+            self.assertEqual(p.returncode, 0, (dest, p.stderr))
+            self.assertEqual(self.rig.slack.posts()[-1]["channel"], channel)
+        self.rig.slack.requests.clear()
+        for dest in (team + "?thread_ts=", team + "?", team + "?cid=C0FAKECHAN1", team + "#", team + "#thread",
+                     team + "//", client + "?", client + "#x", client + "//",
+                     "https://user@example-team.slack.com/archives/C0FAKECHAN1",
+                     "https://example-team.slack.com:443/archives/C0FAKECHAN1",
+                     "https://example-team.slack.com:8443/archives/C0FAKECHAN1",
+                     "https://example-team.slack.com//archives/C0FAKECHAN1",
+                     "https://example-team.slack.com/archives//C0FAKECHAN1",
+                     "https://example-team.slack.com/arch\tives/C0FAKECHAN1",
+                     "https://example-team.slack.com/archives/ C0FAKECHAN1",
+                     "https://t\u00e9st.slack.com/archives/C0FAKECHAN1",
+                     "https://example-team.slack.com./archives/C0FAKECHAN1",
+                     "https://.slack.com/archives/C0FAKECHAN1",
+                     "https://example-team.slack.com/client/T0FAKETEAM1/C0FAKECHAN2",
+                     "https://app.slack.com/client/t0faketeam1/C0FAKECHAN2",
+                     "https://app.slack.com/client/C0FAKECHAN2", "https://app.slack.com/client//C0FAKECHAN2",
+                     "https://app.slack.com/client/T0FAKETEAM1//C0FAKECHAN2",
+                     "https://example-team.slack.com/archives/C0FAKECHAN1%2Fp1700000000000100",
+                     "HTTPS://example-team.slack.com/archives/C0FAKECHAN1"):
+            p = self.rig.run(self.path, "--to", dest)
+            self.assertEqual(p.returncode, 1, dest)
+            self.assertEqual(len(p.stderr.strip().splitlines()), 1, (dest, p.stderr))
+            self.assertRegex(p.stderr, r"(is a link to a message, not to a channel|is not a Slack channel or member ID, "
+                                       r"nor a channel's link): copy", dest)
         self.assertEqual(self.rig.slack.requests, [])
 
     def test_slack_answers_become_reasons_a_person_can_act_on(self):
@@ -699,6 +756,17 @@ class SendTests(RigCase):
         self.assertGreater(len(posts), 1)
         self.assertEqual({(x["channel"], x.get("thread_ts")) for x in posts[1:]}, {(CHANNEL, first)})
 
+    def test_a_ts_not_in_slacks_form_stops_the_thread_like_a_missing_one(self):
+        path = str(self.rig.meeting(meeting_text("\n".join(f"- Point {n}: " + "text " * 40 for n in range(60)))))
+        for ts in ("bad!", "1700000000", "1700000000.", ".000001", "1700000000.000001x", " 1700000000.000001",
+                   "1.2.3", 1700000000.000001):
+            self.rig.slack.requests.clear()
+            self.rig.slack.script["chat.postMessage"] = [(200, {"ok": True, "channel": CHANNEL, "ts": ts}, {})]
+            p = self.rig.run(path, "--to", CHANNEL)
+            self.assertEqual(p.returncode, 1, ts)
+            self.assertIn("Slack's answer did not say where the first part is, so the other", p.stderr, ts)
+            self.assertEqual(len(self.rig.slack.posts()), 1, ts)
+
     def test_a_file_without_a_summary_is_refused(self):
         path = self.rig.meeting(meeting_text().split("## Summary")[0] + "## Transcript\n\n### You\n\n*[00:00:01]* Hi.\n")
         p = self.rig.run(str(path), "--to", CHANNEL)
@@ -799,6 +867,24 @@ class TokenTests(RigCase):
                 self.assertNoToken(p.stdout, p.stderr)
         self.assertEqual(self.rig.slack.requests, [])
 
+    def test_a_key_file_too_long_for_a_token_or_blank_is_damaged(self):
+        self.rig.set("slack", "on")
+        key = self.rig.data / "bmeet/keys/slack"
+        key.parent.mkdir(parents=True, mode=0o700)
+        path = str(self.rig.meeting())
+        for text in (TOKEN + " " * 4096 + "\nnot part of a token\n", TOKEN + "\n" + " " * 400 + "\n", "", "\n  \n"):
+            key.write_text(text)
+            key.chmod(0o600)
+            for args in ([path, "--to", CHANNEL], ["--check", "--test"]):
+                p = self.rig.run(*args)
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertIn("the saved Slack token is damaged: save it again in", p.stdout + p.stderr, len(text))
+                self.assertNoToken(p.stdout, p.stderr)
+        self.assertEqual(self.rig.slack.requests, [])
+        key.write_text(TOKEN + "\n")            # (the same file with the token alone is taken)
+        self.assertEqual(self.rig.run(path, "--to", CHANNEL).returncode, 0)
+        self.assertEqual(len(self.rig.slack.posts()), 1)
+
     def test_every_text_goes_out_through_one_function_that_takes_the_token_out(self):
         mod = load_tool()
         odd = "Qq7-made-up-secret"          # (not shaped like a token: only its exact text can be known)
@@ -839,8 +925,10 @@ class TokenTests(RigCase):
         p = self.rig.run("--auto", str(named))
         self.assertEqual(p.returncode, 1)
         self.assertEqual(len(self.rig.notifications()), 1)
-        self.assertEqual(len(self.rig.sent_log()), 1)
-        self.assertNoToken(p.stdout, p.stderr)     # (and in slack.json and the notification: everything written)
+        # (slack.json keeps the file's exact name, which is the meeting; only what is shown is cleaned)
+        self.assertEqual([e["file"] for e in self.rig.sent_log()], [f"2026-11-30_1000-{TOKEN}.md"])
+        (self.rig.data / "bmeet/slack.json").unlink()
+        self.assertNoToken(p.stdout, p.stderr)     # (and in the notification: everything else written)
 
     def test_no_command_ends_in_a_traceback_or_says_what_an_error_held(self):
         self.rig.ready(me=ME)
@@ -992,6 +1080,37 @@ class AutoTests(RigCase):
         self.assertEqual(self.rig.run("--auto", path).returncode, 0)
         self.assertEqual(len(self.rig.slack.posts()), 2)
 
+    def test_two_meetings_whose_file_names_differ_are_two_meetings(self):
+        (self.rig.data / "bmeet/slack.json").write_text(json.dumps({"sent": [{"file": "old\tname.md", "x": [1]}]}),
+                                                        encoding="utf-8")
+        names = ("2026-11-30_1000-same name.md", "2026-11-30_1000-same  name.md", "2026-11-30_1000-same\tname.md")
+        paths = [str(self.rig.meeting(name=n)) for n in names]
+        for path in paths + paths:
+            p = self.rig.run("--auto", path)
+            self.assertEqual((p.returncode, p.stderr), (0, ""), path)
+        self.assertEqual(len(self.rig.slack.posts()), 3)
+        sent = self.rig.sent_log()
+        self.assertEqual(sent[0], {"file": "old\tname.md", "x": [1]})     # (kept as it was)
+        self.assertEqual([e["file"] for e in sent[1:]], list(names))
+
+    def test_an_answer_that_breaks_off_is_no_network_and_counted_like_any_failure(self):
+        path = str(self.rig.meeting(meeting_text("\n".join(f"- Point {n}: " + "text " * 40 for n in range(60)))))
+        first = (200, {"ok": True, "channel": "D0FAKEDM001", "ts": "1700000000.000001"}, {})
+        broken = (200, {"ok": True, "channel": "D0FAKEDM001", "ts": "1700000000.000002"}, {"Content-Length": "999"})
+        self.rig.slack.script["chat.postMessage"] = [first, broken]
+        p = self.rig.run(path, "--to", ME)
+        self.assertEqual(p.returncode, 1)
+        self.assertRegex(p.stderr, r"\Abmeet-slack: only 1 of \d+ parts arrived in U0FAKEME001: 127\.0\.0\.1 cannot be "
+                                   r"reached: check the network connection\n\Z")
+        self.rig.slack.script["chat.postMessage"] = [first, broken]
+        p = self.rig.run("--auto", path)
+        self.assertEqual(p.returncode, 1)
+        [note] = self.rig.notifications()
+        self.assertRegex(note["body"], r"only 1 of \d+ parts arrived in U0FAKEME001: 127\.0\.0\.1 cannot be reached")
+        self.assertEqual([(e["kind"], e["parts"]) for e in self.rig.sent_log()], [("asked", 1), ("auto", 1)])
+        self.assertEqual(self.rig.run("--auto", path).returncode, 0)      # (part of it arrived: not sent again)
+        self.assertEqual(len(self.rig.slack.posts()), 4)
+
     def test_a_channel_in_slack_me_is_refused_because_automatic_follow_ups_go_to_a_person(self):
         for value in (CHANNEL, "https://example-team.slack.com/archives/C0FAKECHAN1"):
             self.rig.set("slack-me", value)
@@ -1078,6 +1197,20 @@ class CheckTests(RigCase):
         self.rig.set("interface-language", "ru")
         p = self.rig.run("--check", "--json", "--localized")
         self.assertIn("в slack-me указан канал", json.loads(p.stdout)["detail"])
+
+    def test_check_test_is_not_ready_when_its_test_line_is_refused(self):
+        self.rig.ready(me=ME)
+        self.assertTrue(self.rig.check()["ready"])
+        for error, why in (("messages_tab_disabled", "the Slack app's Messages tab is off: turn it on under App Home"),
+                           ("channel_not_found", "Slack has no U0FAKEME001 that the app can see")):
+            self.rig.slack.requests.clear()
+            self.rig.slack.script["chat.postMessage"] = [(200, {"ok": False, "error": error}, {})]
+            result = self.rig.check("--test")
+            self.assertEqual([r["method"] for r in self.rig.slack.requests], ["auth.test", "chat.postMessage"])
+            self.assertEqual((result["ready"], result["token"], result["workspace"], result["me"]),
+                             (False, True, "Example Team", ME), error)
+            self.assertIn(why, result["detail"])
+            self.assertNotIn("The connection works", result["detail"])
 
     def test_check_test_without_a_member_id_asks_who_the_token_is_and_sends_nothing(self):
         self.rig.ready()

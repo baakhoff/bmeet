@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+import errno
 import fcntl
 import hashlib
 from itertools import count
@@ -167,27 +168,65 @@ def snapshot(path):
         return Snapshot(f.read(), info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode))
 
 
-def atomic_write(path, data, before):
-    fd, name = tempfile.mkstemp(prefix=".bmeet-notes-", dir=path.parent)
+def write_file(fd, data, mode=None):
+    with os.fdopen(fd, "wb", closefd=False) as f:
+        f.write(data)
+        if mode is not None:
+            os.fchmod(fd, mode)
+        f.flush()
+        os.fsync(fd)
+
+
+def create_exclusive(path, data):
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            if before is not None:
-                os.fchmod(f.fileno(), before.mode)
-            f.flush()
-            os.fsync(f.fileno())
-        if before is None:
-            # A replace could clobber a file made by another app after the name was chosen.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        raise Changed from None
+    try:
+        info = os.fstat(fd)
+        try:
+            write_file(fd, data)
+        except BaseException:
+            # Keep the descriptor open to pin its inode. Do not remove a replacement.
             try:
-                os.link(name, path)
-            except FileExistsError:
-                raise Changed from None
-        else:
-            if snapshot(path) != before:
-                raise Changed
-            os.replace(name, path)
+                current = path.lstat()
+                if os.path.samestat(current, info):
+                    path.unlink()
+            except OSError:
+                pass
+            raise
     finally:
-        Path(name).unlink(missing_ok=True)
+        os.close(fd)
+
+
+def atomic_write(path, data, before, *, record=False):
+    try:
+        fd, name = tempfile.mkstemp(prefix=".bmeet-notes-", dir=path.parent)
+        try:
+            try:
+                write_file(fd, data, before.mode if before is not None else None)
+            finally:
+                os.close(fd)
+            if before is None and not record:
+                # Publish a complete file, but never take a name another app just used.
+                try:
+                    os.link(name, path)
+                except FileExistsError:
+                    raise Changed from None
+                except OSError as exc:
+                    if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM,
+                                         errno.EXDEV, errno.ENOSYS, errno.EMLINK}:
+                        raise
+                    create_exclusive(path, data)
+            else:
+                if snapshot(path) != before:
+                    raise Changed
+                os.replace(name, path)
+        finally:
+            Path(name).unlink(missing_ok=True)
+    except OSError as exc:
+        # Report the destination, not a descriptor or the temporary file's name.
+        raise OSError(exc.errno, exc.strerror or os.strerror(errno.EIO), path) from None
 
 
 @contextmanager
@@ -292,7 +331,7 @@ def load_records(path, before):
 
 
 def save_records(path, records, before):
-    atomic_write(path, (json.dumps(records, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), before)
+    atomic_write(path, (json.dumps(records, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), before, record=True)
 
 
 def save(source, folder, auto):

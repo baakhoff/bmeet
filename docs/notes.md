@@ -39,9 +39,11 @@ Write the value on the first line of each file under `~/.config/bmeet/` on macOS
 - **Refreshes:** BMeet only replaces a note that still matches what it wrote. It keeps the note's
   existing path on a refresh. If you edited the note, an explicit save says which file it left
   alone. If the old path is gone or no longer in the chosen folder, only an explicit save makes
-  a replacement note. New notes need a filesystem that supports hard links: BMeet uses one to
-  publish the finished file only if its name is still free. Refreshes use a same-folder replace
-  after checking that the old file still matches the bytes BMeet read.
+  a replacement note. BMeet publishes a finished new note with a hard link so it cannot take a
+  name another app just used. If the folder does not support hard links, BMeet creates the name
+  exclusively and writes to it directly, so a new note there may be visible before it is complete.
+  Refreshes use a same-folder replace after checking that the old file still matches the bytes
+  BMeet read.
 - **The tasks note:** `Meeting tasks.md` is a flat Markdown checklist. Each entry has a stable
   `<!-- bmeet-task:STEM-N -->` comment, its detail lines if any, and a `[[meeting note]]` link with
   the date. Tick tasks off, move them around, edit them or delete them. Once the meeting's tasks

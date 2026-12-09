@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The notes CLI against saved, made-up summaries; nothing reads a real meeting."""
 
+import errno
 import hashlib
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -62,6 +63,23 @@ class NotesTest(unittest.TestCase):
     def call(self, *args):
         return subprocess.run([sys.executable, "-I", "-B", str(TOOL), *map(str, args)],
                               env=self.env, capture_output=True, encoding="utf-8", timeout=10)
+
+    def load_tool(self):
+        loader = SourceFileLoader("bmeet_notes", str(TOOL))
+        spec = spec_from_loader(loader.name, loader)
+        assert spec is not None
+        module = module_from_spec(spec)
+        with patch.dict(sys.modules, {loader.name: module}):
+            loader.exec_module(module)
+        return module
+
+    def run_tool(self, module, *args):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        out, err = StringIO(), StringIO()
+        with patch.dict(os.environ, self.env, clear=True), redirect_stdout(out), redirect_stderr(err):
+            code = module.main(list(map(str, args)))
+        return subprocess.CompletedProcess(args, code, out.getvalue(), err.getvalue())
 
     def saved(self, result, path=None):
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -170,6 +188,148 @@ class NotesTest(unittest.TestCase):
         self.assertTrue(second.is_symlink())
         self.assertFalse((self.root / "missing.md").exists())
 
+    def test_saves_without_hard_links(self):
+        module = self.load_tool()
+        for number in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.EXDEV, errno.ENOSYS, errno.EMLINK}:
+            with self.subTest(errno=number):
+                self.meeting(summary="- [ ] Count the lids")
+                with patch.object(os, "link", side_effect=OSError(number, os.strerror(number))):
+                    self.saved(self.run_tool(module, self.transcript))
+                self.assertIn("Count the lids", self.note.read_text())
+                tasks = self.folder / "Meeting tasks.md"
+                self.assertIn("Count the lids", tasks.read_text())
+                self.assertEqual(set(self.folder.iterdir()), {self.note, tasks})
+                for path in (self.note, tasks, self.state):
+                    path.unlink()
+
+    def test_note_name_taken_before_exclusive_create(self):
+        module = self.load_tool()
+        real_open = os.open
+        foreign = b"Do not replace this.\n"
+
+        def open_after_edit(path, flags, *args, **kwargs):
+            if path == self.note and flags & os.O_CREAT:
+                self.note.write_bytes(foreign)
+            return real_open(path, flags, *args, **kwargs)
+
+        with patch.object(os, "open", open_after_edit), patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "")):
+            self.saved(self.run_tool(module, self.transcript), self.note.with_stem(self.note.stem + " (2)"))
+        self.assertEqual(self.note.read_bytes(), foreign)
+
+    def test_failed_exclusive_write_cleans_up_only_its_file(self):
+        module = self.load_tool()
+        real_fsync = os.fsync
+        own_file = None
+        foreign = b"An edit saved under the old name.\n"
+
+        def fail_fsync(fd):
+            info = os.fstat(fd)
+            if not self.note.exists() or self.note.stat().st_ino != info.st_ino:
+                return real_fsync(fd)
+            if own_file is not None:
+                self.note.rename(own_file)
+                self.note.write_bytes(foreign)
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "")), patch.object(os, "fsync", fail_fsync):
+            result = self.run_tool(module, self.transcript)
+            self.refused(result, str(self.note))
+            self.assertNotIn(".bmeet-notes-", result.stderr)
+            self.assertEqual(list(self.folder.iterdir()), [])
+            own_file = self.root / "Moved during save.md"
+            result = self.run_tool(module, self.transcript)
+            self.refused(result, str(self.note))
+            self.assertEqual(self.note.read_bytes(), foreign)
+            self.assertEqual(list(self.folder.iterdir()), [self.note])
+        self.assertFalse(self.state.exists())
+
+    def test_unexpected_link_error_names_final_path(self):
+        module = self.load_tool()
+        with patch.object(os, "link", side_effect=OSError(errno.EIO, "I/O error")):
+            result = self.run_tool(module, self.transcript)
+        self.refused(result, str(self.note))
+        self.assertNotIn(".bmeet-notes-", result.stderr)
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_note_name_taken_while_saving(self):
+        module = self.load_tool()
+        foreign = b"A note made while BMeet was saving.\n"
+        real_fsync = os.fsync
+
+        def sync_after_edit(fd):
+            real_fsync(fd)
+            if not self.note.exists():
+                self.note.write_bytes(foreign)
+
+        with patch.object(os, "fsync", sync_after_edit):
+            self.saved(self.run_tool(module, self.transcript), self.note.with_stem(self.note.stem + " (2)"))
+        self.assertEqual(self.note.read_bytes(), foreign)
+
+    def test_concurrent_auto_saves_keep_every_note_and_task(self):
+        # Rendezvous after reading each follow-up. Then stretch the first empty state
+        # read: without the lock every process sees that same empty record.
+        script = '''
+import runpy, sys, time
+from pathlib import Path
+from unittest.mock import patch
+
+tool, gate, total, name = sys.argv[1:]
+gate, total = Path(gate), int(total)
+cli = runpy.run_path(tool)["main"]
+ns = cli.__globals__
+read, snapshot = ns["follow_up"], ns["snapshot"]
+
+def meet(phase, seconds):
+    (gate / (phase + name)).touch()
+    until = time.monotonic() + seconds
+    while len(list(gate.glob(phase + "*"))) < total and time.monotonic() < until:
+        time.sleep(0.01)
+    return len(list(gate.glob(phase + "*"))) == total
+
+def read_together(source):
+    result = read(source)
+    if not meet("reader-", 8):
+        raise RuntimeError("The test processes did not meet.")
+    return result
+
+def read_state(path):
+    found = snapshot(path)
+    if path.name == "notes.json" and found is None:
+        meet("state-", 2)
+    return found
+
+with patch.dict(ns, follow_up=read_together, snapshot=read_state):
+    sys.exit(cli(["--auto", name]))
+'''
+        gate = self.root / "barriers"
+        gate.mkdir()
+        paths = [self.meeting(title="Shelf plan", summary=f"- [ ] Count tray {n}",
+                              filename=f"2020-02-03_0405-meeting-{n}.md") for n in range(5)]
+        children = []
+        try:
+            for path in paths:
+                argv = [sys.executable, "-I", "-B", "-c", script, str(TOOL), str(gate), str(len(paths)), path.name]
+                children.append(subprocess.Popen(argv, cwd=self.meetings, env=self.env,
+                                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8"))
+            for child in children:
+                out, err = child.communicate(timeout=15)
+                self.saved(subprocess.CompletedProcess(child.args, child.returncode, out, err), Path(out.strip()))
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate()
+        records = json.loads(self.state.read_text())
+        self.assertEqual(set(records), {path.name for path in paths})
+        self.assertEqual(len({record["path"] for record in records.values()}), len(paths))
+        self.assertTrue(all(record["tasks_added"] for record in records.values()))
+        tasks = (self.folder / "Meeting tasks.md").read_text()
+        self.assertEqual(tasks.count("<!-- bmeet-task:"), len(paths))
+        for path in paths:
+            self.assertEqual(tasks.count(f"<!-- bmeet-task:{path.stem}-1 -->"), 1)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(len(list(self.folder.iterdir())), len(paths) + 1)
+
     def test_tasks_are_linked_once_even_if_deleted(self):
         self.meeting(summary=SUMMARY + "\n\n- [ ] Mark the slots\n    With chalk\n    Use the blue tray\n"
                      "- [x] Count the lids\n- [ ] Label the boxes\n\n"
@@ -208,12 +368,7 @@ class NotesTest(unittest.TestCase):
 
     def test_tasks_retry_when_changed_during_write(self):
         # Change the real file after it has been read but before the publish check.
-        loader = SourceFileLoader("bmeet_notes", str(TOOL))
-        spec = spec_from_loader(loader.name, loader)
-        assert spec is not None
-        module = module_from_spec(spec)
-        with patch.dict(sys.modules, {loader.name: module}):
-            loader.exec_module(module)
+        module = self.load_tool()
         self.meeting(summary="- [ ] Count the lids")
         tasks = self.folder / "Meeting tasks.md"
         tasks.write_bytes(b"- [ ] Old task\n")
@@ -221,12 +376,12 @@ class NotesTest(unittest.TestCase):
         real_write = module.atomic_write
         attempts = []
 
-        def edit_during_write(path, data, before):
+        def edit_during_write(path, data, before, **kwargs):
             if path == tasks:
                 attempts.append(before.data)
                 if len(attempts) == 1:
                     tasks.write_bytes(edit)
-            return real_write(path, data, before)
+            return real_write(path, data, before, **kwargs)
 
         with patch.dict(os.environ, self.env, clear=True), patch.object(module, "atomic_write", edit_during_write):
             self.assertEqual(module.save(self.transcript, self.folder, False), self.note)

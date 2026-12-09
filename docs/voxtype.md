@@ -1,6 +1,6 @@
 # Dictation and meetings: how the voxtype setup works
 
-BMeet for Linux is not supported for now — see the [notice in the README](../README.md).
+BMeet for Linux is not supported for now: see the [notice in the README](../README.md).
 
 [voxtype](https://github.com/peteonrails/voxtype) 1.1.0 does the dictation and meeting
 recording. BMeet installs it so that Whisper runs on the Intel NPU through

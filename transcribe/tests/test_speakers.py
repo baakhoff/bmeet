@@ -908,6 +908,15 @@ class MeetingLanguage(unittest.TestCase):
                 else:
                     self.setting.unlink(missing_ok=True)
 
+    def test_malformed_model_language_list_does_not_stop_the_meeting(self):
+        self.setting.write_text("ru")
+        (self.model / "generation_config.json").write_text('{"lang_to_id": null}')
+        self.assertIn("- **Language:** en\n", self.speaker_pass())
+        self.assertTrue(any(call[0] == "free" for call in self.whisper.calls))
+        warnings = [line.args[0] for line in self.log.call_args_list
+                    if "meeting-language" in line.args[0]]
+        self.assertEqual(warnings, ["WARNING: meeting-language: cannot read the model's languages; using auto"])
+
     def test_explicit_language_wins_in_each_pass_without_reading_the_setting(self):
         from unittest import mock
 

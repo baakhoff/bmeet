@@ -2772,7 +2772,12 @@ def meeting_language(model_dir: Path) -> str:
     except (OSError, UnicodeDecodeError, IndexError):
         return "auto"
     if language != "auto":
-        if language in (model_languages(model_dir) or ()):
+        try:
+            known = model_languages(model_dir)
+        except Exception:
+            log("WARNING: meeting-language: cannot read the model's languages; using auto")
+            return "auto"
+        if language in (known or ()):
             log(f"language: {language} (meeting-language setting; no detection)")
             return language
         log(f"WARNING: meeting-language {language!r} is not known to the Whisper model; using auto")

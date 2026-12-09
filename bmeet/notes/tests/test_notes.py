@@ -51,12 +51,13 @@ class NotesTest(unittest.TestCase):
     def setting(self, name, value):
         (self.config / name).write_text(value + "\n", encoding="utf-8")
 
-    def meeting(self, title="Tray layout", summary: str | None = SUMMARY, filename=FILENAME):
+    def meeting(self, title="Tray layout", summary: str | None = SUMMARY, filename=FILENAME,
+                speakers='Speaker "1", Shelf: #2'):
         path = self.meetings / filename
         follow_up = f"## Summary\n\n{summary}\n\n" if summary is not None else ""
         path.write_text(f'# {title}\n\n## Meeting Info\n\n'
                         '- **Date:** 2020-02-03 04:05\n- **Duration:** 1m 2s\n'
-                        '- **Speakers:** Speaker "1", Shelf: #2\n\n'
+                        f'- **Speakers:** {speakers}\n\n'
                         f'{follow_up}## Transcript\n\n{TRANSCRIPT}\n', encoding="utf-8")
         return path
 
@@ -515,6 +516,86 @@ with patch.dict(ns, follow_up=read_together, snapshot=read_state):
         self.assertEqual(notice["title"], "Заметка о встрече не сохранена")
         self.assertIn("Папка заметок не найдена", notice["body"])
         self.assertIn(str(missing), notice["body"])
+
+    def test_title_cut_keeps_complete_endings(self):
+        for title, kept in (("a" * 78 + "👨‍👩", "a" * 78 + "👨"),
+                            ("b" * 78 + "a\u200cb", "b" * 78 + "a"),
+                            ("c" * 79 + "🇦🇦", "c" * 79),
+                            ("d" * 78 + "🇦🇦🇦", "d" * 78 + "🇦🇦"),
+                            ("e" * 79 + "a\u0301", "e" * 79),
+                            ("🟦" * 55 + "\u0301", "🟦" * 54)):
+            with self.subTest(title=title):
+                source = self.meeting(title=title, filename=f"tray-{len(list(self.folder.iterdir()))}.md")
+                self.saved(self.call(source), self.folder / f"2020-02-03 0405 {kept}.md")
+
+    def test_title_with_no_safe_characters_uses_meeting(self):
+        self.meeting(title="... / \\ [ ] #")
+        path = self.folder / "2020-02-03 0405 Meeting.md"
+        self.saved(self.call(self.transcript), path)
+
+    def test_properties_escape_control_characters(self):
+        self.meeting(speakers="Tray\x85marker\x7fA, Shelf\ufffeB")
+        self.saved(self.call(self.transcript))
+        self.assertIn(b'  - "Tray\\u0085marker\\u007fA"\n  - "Shelf\\ufffeB"\n', self.note.read_bytes())
+
+    def test_markers_prevent_duplicates_after_record_is_lost(self):
+        self.meeting(summary="- [ ] Count the lids")
+        self.saved(self.call(self.transcript))
+        tasks = self.folder / "Meeting tasks.md"
+        edit = tasks.read_bytes().replace(b"- [ ] Count the lids", b"- [x] Lids counted")
+        tasks.write_bytes(edit)
+        self.state.unlink()
+        self.saved(self.call(self.transcript), self.note.with_stem(self.note.stem + " (2)"))
+        self.assertEqual(tasks.read_bytes(), edit)
+        self.assertIs(json.loads(self.state.read_text())[FILENAME]["tasks_added"], True)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS meetings-folder matching")
+    def test_mac_meetings_folder_matches_case_and_normalization(self):
+        path = self.root / "Trays café"
+        path.mkdir()
+        self.env["VOXTYPE_MEETING_DIR"] = str(self.root / "TRAYS CAFE\u0301")
+        self.setting("notes-folder", str(path))
+        self.refused(self.call(self.transcript), "inside the meetings folder")
+        self.assertEqual(list(path.iterdir()), [])
+        self.assertFalse(self.state.exists())
+
+    def test_symlinked_note_is_left_alone(self):
+        self.saved(self.call(self.transcript))
+        other = self.root / "Saved elsewhere.md"
+        self.note.rename(other)
+        original = other.read_bytes()
+        self.note.symlink_to(other)
+        self.meeting(summary="A changed follow-up.")
+        self.silent(self.call("--auto", self.transcript))
+        self.refused(self.call(self.transcript), str(self.note))
+        self.assertTrue(self.note.is_symlink())
+        self.assertEqual(other.read_bytes(), original)
+
+    def test_symlinked_tasks_note_is_left_alone(self):
+        self.meeting(summary="- [ ] Count the lids")
+        target = self.root / "Checklist saved elsewhere.md"
+        target.write_bytes(b"Leave my list alone.\n")
+        tasks = self.folder / "Meeting tasks.md"
+        tasks.symlink_to(target)
+        self.refused(self.call(self.transcript), str(tasks))
+        self.assertTrue(tasks.is_symlink())
+        self.assertEqual(target.read_bytes(), b"Leave my list alone.\n")
+        self.assertTrue(self.note.is_file())
+        self.assertIs(json.loads(self.state.read_text())[FILENAME]["tasks_added"], False)
+
+    def test_recorded_note_outside_current_folder_is_left_alone(self):
+        self.saved(self.call(self.transcript))
+        original = self.note.read_bytes()
+        new = self.root / "New tray notes"
+        new.mkdir()
+        self.setting("notes-folder", str(new))
+        self.meeting(summary="A changed follow-up.")
+        self.silent(self.call("--auto", self.transcript))
+        self.assertEqual(list(new.iterdir()), [])
+        new_note = new / self.note.name
+        self.saved(self.call(self.transcript), new_note)
+        self.assertIn("A changed follow-up.", new_note.read_text())
+        self.assertEqual(self.note.read_bytes(), original)
 
     def test_wrong_file_types_name_the_path(self):
         self.meeting(summary="- [ ] Count the lids")

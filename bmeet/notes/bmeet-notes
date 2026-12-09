@@ -182,9 +182,21 @@ def meeting_date(info, source):
 
 def safe_title(title):
     name = "".join(" " if c in UNSAFE or unicodedata.category(c) in ("Cc", "Cs") else c for c in title)
-    name = " ".join(name.split()).lstrip(". ")[:80]
+    name = " ".join(name.split()).lstrip(". ")
     # Leave room for the date, extension and collision suffix on filesystems with byte limits.
-    return name.encode("utf-8")[:220].decode("utf-8", "ignore").rstrip(" .") or "Meeting"
+    end = len(name[:80].encode("utf-8")[:220].decode("utf-8", "ignore"))
+    if end < len(name) and unicodedata.category(name[end]).startswith("M"):
+        # Drop the whole partly kept letter, not just its remaining accents.
+        while end and unicodedata.category(name[end - 1]).startswith("M"):
+            end -= 1
+        end = max(0, end - 1)
+    trim = " .\u200c\u200d"
+    kept = name[:end].rstrip(trim)
+    while flags := re.search(r"[\U0001f1e6-\U0001f1ff]+$", kept):
+        if len(flags[0]) % 2 == 0:
+            break
+        kept = kept[:-1].rstrip(trim)
+    return kept or "Meeting"
 
 
 def quoted(value):

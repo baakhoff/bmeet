@@ -15,7 +15,8 @@ if you choose a synced folder, your sync service can copy the note, including an
 
 `--check --json` returns `{"ready": bool, "folder": string or null, "detail": string}`. `folder`
 is the resolved path when the setting gives one, even if it is not ready. The check does not
-try a write, so it does not prove that a detached process will have permission to save there.
+try a write, so it cannot tell whether the folder supports hard links or whether a detached process
+will have permission to save there.
 
 ## Settings
 
@@ -35,7 +36,8 @@ Write the value on the first line of each file under `~/.config/bmeet/` on macOS
   version of its title. If the name belongs to another file, BMeet tries ` (2)`, ` (3)`, and so on.
   The note has YAML properties (`date`, `duration`, a list of `speakers`, and `source`, the
   transcript's absolute path), then the title and full follow-up, and optionally `## Transcript`.
-  BMeet does not change the source transcript.
+  New notes, including the tasks note, are readable and writable only by you (mode `0600`), since
+  they can contain private meeting text. BMeet does not change the source transcript.
 - **Refreshes:** BMeet only replaces a note that still matches what it wrote. It keeps the note's
   existing path on a refresh. If you edited the note, an explicit save says which file it left
   alone. If the old path is gone or no longer in the chosen folder, only an explicit save makes
@@ -47,7 +49,8 @@ Write the value on the first line of each file under `~/.config/bmeet/` on macOS
 - **The tasks note:** `Meeting tasks.md` is a flat Markdown checklist. Each entry has a stable
   `<!-- bmeet-task:STEM-N -->` comment, its detail lines if any, and a `[[meeting note]]` link with
   the date. Tick tasks off, move them around, edit them or delete them. Once the meeting's tasks
-  have been added, later summaries do not put them back. BMeet appends at the end without changing
+  have been added, later summaries neither add new tasks for that meeting nor put deleted tasks
+  back. BMeet appends at the end without changing
   existing bytes. If it sees an edit while preparing the write, it reads again and tries once more.
   With no checkbox entries, there is nothing to add; the `brief` format does not ask for them. Use
   `detailed` or include checkbox entries in your [own summary format](summaries.md#choose-a-format).

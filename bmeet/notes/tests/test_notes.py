@@ -348,6 +348,19 @@ class NotesTest(unittest.TestCase):
         self.assertIs(payload["ready"], False)
         self.assertIsNone(payload["folder"])
 
+    def test_localized_check_and_notification(self):
+        self.setting("interface-language", "ru")
+        result = self.call("--check", "--json", "--localized")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(json.loads(result.stdout)["detail"], "Папка заметок готова.")
+        missing = self.root / "Missing notes"
+        self.setting("notes-folder", str(missing))
+        self.refused(self.call("--auto", self.transcript), "The notes folder does not exist")
+        notice = json.loads(self.log.read_text())
+        self.assertEqual(notice["title"], "Заметка о встрече не сохранена")
+        self.assertIn("Папка заметок не найдена", notice["body"])
+        self.assertIn(str(missing), notice["body"])
+
     def test_corrupt_state_fails_closed(self):
         self.state.parent.mkdir(parents=True)
         self.state.write_bytes(b"[null]\n")

@@ -9,6 +9,9 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 
 ## [Unreleased]
 
+### Added
+- **Choose how BMeet summarises a meeting:** put `detailed` in `~/.config/bmeet/summary-format` for a follow-up by topic with time ranges, tasks and a short version, or choose `custom` and write `summary-format.md` in the same folder. The default is unchanged. Put your name in `name` to use it instead of “You”. Read a saved follow-up without contacting a model with `bmeet-summarize --print FILE.md [--json]` ([#55](https://github.com/baakhoff/bmeet/pull/55)).
+
 ### Fixed
 - **Six of the BMeet window's icons were missing:** *Rename…* (in a meeting's menu and the toolbar), *What's New* and *Update…* in the update banner, and the done, cancelled and queued marks in *Transcribe a file*'s list had none. The installer draws the window's icons from SF Symbols, and these six names were not in its table (`macos/tools/make-symbols.swift`). They are now a pencil, an ⓘ, a down arrow, a check, a cross and a clock, and they appear once the update has installed them. A test now fails when the window asks for an icon that has no SF Symbol ([#41](https://github.com/baakhoff/bmeet/issues/41)).
 - **Summarising could erase transcript text:** with a `## Summary` heading typed into a transcript, the next summary, the automatic one too, deleted everything from that heading to the next `## ` heading or the end of the file; and a reply with a bare `##` line left part of the old summary behind, to be read as transcript the next time. BMeet now replaces only its own `## Summary` above `## Transcript`, sends the transcript whole and never changes it ([#47](https://github.com/baakhoff/bmeet/issues/47)).

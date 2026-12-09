@@ -617,6 +617,21 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "Settings → Summaries": "Настройки → Резюме",
     "the settings files (docs/summaries.md)": "файлы настроек (docs/summaries.md)",
     "Meeting summary not made": "Резюме встречи не составлено",
+    "summary-format.md is missing: set it in {where}": "Файл summary-format.md не найден. Создайте его: {where}",
+    "summary-format.md is not a regular file: check it in {where}":
+        "summary-format.md не обычный файл. Проверьте его: {where}",
+    "summary-format.md cannot be read: check the file and its permissions in {where}":
+        "Не удалось прочитать summary-format.md. Проверьте файл и права доступа: {where}",
+    "summary-format.md is not valid UTF-8: save it as UTF-8 in {where}":
+        "Файл summary-format.md не в кодировке UTF-8. Сохраните его в UTF-8: {where}",
+    "summary-format.md must have at most {chars} characters: shorten it in {where}":
+        "В файле summary-format.md должно быть не больше {chars} символов. Сократите его: {where}",
+    "summary-format.md is empty: write a format in {where}":
+        "Файл summary-format.md пуст. Запишите в него формат: {where}",
+    "summary-format.md contains a NUL character: remove it in {where}":
+        "В файле summary-format.md есть нулевой символ. Удалите его: {where}",
+    "the file has no summary": "В файле нет резюме",
+    "could not start {program}: {why}": "Не удалось запустить {program}: {why}",
     "{file}: {reason}": "{file}: {reason}",
     "an unexpected error: {why}": "непредвиденная ошибка: {why}",
     "{program} failed: {why}": "{program}: ошибка: {why}",

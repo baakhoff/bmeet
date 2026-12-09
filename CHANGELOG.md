@@ -9,6 +9,9 @@ All notable changes to BMeet for Linux are documented here: its releases are the
 
 ## [Unreleased]
 
+### Added
+- **Choose how BMeet summarises a meeting:** put `detailed` in `~/.config/bmeet/summary-format` for a follow-up by topic with time ranges, tasks and a short version, or choose `custom` and write `summary-format.md` in the same folder. The default is unchanged. Put your name in `name` to use it instead of “You”. Read a saved follow-up without contacting a model with `bmeet-summarize --print FILE.md [--json]` ([#55](https://github.com/baakhoff/bmeet/pull/55)).
+
 ### Fixed
 - **Summarising could erase transcript text:** with a `## Summary` heading typed into a transcript, the next summary, the automatic one too, deleted everything from that heading to the next `## ` heading or the end of the file; and a reply with a bare `##` line left part of the old summary behind, to be read as transcript the next time. BMeet now replaces only its own `## Summary` above `## Transcript`, sends the transcript whole and never changes it ([#47](https://github.com/baakhoff/bmeet/issues/47)).
 - **Naming speakers could erase a summary:** *Name speakers…* wrote back the transcript as it was when its dialog opened, so a summary (the automatic one starts just as the dialog becomes available) or an edit from another app saved meanwhile was lost without a word. It now reads the file again at *OK*; if it is not what the dialog was opened on, nothing is saved, no voices are remembered and a message says so. A transcript that is read-only, or that the window cannot read whole as UTF-8 (the window reads 16 MiB), is refused before the dialog opens instead of being cut or changed, and *Name speakers…* is greyed out, with the reason, while the window makes a summary of that meeting ([#48](https://github.com/baakhoff/bmeet/issues/48)).

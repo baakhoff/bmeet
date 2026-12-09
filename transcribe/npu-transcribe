@@ -2694,6 +2694,21 @@ def user_languages() -> set[str]:
     return set(user_language_list())
 
 
+def meeting_language(model_dir: Path) -> str:
+    """Read the meeting-only override. A bad setting must not stop a meeting pass."""
+    path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "bmeet/meeting-language"
+    try:
+        language = path.read_text(encoding="utf-8").split()[0].lower() if path.is_file() else "auto"
+    except (OSError, UnicodeDecodeError, IndexError):
+        return "auto"
+    if language != "auto":
+        if language in (model_languages(model_dir) or ()):
+            log(f"language: {language} (meeting-language setting; no detection)")
+            return language
+        log(f"WARNING: meeting-language {language!r} is not known to the Whisper model; using auto")
+    return "auto"
+
+
 def engine_label(engine: Whisper | GigaAM) -> str:
     return "gigaam-v3-ctc" if isinstance(engine, GigaAM) else engine.model_dir.name
 
@@ -4045,6 +4060,8 @@ def main(argv: list[str]) -> int:
             raise SystemExit(f"{PROG}: unknown language {args.language!r}; "
                              f"choose from: {' '.join(sorted(known))}")
         gen_kwargs["language"] = f"<|{args.language}|>"
+    elif args.meeting or args.live:
+        args.language = meeting_language(model_dir)
     if args.out:
         try:
             args.out.expanduser().mkdir(parents=True, exist_ok=True)

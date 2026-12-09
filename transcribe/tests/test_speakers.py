@@ -756,6 +756,197 @@ class FakeEngines:
         return self.engine, language
 
 
+class MeetingLanguage(unittest.TestCase):
+    """Run the real engine choice for both platforms, with scripted Whisper answers."""
+
+    class Whisper:
+        word_timestamps = True
+        device = "test"
+
+        def __init__(self, model_dir):
+            self.model_dir = model_dir
+            self.answers = {}
+            self.calls = []
+            self.spoken = []
+
+        def sample(self, block):
+            return round(float(np.max(np.abs(block))) * 100)
+
+        def ready_for_detection(self):
+            self.calls.append(("ready",))
+
+        def detect(self, block):
+            sample = self.sample(block)
+            self.calls.append(("free", sample, block.size))
+            return self.answers.get(sample, ("en", None))[0]
+
+        def detect_among(self, block, languages):
+            sample = self.sample(block)
+            self.calls.append(("among", sample, tuple(languages)))
+            probabilities = self.answers.get(sample, (None, None))[1]
+            return {"language": max(languages, key=probabilities.get),
+                    "probabilities": probabilities} if probabilities else None
+
+        def generate(self, block, **kwargs):
+            from types import SimpleNamespace as NS
+            sample = self.sample(block)
+            if not kwargs.get("return_timestamps", True):
+                self.calls.append(("openvino", sample, kwargs))
+                language = self.answers.get(sample, ("en", None))[0]
+                return NS(language=f"<|{language}|>") if language else None
+            language = kwargs.get("language", "<|en|>")
+            self.spoken.append((sample, language))
+            text = "Sample text."
+            return NS(language=language, words=[], chunks=[NS(text=text, start_ts=0, end_ts=1)])
+
+    def setUp(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = self.tmp / "config/bmeet"
+        self.config.mkdir(parents=True)
+        self.setting = self.config / "meeting-language"
+        self.model = self.tmp / "model"
+        self.model.mkdir()
+        (self.model / nt.MODEL_FILE).touch()
+        (self.model / "generation_config.json").write_text(
+            '{"lang_to_id": {"<|en|>": 1, "<|ru|>": 2, "<|de|>": 3, "<|fr|>": 4}}')
+        self.whisper = self.Whisper(self.model)
+        self.enterContext(mock.patch.dict(os.environ, XDG_CONFIG_HOME=str(self.config.parent),
+                                          BMEET_RECORDING_FILE=str(self.tmp / "recording")))
+        self.enterContext(mock.patch.multiple(nt, MAC=True, VERBATIM=False,
+                                              WhisperANE=mock.Mock(return_value=self.whisper),
+                                              Whisper=mock.Mock(return_value=self.whisper),
+                                              pick_devices=mock.Mock(return_value=["test"]),
+                                              diarize=mock.Mock(return_value=([], {}, {}))))
+        self.enterContext(mock.patch.object(nt.Engines, "speakers", return_value=mock.Mock(device="test")))
+        self.enterContext(mock.patch.object(nt, "speaker_models_missing", return_value=[]))
+        self.enterContext(mock.patch.object(nt, "record_history"))
+        self.log = self.enterContext(mock.patch.object(nt, "log"))
+
+    def run_cli(self, *args):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest import mock
+
+        # The CLI checks for ffmpeg/ffprobe, but this fixture supplies the audio in memory.
+        with redirect_stdout(StringIO()), mock.patch.object(nt.shutil, "which", return_value="unused"):
+            result = nt.main([*args, "--model", str(self.model), "--engine", "whisper"])
+        self.assertEqual(result, 0, self.log.call_args_list)
+
+    def speaker_pass(self, remote=None, mic=None, *args):
+        from unittest import mock
+
+        if remote is None:
+            remote = np.full(RATE * 2, 0.15, np.float32)
+        if mic is None:
+            mic = np.full(RATE * 2, 0.09, np.float32)
+        dest = self.tmp / "output.md"
+        with mock.patch.object(nt, "read_meeting", return_value=(mic, remote, [])):
+            self.run_cli("--meeting", str(self.tmp), "--output", str(dest), *args)
+        return dest.read_text()
+
+    def live_pass(self, *args):
+        from unittest import mock
+
+        (self.tmp / "part-1.start").touch()
+        (self.tmp / "speaker-pass").touch()  # the recording is over; no clock or recorder needed
+        for name, level, start in (("mic", 0.09, 4), ("remote", 0.15, 1)):
+            samples = np.r_[np.zeros(start * RATE), np.full(2 * RATE, level), np.zeros(RATE)]
+            (self.tmp / f"part-1-{name}.wav").write_bytes(Live.header() + Live.pcm(samples))
+        with mock.patch.object(nt.signal, "signal"):
+            self.run_cli("--live", str(self.tmp), *args)
+        self.assertTrue((self.tmp / "live.done").exists())
+
+    def test_fixed_setting_applies_to_both_speaker_tracks_without_detection(self):
+        (self.config / "languages").write_text("en ru")
+        self.setting.write_text(" \n DE ignored\n")
+        md = self.speaker_pass()
+        self.assertEqual(self.whisper.calls, [])
+        self.assertEqual(self.whisper.spoken, [(15, "<|de|>"), (9, "<|de|>")])
+        self.assertIn("- **Language:** de\n", md)
+
+    def test_fixed_setting_applies_to_live_without_detection(self):
+        self.setting.write_text("de")
+        self.live_pass()
+        self.assertEqual(self.whisper.calls, [])
+        self.assertEqual(self.whisper.spoken, [(15, "<|de|>"), (9, "<|de|>")])
+
+    def test_fixed_setting_also_applies_to_openvino(self):
+        from unittest import mock
+
+        self.setting.write_text("de")
+        with mock.patch.object(nt, "MAC", False):
+            self.speaker_pass()
+        self.assertEqual(self.whisper.calls, [])
+        self.assertEqual(self.whisper.spoken, [(15, "<|de|>"), (9, "<|de|>")])
+
+    def test_auto_or_unusable_setting_detects_in_each_pass(self):
+        for content in (None, b"AUTO later", b" \n", b"\xff", b"unknown", b"directory"):
+            self.setting.unlink(missing_ok=True)
+            with self.subTest(content=content):
+                if content == b"directory":
+                    self.setting.mkdir()
+                elif content is not None:
+                    self.setting.write_bytes(content)
+                for run in (self.speaker_pass, self.live_pass):
+                    self.whisper.calls.clear()
+                    self.log.reset_mock()
+                    run()
+                    self.assertTrue(any(call[0] == "free" for call in self.whisper.calls))
+                    warnings = [line.args[0] for line in self.log.call_args_list
+                                if "meeting-language" in line.args[0]]
+                    if content == b"unknown":
+                        self.assertEqual(len(warnings), 1)
+                        self.assertIn("unknown", warnings[0])
+                    else:
+                        self.assertFalse(warnings)
+                if content == b"directory":
+                    self.setting.rmdir()
+                else:
+                    self.setting.unlink(missing_ok=True)
+
+    def test_explicit_language_wins_in_each_pass_without_reading_the_setting(self):
+        from unittest import mock
+
+        self.setting.write_text("de")
+        read_text = Path.read_text
+
+        def read(path, *args, **kwargs):
+            self.assertNotEqual(path, self.setting)
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", read):
+            self.speaker_pass(None, None, "--language", "fr")
+            self.live_pass("--language", "fr")
+        self.assertEqual(self.whisper.calls, [])
+        self.assertEqual([language for _, language in self.whisper.spoken], ["<|fr|>"] * 4)
+
+    def test_dictation_and_files_do_not_read_the_meeting_setting(self):
+        from unittest import mock
+
+        self.setting.write_text("de")
+        read_text = Path.read_text
+
+        def read(path, *args, **kwargs):
+            self.assertNotEqual(path, self.setting)
+            return read_text(path, *args, **kwargs)
+
+        src = self.tmp / "audio.wav"
+        src.touch()
+        samples = np.full(RATE * 2, 0.15, np.float32)
+        with mock.patch.object(Path, "read_text", read), \
+             mock.patch.object(nt, "audio_blocks", side_effect=lambda _: nt.array_blocks(samples)), \
+             mock.patch.object(nt, "probe_duration", return_value=2), \
+             mock.patch.object(nt, "dictate_serve", return_value=0) as dictate:
+            self.run_cli(str(src))
+            self.run_cli("--dictate")
+        self.assertEqual(dictate.call_args.args[0].language, "auto")
+        self.assertEqual(self.whisper.spoken, [(15, "<|en|>")])
+
+
 class Live(unittest.TestCase):
     """--live: the transcript while a meeting is recorded (LiveMeeting, LiveTrack)."""
     T0 = 1_760_000_000.0

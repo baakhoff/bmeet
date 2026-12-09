@@ -62,10 +62,10 @@ file only your user can read.
   fences counted in), the first as a message and the others as replies in its thread, in order.
   A part holds whole lines; a line longer than that is broken at a space (the spaces at the break
   are dropped), and a code block is closed and opened again. No part is empty. (Three backticks
-  written inside a code block right where a part ends are taken for the block's end and left out.)
-  Slack advises at most 4,000 characters a message. If Slack's answer to the first part does not
-  say where it is (no `ts`, or one not in Slack's form), the rest is not sent, and BMeet says how
-  many parts did not go.
+  written inside a code block right where a part ends are taken for the block's end and left out,
+  and the lines after them can then show as code.) Slack advises at most 4,000 characters a
+  message. If Slack's answer to the first part does not say where it is (no `ts`, or one not in
+  Slack's form), the rest is not sent, and BMeet says how many parts did not go.
 - **When something goes wrong** you get one plain line (`--to`, exit 1) or one notification,
   "Follow-up not sent to Slack" (`--auto`), that says what to do: the app is not in that channel
   (invite it), Slack knows no such channel, the token was refused or revoked, the app lacks a

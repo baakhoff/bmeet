@@ -990,6 +990,19 @@ class MeetingLanguage(unittest.TestCase):
         self.assertIn("- **Language:** ru\n", self.detect_over(10, 20, candidates="ru en"))
         self.assertIn("- **Language:** en\n", self.detect_over(20, 10, candidates="en ru"))
 
+    def test_without_probabilities_free_guesses_among_yours_decide(self):
+        self.whisper.answers = {10: ("ru", None), 20: ("en", None),
+                                30: ("de", None), 40: ("fr", None)}
+        for levels, language, reason in (
+            ((10, 10, 10), "ru", "free guesses among your languages"),
+            ((10, 20), "ru", "free guesses among your languages"),
+            ((30, 40), "en", "first of your languages, no usable answer"),
+        ):
+            with self.subTest(levels=levels):
+                self.assertIn(f"- **Language:** {language}\n", self.detect_over(*levels))
+                self.assertTrue(any(f"meeting language: {language} ({reason};" in line.args[0]
+                                    for line in self.log.call_args_list))
+
     def test_probability_sum_not_the_number_of_candidate_wins(self):
         self.whisper.answers = {10: ("en", {"en": 0.55, "ru": 0.45}),
                                 20: ("ru", {"en": 0.01, "ru": 0.99})}

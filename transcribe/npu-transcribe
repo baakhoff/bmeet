@@ -2685,7 +2685,12 @@ class Engines:
         elif most not in yours and votes[most] * 2 > answered:
             language, reason = most, "majority outside your languages"
         elif len(yours) > 1:
-            language, reason = max(yours, key=totals.__getitem__), "probabilities among your languages"
+            if probabilities:
+                language, reason = max(yours, key=totals.__getitem__), "probabilities among your languages"
+            elif (among_yours := [code for code in votes if code in yours]):
+                language, reason = max(among_yours, key=votes.__getitem__), "free guesses among your languages"
+            else:
+                language, reason = yours[0], "first of your languages, no usable answer"
         elif yours:
             language, reason = yours[0], "your only language"
         else:

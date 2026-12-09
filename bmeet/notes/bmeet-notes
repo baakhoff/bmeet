@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[2]
 READER = ROOT / "bmeet/summarize/bmeet-summarize"
+MAC = sys.platform == "darwin" and os.environ.get("BMEET_PLATFORM") != "linux"
 TASKS_NAME = "Meeting tasks.md"
 UNSAFE = '/\\:*?"<>|#^[]'
 
@@ -51,11 +53,15 @@ def data_dir():
 
 
 def setting(name, default=""):
+    path = config_dir() / name
     try:
-        with (config_dir() / name).open(encoding="utf-8") as f:
-            return f.readline().strip() or default
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except FileNotFoundError:
         return default
+    with os.fdopen(fd, encoding="utf-8") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise NotRegular(f"Not a regular file: {path}")
+        return f.readline().strip() or default
 
 
 def on(name):
@@ -66,12 +72,29 @@ def notes_folder(value):
     path = Path(value).expanduser() if value.startswith("~/") else Path(value)
     if not path.is_absolute():
         raise Fail("Use an absolute path or start the notes folder with ~/.")
-    path = path.resolve()
+    return path.resolve()
+
+
+def validate_folder(path):
+    home = Path.home()
+    roots = [home / "Documents/Meetings"]
+    if folder := os.environ.get("VOXTYPE_MEETING_DIR"):
+        roots.append(Path(folder))
+    if MAC:
+        roots.extend((home / ".local/share/bmeet/meetings", data_dir() / "meetings"))
+        if index := os.environ.get("BMEET_MEETING_DB"):
+            roots.append(Path(index).parent)
+
+    def comparable(p):
+        # The default Mac filesystem treats case and Unicode normalization as immaterial.
+        return Path(unicodedata.normalize("NFD", str(p)).casefold()) if MAC else p
+
+    if any(comparable(path).is_relative_to(comparable(root.resolve())) for root in roots):
+        raise Fail("The notes folder cannot be inside the meetings folder: {folder}", folder=path)
     if not path.is_dir():
         raise Fail("The notes folder does not exist or is not a folder: {folder}", folder=path)
     if not os.access(path, os.W_OK | os.X_OK):
         raise Fail("The notes folder is not writable: {folder}", folder=path)
-    return path
 
 
 def follow_up(source):
@@ -250,6 +273,24 @@ def append_tasks(path, source, note, date, tasks):
     raise Fail("The tasks note kept changing and was left alone: {file}", file=path)
 
 
+def load_records(path, before):
+    if before is None:
+        return {}
+    try:
+        records = json.loads(before.data)
+        if isinstance(records, dict) and all(
+            isinstance(record, dict)
+            and isinstance(record.get("path"), str) and Path(record["path"]).is_absolute()
+            and isinstance(record.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", record["sha256"])
+            and isinstance(record.get("tasks_added"), bool)
+            for record in records.values()
+        ):
+            return records
+    except (ValueError, RecursionError):
+        pass
+    raise Fail("The notes record could not be read and was left alone: {file}", file=path)
+
+
 def save_records(path, records, before):
     atomic_write(path, (json.dumps(records, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), before)
 
@@ -264,7 +305,7 @@ def save(source, folder, auto):
     state = directory / "notes.json"
     with lock(directory):
         before = snapshot(state)
-        records = json.loads(before.data) if before is not None else {}
+        records = load_records(state, before)
         record = records.get(source.name, {})
         note = save_note(folder, name, content, record, auto)
         updated = {"path": str(note), "sha256": digest(content), "tasks_added": record.get("tasks_added", False)}
@@ -279,6 +320,35 @@ def save(source, folder, auto):
     return note
 
 
+def translate(text, **fields):
+    sys.dont_write_bytecode = True
+    app = str(ROOT / "bmeet/app")
+    if app not in sys.path:
+        sys.path.insert(0, app)
+    from bmeettext import tr
+    return tr(text, **fields)
+
+
+def notify(source, reason):
+    title = translate("Meeting note not saved")
+    body = translate("{file}: {reason}", file=source.name, reason=reason)
+    if log := os.environ.get("BMEET_NOTIFY_LOG"):
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"title": title, "body": body, "ok": False}, ensure_ascii=False) + "\n")
+    elif MAC:
+        sys.path.insert(0, str(ROOT / "macos"))
+        import bmeetmac
+        bmeetmac.setup()
+        bmeetmac.notify(title, body, ok=False)
+    elif (program := shutil.which("notify-send")):
+        subprocess.run([program, "-a", "BMeet", "-i", "dialog-warning", title, body], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def plain(text):
+    return " ".join(text.splitlines())
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -290,6 +360,8 @@ def main(argv):
     args = parser.parse_args(argv)
     if args.check == (args.file is not None) or (args.json or args.localized) and not args.check:
         parser.error("provide FILE to save a note, or use --check [--json] [--localized]")
+    folder = None
+    ready = False
     try:
         value = setting("notes-folder")
         if args.auto and (not value or not on("notes-auto")):
@@ -297,23 +369,36 @@ def main(argv):
         if not value:
             raise Fail("No notes folder is set.")
         folder = notes_folder(value)
+        validate_folder(folder)
         if not args.check:
             print(save(args.file.absolute(), folder, args.auto))
             return 0
-        detail = "The notes folder is ready."
-    except (Fail, OSError, ValueError, Changed, subprocess.TimeoutExpired) as exc:
+        ready, detail = True, Fail("The notes folder is ready.")
+    except Exception as exc:
+        if isinstance(exc, Fail):
+            detail = exc
+        elif isinstance(exc, Changed):
+            detail = Fail("The notes record changed while saving. Try again.")
+        elif isinstance(exc, OSError) and exc.filename:
+            detail = Fail("{file} could not be accessed: {why}", file=exc.filename, why=exc.strerror)
+        else:
+            detail = Fail("an unexpected error: {why}", why=str(exc))
         if not args.check:
-            if args.auto and isinstance(exc, Fail) and exc.quiet:
+            if args.auto and detail.quiet:
                 return 0
-            print(" ".join(str(exc).splitlines()), file=sys.stderr)
+            print(plain(str(detail)), file=sys.stderr)
+            if args.auto:
+                try:
+                    notify(args.file, plain(translate(detail.text, **detail.fields)))
+                except OSError:
+                    pass   # The error was already reported on stderr.
             return 1
-        detail = str(exc)
-        folder = None
+    reason = plain(translate(detail.text, **detail.fields) if args.localized else str(detail))
     if args.json:
-        print(json.dumps({"ready": folder is not None, "folder": str(folder) if folder else None,
-                          "detail": detail}, ensure_ascii=False))
+        print(json.dumps({"ready": ready, "folder": str(folder) if folder else None, "detail": reason},
+                         ensure_ascii=False))
     else:
-        print(detail)
+        print(reason)
     return 0
 
 

@@ -50,7 +50,7 @@ class NotesTest(unittest.TestCase):
     def setting(self, name, value):
         (self.config / name).write_text(value + "\n", encoding="utf-8")
 
-    def meeting(self, title="Tray layout", summary=SUMMARY, filename=FILENAME):
+    def meeting(self, title="Tray layout", summary: str | None = SUMMARY, filename=FILENAME):
         path = self.meetings / filename
         follow_up = f"## Summary\n\n{summary}\n\n" if summary is not None else ""
         path.write_text(f'# {title}\n\n## Meeting Info\n\n'
@@ -249,6 +249,111 @@ class NotesTest(unittest.TestCase):
         self.setting("notes-tasks", "on")
         self.saved(self.call(self.transcript))
         self.assertTrue(tasks.exists())
+
+    def test_auto_off_does_not_read_follow_up(self):
+        self.setting("notes-auto", "off\non")
+        self.silent(self.call("--auto", self.root / "nonexistent.md"))
+        self.assertFalse(self.data.exists())
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.saved(self.call(self.transcript))
+
+    def test_empty_notes_folder_does_nothing(self):
+        for empty in (False, True):
+            if empty:
+                self.setting("notes-folder", "  \n" + str(self.folder))
+            else:
+                (self.config / "notes-folder").unlink()
+            before = sorted(self.root.rglob("*"))
+            self.silent(self.call("--auto", self.transcript))
+            self.assertEqual(sorted(self.root.rglob("*")), before)
+        self.assertFalse(self.data.exists())
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_no_summary_is_an_ordinary_refusal(self):
+        self.meeting(summary=None)
+        self.refused(self.call(self.transcript), "the file has no summary")
+        self.silent(self.call("--auto", self.transcript))
+        self.assertFalse(self.data.exists())
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_meetings_folder_descendants_and_symlinks_are_refused(self):
+        custom = self.root / "Other transcripts"
+        custom.mkdir()
+        self.env["VOXTYPE_MEETING_DIR"] = str(custom)
+        sub = self.meetings / "archive"
+        sub.mkdir()
+        alias = self.root / "Linked notes"
+        alias.symlink_to(sub, target_is_directory=True)
+        for path in (self.meetings, sub, alias, custom):
+            with self.subTest(path=path):
+                self.setting("notes-folder", str(path))
+                self.refused(self.call(self.transcript), "inside the meetings folder")
+        self.assertFalse(self.data.exists())
+        self.assertEqual(list(sub.iterdir()), [])
+        self.assertEqual(list(custom.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS transcript fallback")
+    def test_mac_fallback_meetings_folder_is_refused(self):
+        spare = self.data / "bmeet/meetings"
+        spare.mkdir(parents=True)
+        self.setting("notes-folder", str(spare))
+        self.refused(self.call(self.transcript), "inside the meetings folder")
+        self.assertEqual(list(spare.iterdir()), [])
+        self.assertFalse(self.state.exists())
+
+    def test_missing_folder_asked_and_auto(self):
+        missing = self.root / "Missing notes"
+        self.setting("notes-folder", str(missing))
+        self.refused(self.call(self.transcript), str(missing))
+        self.assertFalse(self.log.exists())
+        self.refused(self.call("--auto", self.transcript), str(missing))
+        notices = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["title"], "Meeting note not saved")
+        self.assertIn(str(missing), notices[0]["body"])
+        self.assertIs(notices[0]["ok"], False)
+        self.assertFalse(missing.exists())
+        self.assertFalse(self.data.exists())
+
+    def test_unwritable_folder_is_refused(self):
+        self.folder.chmod(0o500)
+        try:
+            self.refused(self.call(self.transcript), "not writable")
+        finally:
+            self.folder.chmod(0o700)
+        self.assertFalse(self.data.exists())
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_check_json_never_writes(self):
+        baseline = sorted(self.root.rglob("*"))
+        result = self.call("--check", "--json")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(json.loads(result.stdout), {"ready": True, "folder": str(self.folder),
+                                                     "detail": "The notes folder is ready."})
+        self.assertEqual(sorted(self.root.rglob("*")), baseline)
+        missing = self.root / "No notes folder here"
+        self.setting("notes-folder", str(missing))
+        result = self.call("--check", "--json")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        payload = json.loads(result.stdout)
+        self.assertEqual(set(payload), {"ready", "folder", "detail"})
+        self.assertIs(payload["ready"], False)
+        self.assertEqual(payload["folder"], str(missing))
+        self.assertIn(str(missing), payload["detail"])
+        self.assertEqual(sorted(self.root.rglob("*")), baseline)
+        self.setting("notes-folder", "")
+        result = self.call("--check", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertIs(payload["ready"], False)
+        self.assertIsNone(payload["folder"])
+
+    def test_corrupt_state_fails_closed(self):
+        self.state.parent.mkdir(parents=True)
+        self.state.write_bytes(b"[null]\n")
+        self.refused(self.call(self.transcript), str(self.state))
+        self.assertEqual(self.state.read_bytes(), b"[null]\n")
+        self.assertEqual(list(self.folder.iterdir()), [])
 
 
 if __name__ == "__main__":

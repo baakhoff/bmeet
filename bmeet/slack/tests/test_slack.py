@@ -47,6 +47,7 @@ REPO = HERE.parents[2]
 TOKEN = "xoxb-not-a-real-token-only-for-tests"
 PERSONAL = "xoxp-not-a-real-token-only-for-tests"
 DEAD = "http://127.0.0.1:9"          # (nothing listens there)
+PROXIES = {"HTTPS_PROXY": DEAD, "https_proxy": DEAD, "HTTP_PROXY": DEAD, "http_proxy": DEAD}
 TRANSCRIPT_WORDS = "Heliotrope quartermaster zebrafinch"
 CHANNEL = "C0FAKECHAN1"
 ME = "U0FAKEME001"
@@ -84,6 +85,8 @@ def run(a):
     cmd = a[0]
     key = opt(a, "-s") + "/" + opt(a, "-a")
     if cmd == "add-generic-password":
+        if os.path.exists(os.path.join(here, "add-fails")):
+            return 45, ""
         store[key] = opt(a, "-w")
         json.dump(store, open(store_path, "w"))
         return 0, ""
@@ -213,7 +216,7 @@ class Rig:
                     "XDG_DATA_HOME": str(self.data), "BMEET_RUNTIME_ROOT": str(self.root / "run"),
                     "BMEET_NOTIFY_LOG": str(self.log), "BMEET_SLACK_API_BASE": self.slack.base,
                     "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8", "SLACK_BOT_TOKEN": "xoxb-must-not-be-used-here",
-                    "HTTPS_PROXY": DEAD, "https_proxy": DEAD, "HTTP_PROXY": DEAD, "http_proxy": DEAD}
+                    **PROXIES}
         if platform == "linux":
             self.env["BMEET_PLATFORM"] = "linux"
 
@@ -275,6 +278,7 @@ def load_tool():
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
+    mod.MAC = False      # (in this process too, never the real Keychain: a test that wants the Mac's path patches it)
     return mod
 
 
@@ -463,7 +467,7 @@ class SendTests(RigCase):
         return p.stderr
 
     def test_a_channel_link_or_a_member_id_is_where_it_goes(self):
-        for dest, channel in (("https://example-team.slack.com/archives/C0FAKECHAN1/p1700000000000100", CHANNEL),
+        for dest, channel in (("https://example-team.slack.com/archives/C0FAKECHAN1", CHANNEL),
                               ("https://app.slack.com/client/T0FAKETEAM1/C0FAKECHAN2", "C0FAKECHAN2"),
                               ("G0FAKEGROUP", "G0FAKEGROUP"), ("W0FAKEPERS1", "W0FAKEPERS1")):
             p = self.rig.run(self.path, "--to", dest)
@@ -478,10 +482,25 @@ class SendTests(RigCase):
         for dest in ("#general", "general", "@anna", "C0FAKE", "C0FAKECHAN1 C0FAKECHAN2", "c0fakechan1",
                      "https://phish.example/archives/C0FAKECHAN1", "http://example.slack.com/archives/C0FAKECHAN1",
                      "https://example.slack.com.phish.example/archives/C0FAKECHAN1",
-                     "https://example.slack.com/archives/U0FAKEANNA1", "https://example.slack.com/team/U0FAKEANNA1", ""):
+                     "https://example.slack.com/archives/U0FAKEANNA1", "https://example.slack.com/team/U0FAKEANNA1", "",
+                     "https://[example.slack.com/archives/C0FAKECHAN1", "https://[::1/archives/C0FAKECHAN1",
+                     "https://example.slack.com]/archives/C0FAKECHAN1"):
             p = self.rig.run(self.path, "--to", dest)
             self.assertEqual(p.returncode, 1, dest)
+            self.assertEqual(len(p.stderr.strip().splitlines()), 1, p.stderr)
             self.assertIn("is not a Slack channel or member ID, nor a channel's link", p.stderr, dest)
+        self.assertEqual(self.rig.slack.requests, [])
+
+    def test_a_link_to_a_message_or_a_thread_is_refused_before_any_network_use(self):
+        team = "https://example-team.slack.com/archives/C0FAKECHAN1"
+        for dest in (team + "/p1700000000000100", team + "/p1700000000000100?thread_ts=1700000000.000050&cid=C0FAKECHAN1",
+                     team + "?thread_ts=1700000000.000050", team + "/anything",
+                     "https://app.slack.com/client/T0FAKETEAM1/C0FAKECHAN2/thread/C0FAKECHAN2-1700000000.000050",
+                     "https://app.slack.com/client/T0FAKETEAM1/C0FAKECHAN2/details"):
+            p = self.rig.run(self.path, "--to", dest)
+            self.assertEqual(p.returncode, 1, dest)
+            self.assertEqual(len(p.stderr.strip().splitlines()), 1, p.stderr)
+            self.assertIn("is a link to a message, not to a channel: copy the channel's link", p.stderr, dest)
         self.assertEqual(self.rig.slack.requests, [])
 
     def test_slack_answers_become_reasons_a_person_can_act_on(self):
@@ -536,12 +555,19 @@ class SendTests(RigCase):
         mod = load_tool()
         bad = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate")
         bad.verify_message = "unable to get local issuer certificate"
-        with patch.dict(os.environ, {"HOME": str(self.rig.home)}, clear=True), \
+        with patch.dict(os.environ, {"HOME": str(self.rig.home), **PROXIES}, clear=True), \
                 patch("urllib.request.OpenerDirector.open", side_effect=urllib.error.URLError(bad)):
             with self.assertRaises(mod.Fail) as caught:
                 mod.call("auth.test", TOKEN, {})
         self.assertEqual(caught.exception.english(),
                          "the certificate of slack.com could not be checked: unable to get local issuer certificate")
+        bad.verify_message = f"made up\nsecond line {TOKEN}"
+        with patch.dict(os.environ, {"HOME": str(self.rig.home), **PROXIES}, clear=True), \
+                patch("urllib.request.OpenerDirector.open", side_effect=urllib.error.URLError(bad)):
+            with self.assertRaises(mod.Fail) as caught:
+                mod.call("auth.test", TOKEN, {})
+        self.assertEqual(caught.exception.english(),
+                         "the certificate of slack.com could not be checked: made up second line (token)")
 
     def test_a_redirect_is_not_followed_with_the_token(self):
         elsewhere = FakeSlack()
@@ -590,7 +616,8 @@ class TokenTests(RigCase):
     def test_a_personal_or_a_malformed_token_is_refused(self):
         for token, why in ((PERSONAL, "that is a personal token (xoxp-): BMeet would write as you"),
                            ("xoxa-not-a-real-token-only-for-tests", "that is not a bot token"),
-                           ("xoxe.xoxb-not-a-real-token-only-for-tests", "that is a rotating token"),
+                           ("xoxe.xoxb-not-a-real-token-only-for-tests", "that is a rotating token, which BMeet does not support: make a new Slack app "
+                                                          "without token rotation"),
                            ("xoxb-short", "that does not look like a Slack bot token"),
                            ("xoxb-not a real token only for tests", "that does not look like a Slack bot token"),
                            ("hello", "that does not look like a Slack bot token"), ("", "does not look like")):
@@ -619,9 +646,109 @@ class TokenTests(RigCase):
         self.assertNoToken(*outputs)
 
     def test_the_token_never_comes_from_the_command_line(self):
-        p = self.rig.run("--set-token", TOKEN)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertFalse((self.rig.data / "bmeet/keys/slack").exists())
+        for args in (["--set-token", TOKEN], ["--set-token=" + TOKEN]):
+            p = self.rig.run(*args, stdin=TOKEN + "\n")
+            self.assertEqual(p.returncode, 2, p.stderr)
+            self.assertFalse((self.rig.data / "bmeet/keys/slack").exists())
+            self.assertNoToken(p.stdout, p.stderr)
+
+    def test_a_saved_token_that_is_damaged_is_never_used(self):
+        self.rig.set("slack", "on")
+        key = self.rig.data / "bmeet/keys/slack"
+        key.parent.mkdir(parents=True, mode=0o700)
+        path = str(self.rig.meeting())
+        elsewhere = self.rig.root / "elsewhere"
+        for kind in ("a line break inside", "a folder", "a link", "a pipe"):
+            if key.is_dir() and not key.is_symlink():
+                key.rmdir()
+            elif os.path.lexists(key):
+                key.unlink()
+            if kind == "a line break inside":
+                key.write_text(TOKEN[:20] + "\n" + TOKEN[20:] + "\n")
+                key.chmod(0o600)
+            elif kind == "a folder":
+                key.mkdir()
+            elif kind == "a link":
+                elsewhere.write_text(TOKEN + "\n")
+                elsewhere.chmod(0o600)
+                key.symlink_to(elsewhere)
+            else:
+                os.mkfifo(key, 0o600)
+            for args in ([path, "--to", CHANNEL], ["--check", "--test"]):
+                p = self.rig.run(*args)
+                self.assertNotIn("Traceback", p.stderr, kind)
+                self.assertIn("the saved Slack token is damaged: save it again in", p.stdout + p.stderr, kind)
+                self.assertNoToken(p.stdout, p.stderr)
+        self.assertEqual(self.rig.slack.requests, [])
+
+    def test_every_text_goes_out_through_one_function_that_takes_the_token_out(self):
+        mod = load_tool()
+        odd = "Qq7-made-up-secret"          # (not shaped like a token: only its exact text can be known)
+        mod.SAVED.append(odd)
+        self.assertEqual(mod.clean(f"a {odd}\nb\tc  {TOKEN}\x1b[0m d\u2028e"), "a (token) b c (token) [0m d e")
+        cut = mod.short("x " * 36 + TOKEN, 80)              # (shortened after the token is out, not before)
+        self.assertEqual(cut, "x " * 36 + "(token)")
+
+    def test_what_slack_or_a_file_name_holds_is_never_said_as_it_is(self):
+        self.rig.ready()
+        path = str(self.rig.meeting())
+        for answer in ({"error": f"made up\nsecond line {TOKEN}"}, {"error": TOKEN}, {"error": "Not A Code"},
+                       {"error": "missing_scope", "needed": "chat:write\nmade up"},
+                       {"error": "missing_scope", "needed": TOKEN}):
+            self.rig.slack.script["chat.postMessage"] = [(200, {"ok": False, **answer}, {})]
+            p = self.rig.run(path, "--to", CHANNEL)
+            self.assertEqual((p.returncode, p.stderr), (1, "bmeet-slack: Slack gave an answer BMeet does not know\n"),
+                             answer)
+        team = (200, {"ok": True, "team": f"Example\nTeam {TOKEN}", "bot_id": "B0FAKEBOT01"}, {})
+        self.rig.slack.script["auth.test"] = [team, team]
+        result = self.rig.check("--test")
+        self.assertEqual(result["workspace"], "Example Team (token)")
+        p = self.rig.run("--check", "--test")
+        self.assertEqual(len(p.stdout.splitlines()), 5, p.stdout)
+        self.assertIn("workspace:  Example Team (token)", p.stdout)
+        self.rig.set("slack-me", TOKEN)
+        mine = self.rig.check()
+        self.assertIsNone(mine["me"])
+        self.assertFalse(mine["ready"])
+        self.assertIn("slack-me is not a member ID", mine["detail"])
+        self.rig.set("slack-me", ME)          # (the test's own setting held the token, not the tool's writing)
+        self.assertNoToken(p.stdout, p.stderr, json.dumps(result), json.dumps(mine))
+        self.rig.set("slack-auto", "on")
+        named = self.rig.meeting(name=f"2026-11-30_1000-{TOKEN}.md")
+        self.assertEqual(self.rig.run("--auto", str(named)).returncode, 0)
+        self.rig.slack.script["chat.postMessage"] = [(200, {"ok": False, "error": "token_revoked"}, {})]
+        named = self.rig.meeting(name=f"2026-12-01_0900-{TOKEN}.md")
+        p = self.rig.run("--auto", str(named))
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(len(self.rig.notifications()), 1)
+        self.assertEqual(len(self.rig.sent_log()), 1)
+        self.assertNoToken(p.stdout, p.stderr)     # (and in slack.json and the notification: everything written)
+
+    def test_no_command_ends_in_a_traceback_or_says_what_an_error_held(self):
+        self.rig.ready(me=ME)
+        self.rig.set("slack-auto", "on")
+        path = str(self.rig.meeting())
+        mod = load_tool()
+        boom = RuntimeError(f"made-up failure with {TOKEN} in it")
+
+        def run(args, *more):
+            with patch.dict(os.environ, self.rig.env, clear=True), patch.object(mod, "follow_up", side_effect=boom), \
+                    patch.object(mod, "call", side_effect=boom), contextlib.ExitStack() as stack, \
+                    contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                for name, effect in more:
+                    stack.enter_context(patch.object(mod, name, side_effect=effect))
+                code = mod.main(args)
+            self.assertNotIn("made-up", out.getvalue() + err.getvalue())
+            return code, err.getvalue()
+        for args in ([path, "--to", CHANNEL], ["--auto", path], ["--check", "--test"], ["--preview", path]):
+            self.assertEqual(run(args), (1, "bmeet-slack: an unexpected error: RuntimeError\n"), args)
+        [note] = self.rig.notifications()
+        self.assertEqual(note["body"], "2026-11-30_1000-meeting.md: an unexpected error: RuntimeError")
+        code, err = run(["--auto", path], ("show", OSError("made-up: no notifications")))
+        self.assertEqual((code, err.splitlines()), (1, ["bmeet-slack: an unexpected error: RuntimeError",
+                                                        "bmeet-slack: the notification could not be shown (OSError)"]))
+        self.assertEqual(len(self.rig.notifications()), 1)
+        self.assertEqual(self.rig.slack.requests, [])
 
 
 @unittest.skipUnless(sys.platform == "darwin", "the Keychain is a Mac's")
@@ -649,6 +776,33 @@ class KeychainTests(RigCase):
         self.assertFalse(self.rig.check()["token"])
         security.write_text("#!/bin/sh\nexit 1\n")
         self.assertIn("the token could not be saved in the Keychain", self.rig.run("--set-token", stdin=TOKEN).stderr)
+
+    def standin(self) -> Path:
+        security = self.rig.bin / "security"
+        security.write_text(SECURITY_STANDIN.format(python=sys.executable))
+        security.chmod(0o755)
+        self.rig.env["BMEET_SECURITY"] = str(security)
+        return security
+
+    def test_a_token_the_keychain_did_not_take_is_not_said_to_be_saved(self):
+        self.standin()
+        self.rig.ready()
+        (self.rig.bin / "add-fails").write_text("")         # (the older token stays in the Keychain)
+        newer = TOKEN.replace("not-a-real", "new-and-not-real")
+        p = self.rig.run("--set-token", stdin=newer + "\n")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stderr, "bmeet-slack: the token could not be saved in the Keychain\n")
+        self.assertNotIn("new-and-not-real", p.stdout + p.stderr)
+
+    def test_a_damaged_token_in_the_keychain_is_never_used(self):
+        self.standin()
+        self.rig.set("slack", "on")
+        (self.rig.bin / "store.json").write_text(json.dumps({"com.bmeet.bmeet.slack/bot": TOKEN[:20] + " " + TOKEN[20:]}))
+        p = self.rig.run(str(self.rig.meeting()), "--to", CHANNEL)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("the saved Slack token is damaged: save it again in Settings → Sharing", p.stderr)
+        self.assertNoToken(p.stdout, p.stderr)
+        self.assertEqual(self.rig.slack.requests, [])
 
 
 # ============================================================================ --auto
@@ -729,6 +883,14 @@ class AutoTests(RigCase):
         [note] = self.rig.notifications()
         self.assertEqual(note["title"], "Резюме встречи не отправлено в Slack")
         self.assertIn("в slack-me указан канал", note["body"])
+
+    def test_auto_with_a_destination_or_preview_is_a_wrong_command_line(self):
+        for extra in (["--to", CHANNEL], ["--to", ME], ["--preview"]):
+            p = self.rig.run("--auto", self.path, *extra)
+            self.assertEqual(p.returncode, 2, extra)
+            self.assertIn("--auto sends only to slack-me", p.stderr)
+        self.assertEqual(self.rig.slack.requests, [])
+        self.assertEqual(self.rig.notifications(), [])
 
     def test_a_log_that_cannot_be_read_stops_automatic_sending(self):
         (self.rig.data / "bmeet/slack.json").write_text("{not json", encoding="utf-8")

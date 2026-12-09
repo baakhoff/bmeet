@@ -639,9 +639,11 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "that is a personal token (xoxp-): BMeet would write as you. Copy the app's Bot User OAuth Token, which "
     "starts with xoxb-": "это личный токен (xoxp-): BMeet писал бы от вашего имени. Скопируйте Bot User OAuth "
                          "Token приложения, он начинается с xoxb-",
-    "that is a rotating token, which stops working within hours: turn token rotation off for the app and copy "
-    "its Bot User OAuth Token": "это сменяемый токен, он перестает работать через несколько часов: выключите "
-                                "token rotation в приложении и скопируйте его Bot User OAuth Token",
+    "that is a rotating token, which BMeet does not support: make a new Slack app without token rotation "
+    "(docs/slack.md)": "это токен с ротацией, BMeet такие не поддерживает: создайте новое приложение Slack без "
+                       "ротации токенов (docs/slack.md)",
+    "the saved Slack token is damaged: save it again in {where}":
+        "сохраненный токен Slack поврежден: сохраните его заново: {where}",
     "that is not a bot token: copy the app's Bot User OAuth Token, which starts with xoxb-":
         "это не токен бота: скопируйте Bot User OAuth Token приложения, он начинается с xoxb-",
     "that does not look like a Slack bot token": "это не похоже на токен бота Slack",
@@ -653,6 +655,9 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "Slack has no {dest} that the app can see: check the ID or link, and add the app to a private channel":
         "в Slack нет {dest}, видимого приложению: проверьте ID или ссылку, в закрытый канал добавьте приложение",
     "{dest} is archived": "{dest} в архиве",
+    "{dest} is a link to a message, not to a channel: copy the channel's link (docs/slack.md)":
+        "{dest} ведет на сообщение, а не на канал: скопируйте ссылку на канал (docs/slack.md)",
+    "Slack gave an answer BMeet does not know": "Slack дал ответ, которого BMeet не знает",
     "Slack refused the token, or it was revoked: make a new one and save it in {where}":
         "Slack отклонил токен, или он отозван: создайте новый и сохраните его: {where}",
     "the Slack app lacks the {scope} permission: add it under OAuth & Permissions and reinstall the app":

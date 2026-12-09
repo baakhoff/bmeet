@@ -42,7 +42,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]                       # the BMeet program files (a checkout or the install)
@@ -84,11 +84,11 @@ class Fail(Exception):
 
     def english(self) -> str:
         fields = {k: v.english() if isinstance(v, Fail) else v for k, v in self.fields.items()}
-        return scrub(self.text.format(**fields) if fields else self.text)
+        return clean(self.text.format(**fields) if fields else self.text)
 
     def localized(self) -> str:
         # (a field that is itself a text with a Russian line, like where(), is translated too)
-        return scrub(translate(self.text, **{k: v.localized() if isinstance(v, Fail) else
+        return clean(translate(self.text, **{k: v.localized() if isinstance(v, Fail) else
                                              translate(v) if isinstance(v, str) else v
                                              for k, v in self.fields.items()}))
 
@@ -104,16 +104,27 @@ def where() -> str:
 def say(text: str, **fields) -> str:
     """A detail line: English, or in the interface language when --localized."""
     if LOCALIZED:
-        return scrub(translate(text, **{k: translate(v) if isinstance(v, str) else v for k, v in fields.items()}))
-    return scrub(text.format(**fields) if fields else text)
+        return clean(translate(text, **{k: translate(v) if isinstance(v, str) else v for k, v in fields.items()}))
+    return clean(text.format(**fields) if fields else text)
 
 
 SECRET = re.compile(r"\b(?:xoxe\.)?(?:xox[a-z]|xapp|xwfp)-[A-Za-z0-9\-]{6,}|\b[A-Za-z0-9_\-]{40,}\b")
+CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+SAVED: list[str] = []        # (the token, once read or given: its exact text is taken out of anything said)
 
 
-def scrub(text: str) -> str:
-    """Nothing that looks like a token goes into a message, a log or a notification."""
-    return SECRET.sub("(token)", text)
+def clean(text: object) -> str:
+    """The one way out for every text this tool prints, notifies or writes down: the token (the
+    exact one when it was read, and anything shaped like a token) taken out, all of it on one line.
+    Whatever is shortened is shortened after this (short()), never before."""
+    text = str(text)
+    for secret in SAVED:
+        text = text.replace(secret, "(token)")
+    return " ".join(CONTROL.sub(" ", SECRET.sub("(token)", text)).split())
+
+
+def short(text: object, limit: int) -> str:
+    return clean(text)[:limit]
 
 
 # --------------------------------------------------------------------------- settings, environment
@@ -170,9 +181,9 @@ def api_base() -> str:
     never send a token anywhere else, whatever is in the environment."""
     override = os.environ.get("BMEET_SLACK_API_BASE", "")
     if override and testing():
-        parts = urlparse(override)
-        if parts.scheme == "http" and parts.hostname == "127.0.0.1":
-            return override.rstrip("/")
+        local = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})", override)
+        if local and 0 < int(local[1]) < 65536:
+            return override
     return API
 
 
@@ -226,44 +237,76 @@ def _security(args: list[str], stdin: str = "") -> subprocess.CompletedProcess:
         return subprocess.run([security_program(), *args], input=stdin, capture_output=True, text=True,
                               timeout=20, env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"})
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Fail(N_("the Keychain did not answer ({why})"), why=str(exc)) from None
+        raise Fail(N_("the Keychain did not answer ({why})"), why=short(type(exc).__name__, 80)) from None
 
 
 def have_token() -> bool:
     """Is a token saved? On a Mac the Keychain says so without giving the token out (no dialog)."""
     if MAC:
         return _security(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT]).returncode == 0
-    return key_file().is_file()
+    return os.path.lexists(key_file())      # (whether it is any good is said when it is read)
+
+
+def keychain_token() -> str:
+    # (an item that `security` made is readable by `security` without a dialog; in a run
+    # nobody sits at, a dialog would only hang, hence the short timeout)
+    p = _security(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"])
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def damaged() -> Fail:
+    return Fail(N_("the saved Slack token is damaged: save it again in {where}"), where=where())
+
+
+def file_token() -> str:
+    """The key file's token: a regular file of this user's that nobody else may read."""
+    path = key_file()
+    try:
+        st = path.lstat()
+    except OSError:
+        return ""
+    if not stat.S_ISREG(st.st_mode):
+        raise damaged()
+    if st.st_mode & 0o077 or st.st_uid != os.getuid():
+        raise Fail(N_("the token file {path} is readable by others: run chmod 600 on it"), path=str(path))
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid():
+            raise damaged()
+        raw = f.read(4096)
+    try:
+        return raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise damaged() from None
 
 
 def read_token() -> str:
-    if MAC:
-        # (an item that `security` made is readable by `security` without a dialog; in a run
-        # nobody sits at, a dialog would only hang, hence the short timeout)
-        p = _security(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"])
-        token = p.stdout.strip() if p.returncode == 0 else ""
-    else:
-        path = key_file()
-        try:
-            st = path.stat()
-            if st.st_mode & 0o077 or st.st_uid != os.getuid():
-                raise Fail(N_("the token file {path} is readable by others: run chmod 600 on it"), path=str(path))
-            token = path.read_text(encoding="utf-8").strip()
-        except OSError:
-            token = ""
+    """The saved token, with the same shape check as --set-token before any use: a damaged one is
+    never sent anywhere."""
+    token = keychain_token() if MAC else file_token()
     if not token:
         raise Fail(N_("no Slack token is saved: add one in {where}"), where=where())
+    SAVED.append(token)
+    if not TOKEN_SHAPE.fullmatch(token):
+        raise damaged()
     return token
 
 
 def store_token(token: str) -> None:
     token = token.strip()
+    if token:
+        SAVED.append(token)
     if token.startswith("xoxp-"):
         raise Fail(N_("that is a personal token (xoxp-): BMeet would write as you. Copy the app's Bot User OAuth "
                       "Token, which starts with xoxb-"))
     if token.startswith("xoxe."):
-        raise Fail(N_("that is a rotating token, which stops working within hours: turn token rotation off for "
-                      "the app and copy its Bot User OAuth Token"))
+        # (Slack's page: token rotation, once on, cannot be turned off again)
+        raise Fail(N_("that is a rotating token, which BMeet does not support: make a new Slack app without "
+                      "token rotation (docs/slack.md)"))
     if re.match(r"(?:xox[a-z]|xapp|xwfp)-", token) and not token.startswith("xoxb-"):
         raise Fail(N_("that is not a bot token: copy the app's Bot User OAuth Token, which starts with xoxb-"))
     if not TOKEN_SHAPE.fullmatch(token):
@@ -273,7 +316,7 @@ def store_token(token: str) -> None:
         # process can read those). The item `security` makes lists `security` as the program that
         # may read it without asking, which is how this tool reads it later, and no other program.
         _security(["-i"], f"add-generic-password -U -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -w {token}\n")
-        if not have_token():
+        if keychain_token() != token:      # (an older token still there is not this one)
             raise Fail(N_("the token could not be saved in the Keychain"))
         return
     path = key_file()
@@ -302,19 +345,27 @@ def destination(text: str) -> str:
     text = text.strip()
     if MEMBER.fullmatch(text) or CHANNEL.fullmatch(text):
         return text
-    link = urlparse(text)
-    host = (link.hostname or "").lower()
-    if link.scheme == "https" and (host == "slack.com" or host.endswith(".slack.com")):
+    try:
+        link = urlparse(text)
+        host = (link.hostname or "").lower()
+        query = parse_qs(link.query)
+    except ValueError:              # (a link too broken to read is no destination either)
+        link, host, query = None, "", {}
+    if link and link.scheme == "https" and (host == "slack.com" or host.endswith(".slack.com")):
         parts = [p for p in link.path.split("/") if p]
-        found = None
+        found, rest = None, []
         if len(parts) >= 2 and parts[0] == "archives":
-            found = parts[1]
+            found, rest = parts[1], parts[2:]
         elif len(parts) >= 3 and parts[0] == "client":
-            found = parts[2]
+            found, rest = parts[2], parts[3:]
         if found and CHANNEL.fullmatch(found):
+            if rest or "thread_ts" in query:
+                # (a message's or a thread's link: the channel's own link was meant, or a reply)
+                raise Fail(N_("{dest} is a link to a message, not to a channel: copy the channel's link "
+                              "(docs/slack.md)"), dest=short(text, 120))
             return found
     raise Fail(N_("{dest} is not a Slack channel or member ID, nor a channel's link: copy it from Slack "
-                  "(docs/slack.md)"), dest=text[:80])
+                  "(docs/slack.md)"), dest=short(text, 80))
 
 
 # --------------------------------------------------------------------------- the message
@@ -325,13 +376,14 @@ def follow_up(path: Path) -> dict:
         p = subprocess.run([sys.executable, "-I", str(SUMMARIZE), "--print", str(path), "--json"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Fail(N_("could not start {program}: {why}"), program="bmeet-summarize", why=str(exc)) from None
+        raise Fail(N_("could not start {program}: {why}"), program="bmeet-summarize",
+                   why=short(type(exc).__name__, 80)) from None
     if p.returncode != 0:
         why = next((ln.strip() for ln in p.stderr.splitlines() if ln.strip()), "")
         why = why.removeprefix("bmeet-summarize:").strip()
         if why == "the file has no summary":
             raise Fail(N_("the file has no summary"))
-        raise Fail(N_("{program} failed: {why}"), program="bmeet-summarize", why=why[:200] or "no message")
+        raise Fail(N_("{program} failed: {why}"), program="bmeet-summarize", why=short(why, 200) or "no message")
     try:
         answer = json.loads(p.stdout)
     except ValueError:
@@ -557,7 +609,7 @@ def call(method: str, token: str, payload: dict) -> dict:
         reason = exc.reason
         if isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(reason):
             raise Fail(N_("the certificate of {host} could not be checked: {why}"), host=host,
-                       why=getattr(reason, "verify_message", "") or str(reason)) from None
+                       why=short(getattr(reason, "verify_message", "") or reason, 160)) from None
         if isinstance(reason, TimeoutError):
             raise Fail(N_("{host} did not answer in time"), host=host) from None
         raise Fail(N_("{host} cannot be reached: check the network connection"), host=host) from None
@@ -576,9 +628,16 @@ def call(method: str, token: str, payload: dict) -> dict:
     return answer
 
 
+PLAIN_CODE = re.compile(r"[a-z0-9_]{1,80}")
+SCOPES = re.compile(r"[a-z][a-z0-9_.]*(?::[a-z0-9_.]+)*(?:,[a-z][a-z0-9_.]*(?::[a-z0-9_.]+)*)*")
+
+
 def explain(refused: Refused, dest: str = "") -> Fail:
-    """What Slack said, as a reason a person can act on."""
+    """What Slack said, as a reason a person can act on. Of Slack's answer only a plain error code
+    and scope names are ever shown: anything else is an answer BMeet does not know."""
     error = refused.error
+    if not PLAIN_CODE.fullmatch(error):
+        return Fail(N_("Slack gave an answer BMeet does not know"))
     if error in ("not_in_channel",):
         return Fail(N_("the BMeet app is not in {dest}: add it to the channel (/invite and the app's name)"), dest=dest)
     if error in ("channel_not_found",):
@@ -593,14 +652,16 @@ def explain(refused: Refused, dest: str = "") -> Fail:
         return Fail(N_("that is not a bot token: copy the app's Bot User OAuth Token, which starts with xoxb-"))
     if error == "missing_scope":
         scope = str(refused.answer.get("needed") or "chat:write")
+        if len(scope) > 120 or not SCOPES.fullmatch(scope):
+            return Fail(N_("Slack gave an answer BMeet does not know"))
         return Fail(N_("the Slack app lacks the {scope} permission: add it under OAuth & Permissions and "
-                       "reinstall the app"), scope=scope[:60])
+                       "reinstall the app"), scope=scope)
     if error == "messages_tab_disabled":
         return Fail(N_("the Slack app's Messages tab is off: turn it on under App Home, then try again"))
     if error in ("ratelimited", "rate_limited"):
         return Fail(N_("Slack asks to slow down: try again in {seconds} s"),
                     seconds=refused.retry_after if (refused.retry_after or "").isdigit() else 60)
-    return Fail(N_("Slack refused the message: {why}"), why=error[:80])
+    return Fail(N_("Slack refused the message: {why}"), why=error)
 
 
 def call_once_more(method: str, token: str, payload: dict) -> dict:
@@ -652,7 +713,7 @@ def read_log() -> dict:
     except FileNotFoundError:
         return {"sent": []}
     except (OSError, UnicodeDecodeError) as exc:
-        raise Fail(N_("{file} cannot be read: {why}"), file=str(sent_log()), why=str(exc)) from None
+        raise Fail(N_("{file} cannot be read: {why}"), file=str(sent_log()), why=short(type(exc).__name__, 80)) from None
     try:
         log = json.loads(raw)
     except ValueError:
@@ -664,7 +725,7 @@ def read_log() -> dict:
 
 
 def remember(log: dict, path: Path, dest: str, kind: str, parts: int) -> None:
-    log["sent"].append({"file": path.name, "to": dest, "kind": kind, "parts": parts,
+    log["sent"].append({"file": clean(path.name), "to": clean(dest), "kind": kind, "parts": parts,
                         "when": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
     target = sent_log()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -723,7 +784,15 @@ def asked(path: Path, dest_text: str, mentions: bool) -> str:
 
 def notify(title: str, body: str) -> None:
     """One notification: BMeet.app's on a Mac (bmeetmac), notify-send on Linux. Tests:
-    BMEET_NOTIFY_LOG, as bmeetmac does it."""
+    BMEET_NOTIFY_LOG, as bmeetmac does it. A notification that cannot be shown is one line on
+    stderr, never a traceback."""
+    try:
+        show(clean(title), clean(body))
+    except Exception as exc:
+        print(f"{PROG}: the notification could not be shown ({type(exc).__name__})", file=sys.stderr)
+
+
+def show(title: str, body: str) -> None:
     if log := os.environ.get("BMEET_NOTIFY_LOG"):
         with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps({"title": title, "body": body, "ok": False}, ensure_ascii=False) + "\n")
@@ -762,11 +831,12 @@ def auto(path: Path) -> int:
     """--auto FILE: the follow-up to slack-me, once per meeting, if the user turned that on."""
     if not slack_on() or setting("slack-auto", "off").lower() != "on" or not setting("slack-me"):
         return 0
+    name = clean(path.name)
     try:
         dest = me()
         with log_lock():
             log = read_log()
-            if any(e.get("file") == path.name and e.get("kind") == "auto" for e in log["sent"] if isinstance(e, dict)):
+            if any(e.get("file") == name and e.get("kind") == "auto" for e in log["sent"] if isinstance(e, dict)):
                 return 0
             try:
                 message, parts = compose(path, True)
@@ -784,12 +854,12 @@ def auto(path: Path) -> int:
             remember(log, path, dest, "auto", count)
     except Fail as fail:
         print(f"{PROG}: {fail.english()}", file=sys.stderr)
-        notify(tr("Follow-up not sent to Slack"), tr("{file}: {reason}", file=path.name, reason=fail.localized()))
+        notify(tr("Follow-up not sent to Slack"), tr("{file}: {reason}", file=name, reason=fail.localized()))
         return 1
-    except Exception as exc:   # (a bug must not go unseen either, nor leave a traceback nobody reads)
-        print(f"{PROG}: {type(exc).__name__}: {scrub(str(exc))}", file=sys.stderr)
-        notify(tr("Follow-up not sent to Slack"), tr("{file}: {reason}", file=path.name,
-                                                     reason=tr("an unexpected error: {why}", why=scrub(str(exc))[:120])))
+    except Exception as exc:   # (a bug must not go unseen either: its kind only, never its message)
+        print(f"{PROG}: an unexpected error: {type(exc).__name__}", file=sys.stderr)
+        notify(tr("Follow-up not sent to Slack"), tr("{file}: {reason}", file=name,
+                                                     reason=tr("an unexpected error: {why}", why=type(exc).__name__)))
         return 1
     return 0
 
@@ -805,7 +875,7 @@ def check(test: bool) -> dict:
     try:
         result["token"] = have_token()
         value = setting("slack-me")
-        result["me"] = value or None
+        result["me"] = value if MEMBER.fullmatch(value) else None      # (else the detail says what is wrong)
         if not result["token"]:
             result["detail"] = say(N_("no Slack token is saved"))
             return result
@@ -821,7 +891,7 @@ def check(test: bool) -> dict:
                 raise explain(refused) from None
             if not who.get("bot_id"):
                 raise Fail(N_("that is not a bot token: copy the app's Bot User OAuth Token, which starts with xoxb-"))
-            result["workspace"] = str(who.get("team") or "") or None
+            result["workspace"] = short(who.get("team") or "", 80) or None
             if not value:
                 result["detail"] = say(N_("The token works in {workspace}. Set slack-me to get a test message"),
                                        workspace=result["workspace"] or "Slack")
@@ -840,15 +910,30 @@ def check(test: bool) -> dict:
 
 def describe(result: dict) -> str:
     return "\n".join([f"token:      {'saved' if result['token'] else 'not saved'}",
-                      f"workspace:  {result['workspace'] or '-'}",
-                      f"me:         {result['me'] or '-'}",
+                      f"workspace:  {clean(result['workspace'] or '-')}",
+                      f"me:         {clean(result['me'] or '-')}",
                       f"ready:      {'yes' if result['ready'] else 'no'}",
-                      f"detail:     {result['detail']}"])
+                      f"detail:     {clean(result['detail'])}"])
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str):
+        # (argparse repeats what it did not understand: that, too, goes out through clean())
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: error: {clean(message)}\n")
 
 
 def main(argv: list[str]) -> int:
+    try:
+        return run(argv)
+    except Exception as exc:     # (never a traceback: its kind only, never its message)
+        print(f"{PROG}: an unexpected error: {type(exc).__name__}", file=sys.stderr)
+        return 1
+
+
+def run(argv: list[str]) -> int:
     global LOCALIZED
-    ap = argparse.ArgumentParser(prog=PROG, description="Send a meeting's follow-up to Slack.")
+    ap = Parser(prog=PROG, description="Send a meeting's follow-up to Slack.")
     ap.add_argument("file", nargs="?")
     ap.add_argument("--to", metavar="DEST", help="a channel or member ID, or a channel's Slack link")
     ap.add_argument("--no-mentions", action="store_true", help="mention nobody, even people in slack-people")
@@ -862,6 +947,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--remove-token", action="store_true")
     args = ap.parse_args(argv)
     LOCALIZED = args.localized
+    if args.auto and (args.to is not None or args.preview):
+        ap.error("--auto sends only to slack-me: it takes no --to and no --preview")
+    if args.set_token and args.file:
+        ap.error("--set-token reads the token from standard input, never from the command line")
     try:
         if args.set_token:
             if sys.stdin.isatty():      # (typed or pasted: not shown on the screen)
@@ -875,6 +964,7 @@ def main(argv: list[str]) -> int:
             return 0
         if args.check:
             result = check(args.test)
+            result = {**result, "detail": clean(result["detail"])}
             print(json.dumps(result, ensure_ascii=False) if args.json else describe(result))
             return 0
         if not args.file:
@@ -890,7 +980,7 @@ def main(argv: list[str]) -> int:
             return 0
         if args.to is None:
             ap.error("say where to send it: --to DEST (or --preview to see it)")
-        print(f"{PROG}: " + asked(path, args.to, not args.no_mentions))
+        print(f"{PROG}: " + clean(asked(path, args.to, not args.no_mentions)))
         return 0
     except Fail as fail:
         print(f"{PROG}: {fail.localized() if LOCALIZED else fail.english()}", file=sys.stderr)

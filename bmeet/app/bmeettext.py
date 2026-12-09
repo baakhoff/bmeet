@@ -622,14 +622,15 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "Sent to {dest} in Slack": "Отправлено в Slack: {dest}",
     "Sent to {dest} in Slack, continued in its thread": "Отправлено в Slack: {dest}, продолжение в ветке",
     "{dest} is not a Slack channel or member ID, nor a channel's link: copy it from Slack (docs/slack.md)":
-        "{dest} не ID канала или участника Slack и не ссылка на канал: скопируйте его в Slack (docs/slack.md)",
+        "{dest} не является ни ID канала или участника Slack, ни ссылкой на канал: скопируйте ID или ссылку "
+        "в Slack (docs/slack.md)",
     "slack-me is a channel: automatic follow-ups go to a person, so set your own member ID in {where}":
         "в slack-me указан канал: резюме сами отправляются только человеку, укажите свой ID участника: {where}",
     "slack-me is not a member ID: set your own member ID in {where}":
-        "в slack-me не ID участника: укажите свой ID участника: {where}",
+        "в slack-me указан не ID участника: укажите свой ID участника: {where}",
     "slack-people cannot be read: nobody is mentioned": "не удается прочитать slack-people: никто не упомянут",
     "slack-people: skipped, not Name = MEMBERID: line {lines}":
-        "slack-people: пропущено, не в виде Name = MEMBERID: строка {lines}",
+        "slack-people: пропущены строки не в виде Name = MEMBERID, их номера: {lines}",
     "slack-people: {name} is listed for two members and is not mentioned":
         "slack-people: {name} указан у двух участников и не упоминается",
     "no Slack token is saved: add one in {where}": "токен Slack не сохранен: добавьте его: {where}",
@@ -659,7 +660,7 @@ RU: dict[str, str | tuple[str, str, str]] = {
         "{dest} ведет на сообщение, а не на канал: скопируйте ссылку на канал (docs/slack.md)",
     "Slack gave an answer BMeet does not know": "Slack дал ответ, которого BMeet не знает",
     "Slack refused the token, or it was revoked: make a new one and save it in {where}":
-        "Slack отклонил токен, или он отозван: создайте новый и сохраните его: {where}",
+        "Slack отклонил токен или он отозван: создайте новый и сохраните его: {where}",
     "the Slack app lacks the {scope} permission: add it under OAuth & Permissions and reinstall the app":
         "у приложения Slack нет разрешения {scope}: добавьте его в разделе OAuth & Permissions и "
         "переустановите приложение",

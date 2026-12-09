@@ -1,12 +1,16 @@
 # Sending a follow-up to Slack
 
 A meeting's follow-up, sent to Slack by your own Slack app: to a channel or a person you choose for
-that meeting, or, when you turn it on, to yourself after each summary, ready to forward.
+that meeting, or, when you turn it on, after each summary to the member ID you set as your own,
+ready to forward.
 
-**This sends a meeting's summary off your computer, to Slack.** It is off until you turn it on.
-Even then, nothing goes to anyone but you unless you name the channel or person for that one
-meeting. The transcript is never sent, only the summary (its short version when it has one). The
-messages come from an app you make in your own Slack workspace, with a token that only you hold.
+**This sends a meeting's title, date and summary off your computer, to Slack.** It is off until
+you turn it on. Even then, it goes only where you say: to the channel or person you name for that
+one meeting, or, when you turn automatic sending on, to the member ID you set as your own in
+`slack-me` (BMeet cannot tell whether that ID is really yours). The transcript is never sent, only
+the summary (its short version when it has one). The messages come from an app you make in your
+own Slack workspace, with a token saved on your computer: in the Keychain on a Mac, on Linux in a
+file only your user can read.
 
 ## What it does
 
@@ -23,8 +27,11 @@ messages come from an app you make in your own Slack workspace, with a token tha
   - `--auto` is what `bmeet-summarize` starts after it saved a summary. It sends only when `slack`
     and `slack-auto` are `on`, only to `slack-me` (your own member ID, never a channel), and
     only once per meeting: a later summary of the same meeting is not sent by itself.
-  - Nothing else sends anything. `--preview` and `--check` without `--test` use no network.
-- **How it reads in Slack** (Slack's own formatting, which has no tables):
+  - The one other command that talks to Slack is `--check --test`: it asks Slack who the token
+    belongs to and, when `slack-me` is a member ID, sends one test line there. `--preview` and
+    `--check` without `--test` use no network.
+- **How it reads in Slack** (in `mrkdwn`, Slack's formatting for a message's text, which has no
+  tables):
 
   | In the summary | In Slack |
   |---|---|
@@ -34,25 +41,40 @@ messages come from an app you make in your own Slack workspace, with a token tha
   | `- [ ] task` / `- [x] task` | `☐ task` / `☑ task`, with the lines indented under it as they are |
   | a table | its rows as plain lines, `Who \| What`; the `---` line is left out |
   | `[text](https://…)` | `text (https://…)`: the address shows |
+  | `https://…` | the same address, which Slack makes clickable |
   | `---` | `———` |
-  | `> quote`, code blocks, `inline code` | the same |
+  | `> quote`, `inline code` | the same |
+  | a code block | a code block, without its language's name |
 
-- **Nothing in a meeting's text can notify anyone or hide a link.** `&`, `<` and `>` are sent as
-  Slack's `&amp;`, `&lt;` and `&gt;`, so `<!here>`, `<!channel>`, `<@U…>`, `<#C…>` and
+  Runs of empty lines become one, code blocks included.
+- **Nothing in a meeting's text can notify anyone or hide where a link goes.** `&`, `<` and `>`
+  are sent as Slack's `&amp;`, `&lt;` and `&gt;`, so `<!here>`, `<!channel>`, `<@U…>`, `<#C…>` and
   `<https://…|text>` arrive as the plain text they are. `@channel`, `@here` and `@everyone` get an
-  invisible word joiner (U+2060) after the `@`. Slack's own link previews are off
-  (`unfurl_links`, `unfurl_media`), and so is its matching of `@names` (`link_names`).
+  invisible word joiner (U+2060) after the `@`. Slack's matching of `@names` is off
+  (`link_names`).
+- **A web address stays a web address.** Slack makes one clickable, as in any message, and you
+  see the whole address; a Markdown link shows its address next to its text. Slack shows no
+  preview of a link (`unfurl_links` and `unfurl_media` are off).
 - **Mentions only of people you listed** in `slack-people` (below), and none with `--no-mentions`.
-- **A long follow-up is never cut:** past 3,500 characters it continues as replies in the first
-  message's thread, in order, each one whole lines (a line longer than that is broken at a space;
-  a code block is closed and opened again). Slack advises at most 4,000 characters a message.
+- **A long follow-up is not cut:** it goes in parts of at most 3,500 characters as sent (code
+  fences counted in), the first as a message and the others as replies in its thread, in order.
+  A part holds whole lines; a line longer than that is broken at a space (the spaces at the break
+  are dropped), and a code block is closed and opened again. No part is empty. Slack advises at
+  most 4,000 characters a message. If Slack's answer to the first part does not say where it is,
+  the rest is not sent, and BMeet says how many parts did not go.
 - **When something goes wrong** you get one plain line (`--to`, exit 1) or one notification,
   "Follow-up not sent to Slack" (`--auto`), that says what to do: the app is not in that channel
   (invite it), Slack knows no such channel, the token was refused or revoked, the app lacks a
   permission (named), the app's Messages tab is off, Slack asks to slow down (BMeet waits once, as
-  long as Slack says, up to 30 s), no network, or the certificate of `slack.com` could not be
-  checked. A follow-up that stopped half way says how many of its parts arrived. The token is never
-  in any of it.
+  long as Slack says when that is 30 s or less; for longer it does not wait and says how long to
+  wait before trying again), no network, or the certificate of `slack.com` could not be checked.
+  A follow-up that stopped half way says how many of its parts arrived.
+- **What these lines can hold:** every line BMeet prints, shows in a notification or writes to
+  `slack.json` goes through one function that takes out the token (the saved one, and anything
+  shaped like a Slack token) and puts it on one line. Of Slack's answer only a plain error code
+  and a permission's name are shown; anything else is "an answer BMeet does not know". A failure
+  BMeet did not expect is named by its kind only, never with its message, and never as a
+  traceback.
 
 ## Set it up
 
@@ -82,11 +104,13 @@ messages come from an app you make in your own Slack workspace, with a token tha
    ```
 
    - `chat:write`, the one permission it asks for: post messages as the app, in the channels it
-     was invited to and in its own direct messages with a person. BMeet reads nothing from Slack.
-     It cannot post in a channel it is not in: there is no `chat:write.public`.
+     was invited to and in its own direct messages with a person. BMeet reads no messages,
+     channels or history from Slack; `--check --test` asks only who the token belongs to. It
+     cannot post in a channel it is not in: there is no `chat:write.public`.
    - `messages_tab_enabled`: a person's messages from the app appear in the app's *Messages* tab;
      `messages_tab_read_only_enabled` means nobody writes back there (nobody would read it).
-   - `token_rotation_enabled: false`: a rotating token stops working within hours.
+   - `token_rotation_enabled: false`: BMeet does not support rotating tokens, and Slack cannot
+     turn rotation off again once it is on. If your app has it, make a new app with this manifest.
 
 2. **Install it** (*Install to Workspace*; your workspace may ask an admin to approve) and copy
    the **Bot User OAuth Token** under *OAuth & Permissions*. It starts with `xoxb-`. A token that
@@ -98,17 +122,19 @@ messages come from an app you make in your own Slack workspace, with a token tha
    bmeet-slack --set-token          # paste the token (it is not shown), then Return
    ```
 4. **Turn it on:** `echo on > ~/.config/bmeet/slack`.
-5. **For automatic follow-ups to yourself:** your member ID in `~/.config/bmeet/slack-me`, then
-   `echo on > ~/.config/bmeet/slack-auto`.
+5. **Your member ID** in `~/.config/bmeet/slack-me`: where `--check --test` sends its test line
+   and where automatic follow-ups go. For those, also `echo on > ~/.config/bmeet/slack-auto`.
 6. **Check:** `bmeet-slack --check --test` asks Slack who the token belongs to and sends one line,
-   "BMeet can send meeting follow-ups here.", to `slack-me`.
+   "BMeet can send meeting follow-ups here.", to `slack-me`. With no member ID there, it sends
+   nothing and says so.
 7. **For a channel:** invite the app there once (`/invite @BMeet` in the channel). A private
    channel can only be reached that way.
 
 **Where to find the IDs.** A **member ID** (`U…`, or `W…` in an Enterprise organisation): open the
 person's profile in Slack, *⋮* (More) → *Copy member ID*. A **channel's link**: right-click the
-channel → *Copy* → *Copy link* (it looks like `https://example-team.slack.com/archives/C0123ABCDEF`);
-its ID (`C…`, `G…` for an older private channel) is also at the bottom of the channel's details.
+channel → *Copy* → *Copy link* (it looks like `https://example-team.slack.com/archives/C0123ABCDEF`;
+a link to a message or a thread, with more after the ID, is refused); its ID (`C…`, `G…` for an
+older private channel) is also at the bottom of the channel's details.
 BMeet takes IDs and links, never names: a channel's name can change and then point at another
 channel, its ID cannot.
 
@@ -123,31 +149,42 @@ bmeet-slack --set-token | --remove-token            the token from standard inpu
 ```
 
 - `DEST`: a channel ID (`C…`, `G…`, `D…`), a member ID (`U…`, `W…`: the app's direct message with
-  that person), or a channel's link `https://<workspace>.slack.com/archives/<ID>[/p…]` or
-  `https://app.slack.com/client/<team>/<ID>`. Anything else is refused before any network use.
+  that person), or a channel's link `https://<workspace>.slack.com/archives/<ID>` or
+  `https://app.slack.com/client/<team>/<ID>`. A link to a message or a thread in it (anything
+  after the ID, or a `thread_ts`) and anything else are refused before any network use.
 - Exit 0 when everything was sent; 1 with one line on standard error when not (in English; in the
-  interface language with `--localized`); 2 for a wrong command line. `--auto` exits 0 when it has
-  nothing to do, including when the meeting was already sent by itself.
-- `--preview` prints the message as Slack will show it, each mention as `@Name`; the replies of a
-  long one follow, each after a line `--- reply N of M, in the first message's thread ---`.
+  interface language with `--localized`); 2 for a wrong command line (`--auto` with `--to` or
+  `--preview`, a token on the command line). `--auto` exits 0 when it has nothing to do,
+  including when the meeting was already sent by itself. `--check` exits 0 whether or not sending
+  is ready: read `ready`.
+- `--preview` prints the text BMeet sends, in Slack's `mrkdwn` (`*bold*`, `_italic_`), with each
+  mention as `@Name` and `&lt;`, `&gt;`, `&amp;` as the characters they stand for; Slack shows it
+  formatted. The replies of a long one follow, each after a line
+  `--- reply N of M, in the first message's thread ---`.
 - `--check --json` prints one object, and writes nothing:
 
   ```json
   {"ready": true, "token": true, "workspace": "Example Team", "me": "U0123ABCDEF", "detail": "..."}
   ```
 
-  `workspace` is known only after `--test`. With `slack` off it says so and looks at nothing else,
-  the token included. Lines of `slack-people` that were skipped are named in `detail`.
+  `workspace` is known only after `--test`. `me` is `slack-me` when that is a member ID, else
+  `null`, and `detail` says what is wrong with it. `ready` is the same with `--test` or without,
+  unless Slack refuses the token. With `slack` off it says so and looks at nothing else, the token
+  included. Lines of `slack-people` that were skipped are named in `detail`.
 - The token is never in a settings file, a command line, a log line, an error or a notification.
   On a Mac it is in your login Keychain (a generic password, service `com.bmeet.bmeet.slack`,
-  account `bot`), saved through `security -i` on standard input; on Linux in
-  `~/.local/share/bmeet/keys/slack`, mode 0600 in a 0700 folder (BMeet refuses a file others can
-  read). It goes only to `https://slack.com`, in the `Authorization` header, with the certificate
-  checked; BMeet does not follow redirects.
+  account `bot`), saved through `security -i` on standard input and read back to make sure the
+  new one is there; on Linux in `~/.local/share/bmeet/keys/slack` (`$XDG_DATA_HOME/bmeet` when
+  set), mode 0600 in a 0700 folder. BMeet refuses a key file others can read or that is not a
+  plain file, and a saved token that is not shaped like a bot token is "damaged": it is never
+  sent. As with any saved password, programs that run as you can reach it. It goes only to
+  `https://slack.com` (or, in the tests, to their own server), in the `Authorization` header,
+  with the certificate checked; BMeet does not follow redirects.
 
 ## Settings
 
-One value on the first line of a file in `~/.config/bmeet/`; a missing file means the default.
+One value on the first line of a file in `~/.config/bmeet/` (`$XDG_CONFIG_HOME/bmeet` when set);
+a missing file means the default.
 
 | File | Values | Default |
 |---|---|---|
@@ -167,7 +204,9 @@ Ben = U0123BEN001
 
 - A name becomes a mention of that member where it stands in the follow-up as a whole word,
   written exactly as in the file (capitals too). `Anna` is not found in `Annabel`, `JoAnna` or
-  `Anna-Maria`, nor in an address or inline code; `Anna's` is mentioned with its `'s`.
+  `Anna-Maria`, nor in an address or inline code; `Anna's` is mentioned with its `'s`. A letter,
+  a digit, a combining mark or a joiner right before or after a name makes it part of another
+  word: `Cafe` followed by a combining accent is not `Cafe`.
 - **A name in another grammatical form is not matched:** list each form you want (`Анна`, `Анне`,
   `Анну`, all with the same ID). Several names may share one ID, the longest is matched first.
 - **Two people with one name cannot both be listed:** a name given two different IDs mentions
@@ -189,14 +228,18 @@ atomically (a temporary file, then a rename) and readable only by you: what was 
 `kind` is `auto` or `asked`. Only `auto` entries keep a meeting from being sent by itself again; a
 follow-up that stopped half way counts as sent. A `slack.json` that cannot be read stops automatic
 sending (with a notification) and is never written over; asked-for sending goes on without adding
-to it. It holds no text of the meeting, only its file name.
+to it. It holds no text of the meeting, only its file name. The record is written after Slack
+accepted the message: if BMeet stops in between, the same meeting can be sent by itself again.
 
-**On a Mac, uninstalling BMeet leaves the token** in the Keychain, as it leaves the summary keys,
-and `slack.json` with it, until you remove the token: in Settings → Sharing, with
-`bmeet-slack --remove-token`, or later in Keychain Access (`com.bmeet.bmeet.slack`). On Linux the
-uninstaller of an installed BMeet removes `~/.local/share/bmeet`, the token file and `slack.json`
-in it. Revoking the token in Slack (the app's *OAuth & Permissions*, or removing the app from the
-workspace) makes it useless anywhere.
+**Uninstalling.** On a Mac, the uninstaller leaves the token in the Keychain (as it leaves the
+summary keys) and `slack.json` in `~/.local/share/bmeet`. Remove the token first with
+`bmeet-slack --remove-token` or in Settings → Sharing (later: in Keychain Access,
+`com.bmeet.bmeet.slack`), and delete `slack.json` yourself if you want it gone. On Linux, the
+uninstaller of an installed BMeet empties `~/.local/share/bmeet` (`$XDG_DATA_HOME/bmeet` as the
+uninstaller sees it), the token file and `slack.json` with it; uninstalling a checkout removes only
+its program files and leaves both, so remove the token first there too. Revoking the token in
+Slack (the app's *OAuth & Permissions*, or removing the app from the workspace) makes it useless
+anywhere.
 
 ## What it depends on
 
@@ -206,8 +249,9 @@ workspace) makes it useless anywhere.
   operating system's or Python's certificates for `slack.com`.
 - Slack's Web API, as documented:
   - [`chat.postMessage`](https://docs.slack.dev/reference/methods/chat.postMessage): a member ID as
-    `channel` posts to the app's direct message with that person with `chat:write` alone; keep a
-    message's text within 4,000 characters; `thread_ts` for replies; its errors.
+    `channel` for the app's direct message with that person (its App Home), with `chat:write`
+    alone, as the reference describes it (not yet tried in a real workspace); keep a message's text
+    within 4,000 characters; `thread_ts` for replies; its errors.
   - [`auth.test`](https://docs.slack.dev/reference/methods/auth.test), for `--check --test`: whose
     token it is, and `bot_id` for a bot's.
   - [`chat:write`](https://docs.slack.dev/reference/scopes/chat.write) and
@@ -228,16 +272,25 @@ python -I bmeet/slack/tests/test_slack.py -v     # against a local stand-in for 
 ```
 
 The tests run the tool against a real HTTP server on `127.0.0.1` that records each request and
-answers as Slack does (`BMEET_SLACK_API_BASE`, taken only in a test's own folders,
-`BMEET_RUNTIME_ROOT` and `XDG_CONFIG_HOME` set, and only for `http://127.0.0.1`), with a proxy at
-a closed port so that nothing could reach anyone else; the Keychain is a stand-in `security`
-program (`BMEET_SECURITY`, the same guard), on a Mac only. They cover the request for a channel and
-a person, the token in the header and nowhere else, the transcript in no request, every mention
-form arriving harmless, the people file, the short and the whole summary, tables, a long follow-up
-as a thread, each of Slack's answers above, `--auto` and its switches, the token's shape,
-`--check`, the switches' guard, and that with `slack` off nothing is read or sent. A texts test
-requires every reason and notification to have its Russian line (`bmeet/app/bmeettext.py`).
+answers as Slack does (`BMEET_SLACK_API_BASE`), with every proxy variable at a closed port so that
+nothing could reach anyone else; the Keychain is a stand-in `security` program
+(`BMEET_SECURITY`), on a Mac only. Both switches are taken only when `BMEET_RUNTIME_ROOT` and
+`XDG_CONFIG_HOME` are both set, as in a test (BMeet does not check that they are a test's
+folders), and the address only when it is exactly `http://127.0.0.1:PORT`. A run by hand needs the
+same: its own `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `BMEET_RUNTIME_ROOT` and
+`BMEET_NOTIFY_LOG`, the address of a server of its own, and the proxies at a closed port.
+
+They cover the request for a channel and a person, the token in the header and nowhere else, the
+transcript in no request, every mention form arriving harmless and web addresses as written, the
+people file and whole words, the short, the empty short and the whole summary, tables, parts within
+the limit and replies only where the first part went, refused destinations (message links
+included), each of Slack's answers above and what of them is shown, the token's shape when saved
+and when read, damaged and unreadable keys, every printed line without the token and on one line,
+no traceback, `--auto` with its switches, two at once and a partial send, `--check` and
+`--check --test`, the TLS context, the switches' guard, and that with `slack` off nothing is read
+or sent. A texts test requires every reason and notification to have its Russian line
+(`bmeet/app/bmeettext.py`).
 
 Not covered by any test, because it needs a real Slack workspace: that `chat:write` is enough in
-practice, how the message looks in Slack, and that the Python BMeet runs trusts `slack.com`'s
-certificate.
+practice, how the message looks in Slack (which addresses it makes clickable, too), and that the
+Python BMeet runs trusts `slack.com`'s certificate.

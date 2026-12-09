@@ -669,8 +669,11 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "Slack refused the message: {why}": "Slack отклонил сообщение: {why}",
     "only {sent} of {total} parts arrived in {dest}: {why}":
         "в {dest} дошла только часть сообщения ({sent} из {total}): {why}",
-    "The token works in {workspace}. Set slack-me to get a test message":
-        "Токен работает в {workspace}. Укажите slack-me, чтобы получить тестовое сообщение",
+    "The token works in {workspace}, but no test line was sent: {why}":
+        "Токен работает в {workspace}, но тестовая строка не отправлена: {why}",
+    "slack-me is empty: set your own member ID in {where}": "slack-me не заполнен: укажите свой ID участника: {where}",
+    "Slack's answer did not say where the first part is, so the other {left} were not sent":
+        "Slack не сообщил, где первая часть, поэтому остальные ({left}) не отправлены",
     "The connection works: a test message went to {me}": "Соединение работает: тестовое сообщение отправлено: {me}",
     # -- summaries (bmeet-summarize: its reasons, details and notifications)
     "Settings → Summaries": "Настройки → Резюме",

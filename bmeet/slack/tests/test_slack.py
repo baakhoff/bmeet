@@ -397,6 +397,15 @@ class MessageTests(RigCase):
         p = self.rig.run("--preview", str(self.rig.meetings / "2026-11-30_1000-meeting.md"))
         self.assertIn("☐ @Anna: ask @Ben Carter, then @Ben C. Annabel", p.stdout)
 
+    def test_a_combining_mark_or_a_joiner_next_to_a_name_makes_another_word(self):
+        self.rig.people("Cafe = U0FAKECAFE1\nAnna = U0FAKEANNA1\n")
+        self.send("Cafe\u0301 opens, e\u0301Anna and Anna\u0308 too; Anna\u200dBen, Ben\u200dAnna, Anna\u2060x. "
+                  "Cafe and Anna stay mentioned.\n")
+        text = self.rig.slack.posts()[0]["text"]
+        self.assertIn("Cafe\u0301 opens, e\u0301Anna and Anna\u0308 too; Anna\u200dBen, Ben\u200dAnna, Anna\u2060x. "
+                      "<@U0FAKECAFE1> and <@U0FAKEANNA1> stay mentioned.", text)
+        self.assertEqual(len(re.findall(r"<@", text)), 2)
+
     def test_no_mentions_sends_none(self):
         self.rig.people("Anna = U0FAKEANNA1\n")
         self.send("Anna writes the notes.\n", "--no-mentions")
@@ -430,6 +439,32 @@ class MessageTests(RigCase):
             self.assertLessEqual(len(post["text"]), 4000)
         joined = "\n".join(post["text"] for post in posts).split("\n")
         self.assertEqual([x for x in joined if x.startswith("• Point")], ["• " + x[2:] for x in lines])
+
+    def test_no_part_is_longer_than_the_limit_or_empty_whatever_its_code_blocks(self):
+        mod = load_tool()
+        limit = mod.PART_CHARS
+        for n in range(limit - 24, limit + 2):
+            for lines in (["*T*", "", "```", "x" * n, "```", "after"], ["*T*", "y" * (n - 8), "```", "z", "```"],
+                          ["*T*", "```", "a" * (n // 2), "b" * (n // 2), "c" * (n // 3), "```", "d"],
+                          ["*T*", "```", "e" * n, "", "```"]):
+                message = mod.Message({})
+                parts = message.parts(lines)
+                for part in parts:
+                    rows = part.split("\n")
+                    self.assertLessEqual(len(message.sent(part)), limit, n)
+                    self.assertTrue(any(r.strip() and r != "```" for r in rows), (n, part[:40]))
+                    self.assertEqual(rows.count("```") % 2, 0, (n, part[:40]))
+                    self.assertNotIn("```\n```", part, n)       # (no empty code block where a part ends)
+                said = "".join(r for part in parts for r in part.split("\n") if r != "```")
+                self.assertEqual(said, "".join(r for r in lines if r != "```"), n)
+        code = "```\n" + "q" * (limit - 4) + "\n```\n"
+        self.send(code + "Done.\n")
+        posts = self.rig.slack.posts()
+        self.assertGreaterEqual(len(posts), 2)
+        for post in posts:
+            self.assertLessEqual(len(post["text"]), limit)
+            self.assertNotRegex(post["text"], r"\A(\s|```)*\Z")
+        self.assertIn("q" * (limit - 8), self.sent_text())
 
     def test_a_line_longer_than_a_message_is_broken_not_cut(self):
         words = [f"word{k}" for k in range(1500)]
@@ -588,6 +623,29 @@ class SendTests(RigCase):
         self.assertEqual(p.returncode, 1)
         self.assertRegex(p.stderr, r"only 1 of \d+ parts arrived in C0FAKECHAN1: Slack has no C0FAKECHAN1")
         self.assertEqual(len(self.rig.slack.posts()), 2)
+
+    def test_replies_go_only_where_the_first_part_went(self):
+        long = "\n".join(f"- Point {n}: " + "text " * 40 for n in range(60))
+        path = str(self.rig.meeting(meeting_text(long)))
+        first = "1700000000.000001"
+        for dest, answer in ((CHANNEL, {"channel": CHANNEL}), (CHANNEL, {"channel": CHANNEL, "ts": ""}),
+                             (ME, {"channel": "C0FAKEOTHER", "ts": first}), (ME, {"channel": ME, "ts": first}),
+                             (ME, {"ts": first}), (ME, {"channel": "D0FAKEDM001"})):
+            self.rig.slack.requests.clear()
+            self.rig.slack.script["chat.postMessage"] = [(200, {"ok": True, **answer}, {})]
+            p = self.rig.run(path, "--to", dest)
+            self.assertEqual(p.returncode, 1, answer)
+            total = re.search(r"only 1 of (\d+) parts arrived", p.stderr)
+            self.assertIsNotNone(total, p.stderr)
+            self.assertIn(f"Slack's answer did not say where the first part is, so the other {int(total[1]) - 1} were "
+                          f"not sent", p.stderr)
+            self.assertEqual(len(self.rig.slack.posts()), 1, answer)
+        self.rig.slack.requests.clear()      # (to a channel: the rest to that channel, whatever the answer says)
+        self.rig.slack.script["chat.postMessage"] = [(200, {"ok": True, "channel": "C0FAKEOTHER", "ts": first}, {})]
+        self.assertEqual(self.rig.run(path, "--to", CHANNEL).returncode, 0)
+        posts = self.rig.slack.posts()
+        self.assertGreater(len(posts), 1)
+        self.assertEqual({(x["channel"], x.get("thread_ts")) for x in posts[1:]}, {(CHANNEL, first)})
 
     def test_a_file_without_a_summary_is_refused(self):
         path = self.rig.meeting(meeting_text().split("## Summary")[0] + "## Transcript\n\n### You\n\n*[00:00:01]* Hi.\n")
@@ -937,6 +995,25 @@ class CheckTests(RigCase):
         p = self.rig.run("--check", "--json", "--localized")
         self.assertIn("в slack-me указан канал", json.loads(p.stdout)["detail"])
 
+    def test_check_test_without_a_member_id_asks_who_the_token_is_and_sends_nothing(self):
+        self.rig.ready()
+        for me, ready, why in (("", True, "slack-me is empty: set your own member ID in"),
+                               ("anna", False, "slack-me is not a member ID: set your own member ID in"),
+                               (CHANNEL, False, "slack-me is a channel")):
+            self.rig.set("slack-me", me)
+            self.rig.slack.requests.clear()
+            self.assertEqual(self.rig.check()["ready"], ready, me)
+            result = self.rig.check("--test")
+            self.assertEqual([r["method"] for r in self.rig.slack.requests], ["auth.test"], me)
+            self.assertEqual((result["ready"], result["workspace"], result["me"]), (ready, "Example Team", None), me)
+            self.assertIn(f"The token works in Example Team, but no test line was sent: {why}", result["detail"])
+        self.rig.set("slack-me", ME)          # (slow down: waited for once, as for any other request)
+        self.rig.slack.requests.clear()
+        self.rig.slack.script["auth.test"] = [(429, {"ok": False, "error": "ratelimited"}, {"Retry-After": "0"})]
+        result = self.rig.check("--test")
+        self.assertEqual([r["method"] for r in self.rig.slack.requests], ["auth.test", "auth.test", "chat.postMessage"])
+        self.assertTrue(result["ready"], result)
+
     def test_the_test_switches_work_only_in_a_tests_folders_and_only_for_127_0_0_1(self):
         mod = load_tool()
         folders = {"BMEET_RUNTIME_ROOT": str(self.rig.root / "run"), "XDG_CONFIG_HOME": str(self.rig.root / "cfg")}
@@ -944,7 +1021,10 @@ class CheckTests(RigCase):
         cases = [({"BMEET_SLACK_API_BASE": local, "BMEET_SECURITY": "/tmp/security"}, "https://slack.com", False),
                  ({**folders, "BMEET_SLACK_API_BASE": local}, local, True)]
         for base in ("http://localhost:9", "http://127.0.0.2:9", "https://127.0.0.1:9", "http://203.0.113.1:9",
-                     "http://127.0.0.1.phish.example:9", "http://user@phish.example:9", "ftp://127.0.0.1:9"):
+                     "http://127.0.0.1.phish.example:9", "http://user@phish.example:9", "ftp://127.0.0.1:9",
+                     "http://user:pw@127.0.0.1:9", "http://127.0.0.1:9/", "http://127.0.0.1:9/api", "http://127.0.0.1:9?a=b",
+                     "http://127.0.0.1:9#here", "http://127.0.0.1", "http://127.0.0.1:", "http://127.0.0.1:0",
+                     "http://127.0.0.1:99999", "http://127.0.0.1:9 ", "http://127.0.0.1:+9", "HTTP://127.0.0.1:9"):
             cases.append(({**folders, "BMEET_SLACK_API_BASE": base}, "https://slack.com", True))
         for only in ("BMEET_RUNTIME_ROOT", "XDG_CONFIG_HOME"):
             cases.append(({only: folders[only], "BMEET_SLACK_API_BASE": local, "BMEET_SECURITY": "/tmp/x"},

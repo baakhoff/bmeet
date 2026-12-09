@@ -39,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -63,6 +64,8 @@ KEYCHAIN_ACCOUNT = "bot"
 TOKEN_SHAPE = re.compile(r"xoxb-[A-Za-z0-9-]{20,250}")
 MEMBER = re.compile(r"[UW][A-Z0-9]{6,20}")
 CHANNEL = re.compile(r"[CGD][A-Z0-9]{6,20}")
+DIRECT = re.compile(r"D[A-Z0-9]{6,20}")        # (a direct message's own ID)
+STAMP = re.compile(r"[0-9]{1,12}\.[0-9]{1,9}")    # (a message's ts)
 # Slack asks to keep a message's text within 4,000 characters (longer ones may be split by Slack and
 # past 40,000 are cut): https://docs.slack.dev/reference/methods/chat.postMessage#truncating
 PART_CHARS = 3500
@@ -414,10 +417,23 @@ class Message:
     def __init__(self, names: dict[str, str]) -> None:
         self.names = names
         self.found: list[tuple[str, str]] = []   # (name, member) of each mark, by its number
-        order = sorted(names, key=len, reverse=True)
+        self.order = sorted(names, key=len, reverse=True)
         # (a whole word: Anna is not in Annabel nor in Anna-Maria, but is in Anna's)
-        self.pattern = (re.compile(r"(?<![\w-])(?<!\w-)(" + "|".join(map(re.escape, order)) + r")(?!\w)(?!-\w)")
-                        if order else None)
+        self.pattern = (re.compile(r"(?<![\w-])(?<!\w-)(?:" + "|".join(map(re.escape, self.order)) + ")")
+                        if self.order else None)
+
+    @staticmethod
+    def joined(char: str) -> bool:
+        """A character that makes one word of what is on either side of it: a letter or digit, a
+        combining mark (Cafe and a combining acute is another word), a joiner."""
+        return bool(char) and (char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")
+                               or char in "\u200d\u2060")
+
+    def whole(self, text: str, start: int, end: int) -> bool:
+        before, after = text[start - 1:start], text[end:end + 1]
+        if self.joined(before) or self.joined(after):
+            return False
+        return not (after == "-" and self.joined(text[end + 1:end + 2]))
 
     @staticmethod
     def plain(text: str) -> str:
@@ -430,11 +446,17 @@ class Message:
     def mention(self, text: str) -> str:
         if not self.pattern:
             return text
-
-        def mark(m: re.Match) -> str:
-            self.found.append((m[1], self.names[m[1]]))
-            return f"\ue000{len(self.found) - 1}\ue001"
-        return self.pattern.sub(mark, text)
+        out, pos, at = [], 0, 0
+        while m := self.pattern.search(text, at):
+            name = next((n for n in self.order if text.startswith(n, m.start())
+                         and self.whole(text, m.start(), m.start() + len(n))), None)
+            if name is None:                 # (no listed name ends there as a word)
+                at = m.start() + 1
+                continue
+            self.found.append((name, self.names[name]))
+            out += [text[pos:m.start()], f"\ue000{len(self.found) - 1}\ue001"]
+            pos = at = m.start() + len(name)
+        return "".join(out) + text[pos:]
 
     def inline(self, text: str) -> str:
         """Bold, italic, strikethrough and links of one line, in Slack's marks. Inline code and
@@ -508,8 +530,9 @@ class Message:
     def parts(self, lines: list[str], limit: int = PART_CHARS) -> list[str]:
         """Whole lines to a part; a line longer than a part is broken at a space (never inside a
         mention or an entity). A code block that goes on in the next part is closed and opened again,
-        so each part reads on its own. Nothing is left out."""
-        room = limit - 4                              # (for a closing ``` )
+        so each part reads on its own. Nothing is left out, no part is longer than limit as sent
+        (the fences counted in), and none is empty."""
+        room = limit - 8                              # (a line with ``` opened before it and closed after it)
         pieces: list[str] = []
         for line in lines:
             while not self.fits(line, room):
@@ -528,18 +551,28 @@ class Message:
             pieces.append(line)
         parts: list[str] = []
         current: list[str] = []
-        size, fence = 0, False
+        size, fence = -1, False                       # (size: of "\n".join(current), as sent)
+
+        def close() -> None:
+            body = current[:]
+            if fence and body[-1:] == ["```"]:        # (a block opened at the very end: it starts the next part)
+                body.pop()
+            elif fence:
+                body.append("```")
+            if any(x.strip() and x != "```" for x in body):
+                parts.append("\n".join(body).strip("\n"))
         for line in pieces:
             cost = len(self.sent(line)) + 1
-            if current and size + cost > room:
-                parts.append("\n".join(current + (["```"] if fence else [])).strip("\n"))
-                current, size = (["```"] if fence else []), (4 if fence else 0)
+            after = fence != (line == "```")
+            if current and size + cost + (4 if after else 0) > limit:
+                close()
+                current, size = (["```"] if fence else []), (3 if fence else -1)
             current.append(line)
             size += cost
-            if line == "```":
-                fence = not fence
-        parts.append("\n".join(current).strip("\n"))
-        return [p for p in parts if p.strip()]
+            fence = after
+        if current:
+            close()
+        return parts
 
 
 def compose(path: Path, mentions: bool) -> tuple[Message, list[str]]:
@@ -680,7 +713,9 @@ def call_once_more(method: str, token: str, payload: dict) -> dict:
 
 def post(parts: list[str], dest: str, token: str) -> int:
     """The first part as a message, the others as replies under it, in order. Returns how many were
-    sent. A failure after the first part says how many arrived."""
+    sent. A failure after the first part says how many arrived. The replies go to the channel asked
+    for; to a member, to the direct message Slack answered with, and only to one: an answer that does
+    not say where the first part is stops the rest."""
     sent, thread, channel = 0, None, dest
     try:
         for part in parts:
@@ -690,8 +725,16 @@ def post(parts: list[str], dest: str, token: str) -> int:
                 payload["thread_ts"] = thread
             answer = call_once_more("chat.postMessage", token, payload)
             sent += 1
-            if thread is None:     # (to a member the reply goes to the direct message's own ID)
-                thread, channel = str(answer.get("ts") or ""), str(answer.get("channel") or dest)
+            if thread is None and len(parts) > 1:
+                thread = answer.get("ts")
+                if MEMBER.fullmatch(dest):        # (a member's replies go to the direct message, and only to one)
+                    channel = answer.get("channel")
+                    known = isinstance(channel, str) and DIRECT.fullmatch(channel)
+                else:                             # (a channel's to that channel, whatever the answer says)
+                    known = True
+                if not (known and isinstance(thread, str) and STAMP.fullmatch(thread)):
+                    raise Fail(N_("Slack's answer did not say where the first part is, so the other {left} were "
+                                  "not sent"), left=len(parts) - 1)
     except (Refused, Fail) as exc:
         fail = explain(exc, dest) if isinstance(exc, Refused) else exc
         if sent:
@@ -879,22 +922,29 @@ def check(test: bool) -> dict:
         if not result["token"]:
             result["detail"] = say(N_("no Slack token is saved"))
             return result
-        if value:
-            me()
-        result["ready"] = True
-        result["detail"] = say(N_("Ready"))
+        problem = None
+        try:
+            if value:
+                me()
+        except Fail as fail:
+            problem = fail
+        result["ready"] = problem is None             # (the same with --test or without: then Slack may say no)
+        result["detail"] = say(N_("Ready")) if problem is None else (problem.localized() if LOCALIZED
+                                                                     else problem.english())
         if test:
             token = read_token()
             try:
-                who = call("auth.test", token, {})
+                who = call_once_more("auth.test", token, {})
             except Refused as refused:
                 raise explain(refused) from None
             if not who.get("bot_id"):
                 raise Fail(N_("that is not a bot token: copy the app's Bot User OAuth Token, which starts with xoxb-"))
             result["workspace"] = short(who.get("team") or "", 80) or None
-            if not value:
-                result["detail"] = say(N_("The token works in {workspace}. Set slack-me to get a test message"),
-                                       workspace=result["workspace"] or "Slack")
+            if problem is not None or not value:
+                why = problem or Fail(N_("slack-me is empty: set your own member ID in {where}"), where=where())
+                result["detail"] = say(N_("The token works in {workspace}, but no test line was sent: {why}"),
+                                       workspace=result["workspace"] or "Slack",
+                                       why=why.localized() if LOCALIZED else why.english())
             else:
                 post([TEST_LINE], value, token)
                 result["detail"] = say(N_("The connection works: a test message went to {me}"), me=value)

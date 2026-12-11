@@ -7,7 +7,7 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.12.0] - 2026-12-11
 
 ### Added
 - **Choose how BMeet summarises a meeting:** put `detailed` in `~/.config/bmeet/summary-format` for a follow-up by topic with time ranges, tasks and a short version, or choose `custom` and write `summary-format.md` in the same folder. The default is unchanged. Put your name in `name` to use it instead of “You”. Read a saved follow-up without contacting a model with `bmeet-summarize --print FILE.md [--json]` ([#55](https://github.com/baakhoff/bmeet/pull/55)).
@@ -201,7 +201,8 @@ curl -fsSL https://raw.githubusercontent.com/baakhoff/bmeet/main/install.sh | ba
   - bmeet-ctl's commands to BMeet.app.
 - **The app's tests on a Mac:** they run there too (`BMEET_PLATFORM=linux` runs the Linux window with its fake voxtype), and keep their files out of your own Trash.
 
-[Unreleased]: https://github.com/baakhoff/bmeet/compare/macos-v0.11.0...main
+[Unreleased]: https://github.com/baakhoff/bmeet/compare/macos-v0.12.0...main
+[0.12.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.12.0
 [0.11.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.11.0
 [0.10.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.10.0
 [0.9.1]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.9.1

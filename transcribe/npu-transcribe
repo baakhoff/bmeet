@@ -3598,14 +3598,13 @@ class MicSource:
 
     def close(self) -> np.ndarray:
         """Stop recording; returns the audio that was still on its way: in the pipe and in the
-        recorder's own memory. A recorder gets as long as it makes progress: only silence is
-        bounded. One that sends nothing and does not exit for STOP_STALL s is killed and what it
-        had sent is kept (a slow exit comes after its last byte; a recorder that is stuck has had
-        its pipe emptied by us, and its own memory is emptied while it runs). One that is still
-        sending after that has not stopped, it records on: it is killed and the dictation fails,
-        as nothing tells where the stop was. "After that": STOP_LIMIT s plus the time the audio
-        it still owes us would take to record (what it should have sent by now, at real time,
-        less what it has sent): a hand-over is not expected to be slower than the recording was."""
+        recorder's own memory. One that sends nothing and does not exit for STOP_STALL s is
+        killed and what it had sent is kept. A recorder that still sends bytes past its hand-over
+        limit is killed and the dictation fails, as nothing tells where the stop was. The limit is
+        STOP_LIMIT s plus the time the audio it still owes us would take to record (what it should
+        have sent by now, at real time, less what it has sent). If it sends nothing past the limit,
+        give it the usual STOP_STALL s from its last byte to close the pipe: it may already have
+        handed over everything."""
         chunks: list[bytes] = []
         last = time.monotonic()
         owed = max(0.0, (last - self.opened) * 2 * SAMPLE_RATE - self.received) / (2 * SAMPLE_RATE)
@@ -3613,11 +3612,7 @@ class MicSource:
         try:
             self.proc.terminate()
             while not closed:
-                now = time.monotonic()
-                if now >= end:
-                    raise DictationFailure("recorder-timeout",
-                                           "the microphone recorder did not stop; the dictation was discarded")
-                left = min(last + self.STOP_STALL, end) - now
+                left = last + self.STOP_STALL - time.monotonic()
                 if left <= 0:
                     log(f"WARNING: the microphone recorder sent nothing for {self.STOP_STALL:g} s after the stop "
                         "and was killed; what it had sent is kept")
@@ -3631,9 +3626,12 @@ class MicSource:
                 if not data:
                     closed = True
                     break
+                last = time.monotonic()
+                if last >= end:
+                    raise DictationFailure("recorder-timeout",
+                                           "the microphone recorder did not stop; the dictation was discarded")
                 chunks.append(data)
                 self.received += len(data)
-                last = time.monotonic()
             if closed:   # (all it has to say is here; it is exiting)
                 try:
                     self.proc.wait(self.STOP_STALL)

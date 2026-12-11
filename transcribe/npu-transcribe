@@ -89,6 +89,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -2543,6 +2544,27 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
+# Seven windows can outvote the opening without making more than 14 detection requests.
+MEETING_LANGUAGE_SAMPLES = 7
+
+
+def meeting_language_samples(audio: np.ndarray) -> list[np.ndarray]:
+    """Blocks with sound nearest to evenly spaced points on the audible track."""
+    audible = [(at, block) for at, block in array_blocks(audio) if peak_dbfs(block) >= SILENCE_DBFS]
+    if len(audible) <= MEETING_LANGUAGE_SAMPLES:
+        return [block for _, block in audible]
+    first, last = audible[0][0], audible[-1][0]
+    picked, start = [], 0
+    for i in range(MEETING_LANGUAGE_SAMPLES):
+        target = first + (last - first) * i / (MEETING_LANGUAGE_SAMPLES - 1)
+        # Leave enough distinct blocks for the remaining points, even across a long pause.
+        stop = len(audible) - (MEETING_LANGUAGE_SAMPLES - i - 1)
+        index = min(range(start, stop), key=lambda j: abs(audible[j][0] - target))
+        picked.append(audible[index][1])
+        start = index + 1
+    return picked
+
+
 class Engines:
     """The models, each loaded when first needed (on the NPU; the CPU only without one):
     Whisper (language detection, every language but Russian, translation), GigaAM
@@ -2634,6 +2656,54 @@ class Engines:
             blocks.close()
         return first or "?"
 
+    def detect_meeting(self, audio: np.ndarray) -> str:
+        """Mac speaker pass: choose once from speech across the recorded track."""
+        blocks = meeting_language_samples(audio)
+        yours = user_language_list()
+        guesses: list[str | None] = []
+        probabilities: list[dict[str, float]] = []
+        answered = 0
+        for block in blocks:
+            whisper = self.whisper()
+            guess = whisper.detect(block)
+            guesses.append(guess)
+            answer = whisper.detect_among(block, yours) if len(yours) > 1 else None
+            scores = (answer or {}).get("probabilities")
+            if scores:
+                probabilities.append(scores)
+            if guess or scores:
+                answered += 1
+
+        votes = Counter(guess for guess in guesses if guess)
+        most = max(votes, key=votes.__getitem__, default="?")
+        first = (guesses[0] or "?") if guesses else "?"
+        totals = {code: math.fsum(p.get(code, 0.0) for p in probabilities) for code in yours}
+        if not answered:
+            language, reason = "?", "no answer"
+        elif len(blocks) == 1:
+            language, reason = first, "only one block with sound"
+        elif most not in yours and votes[most] * 2 > answered:
+            language, reason = most, "majority outside your languages"
+        elif len(yours) > 1:
+            if probabilities:
+                language, reason = max(yours, key=totals.__getitem__), "probabilities among your languages"
+            elif (among_yours := [code for code in votes if code in yours]):
+                language, reason = max(among_yours, key=votes.__getitem__), "free guesses among your languages"
+            else:
+                language, reason = yours[0], "first of your languages, no usable answer"
+        elif yours:
+            language, reason = yours[0], "your only language"
+        else:
+            language, reason = most, "most free guesses"
+
+        free = ", ".join(f"{code} {count / votes.total():.0%}" for code, count in votes.items())
+        among = ", ".join(f"{code} {total / len(probabilities):.0%}" for code, total in totals.items()) \
+            if probabilities else ""
+        log(f"meeting language: {language} ({reason}; {answered}/{len(blocks)} samples answered; "
+            f"free guesses: {free or 'none'}" + (f"; among yours: {among}" if among else "")
+            + (f"; first sample: {first}" if first != language else "") + ")")
+        return language
+
     def choose(self, language: str, blocks) -> tuple[Whisper | GigaAM, str]:
         """(the model for this recording, its language): GigaAM for Russian unless told
         otherwise (--engine) or translating. With --language auto the language is detected
@@ -2694,6 +2764,26 @@ def user_languages() -> set[str]:
     return set(user_language_list())
 
 
+def meeting_language(model_dir: Path) -> str:
+    """Read the meeting-only override. A bad setting must not stop a meeting pass."""
+    path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "bmeet/meeting-language"
+    try:
+        language = path.read_text(encoding="utf-8-sig").split()[0].lower() if path.is_file() else "auto"
+    except (OSError, UnicodeDecodeError, IndexError):
+        return "auto"
+    if language != "auto":
+        try:
+            known = model_languages(model_dir)
+        except Exception:
+            log("WARNING: meeting-language: cannot read the model's languages; using auto")
+            return "auto"
+        if language in (known or ()):
+            log(f"language: {language} (meeting-language setting; no detection)")
+            return language
+        log(f"WARNING: meeting-language {language[:40]!r} is not known to the Whisper model; using auto")
+    return "auto"
+
+
 def engine_label(engine: Whisper | GigaAM) -> str:
     return "gigaam-v3-ctc" if isinstance(engine, GigaAM) else engine.model_dir.name
 
@@ -2747,8 +2837,12 @@ def transcribe_meeting(args: argparse.Namespace, engines: Engines, gen_kwargs: d
         remembered = load_voices(voices_dir) if voices_dir else {}
         # One language per meeting, detected on the other side (your track may hold little
         # speech of your own; detected there it went wrong, and Whisper then translated).
-        engine, language = engines.choose(args.language, array_blocks(
-            remote if audible["system audio"] else mic))
+        if MAC and args.language == "auto" and args.engine != "gigaam":
+            language = engines.detect_meeting(remote if audible["system audio"] else mic)
+            engine, language = engines.for_language(language)
+        else:
+            engine, language = engines.choose(args.language, array_blocks(
+                remote if audible["system audio"] else mic))
         if not isinstance(engine, GigaAM) and language not in ("auto", "?"):
             gen_kwargs = dict(gen_kwargs, language=f"<|{language}|>")
         heard = {}
@@ -3598,14 +3692,13 @@ class MicSource:
 
     def close(self) -> np.ndarray:
         """Stop recording; returns the audio that was still on its way: in the pipe and in the
-        recorder's own memory. A recorder gets as long as it makes progress: only silence is
-        bounded. One that sends nothing and does not exit for STOP_STALL s is killed and what it
-        had sent is kept (a slow exit comes after its last byte; a recorder that is stuck has had
-        its pipe emptied by us, and its own memory is emptied while it runs). One that is still
-        sending after that has not stopped, it records on: it is killed and the dictation fails,
-        as nothing tells where the stop was. "After that": STOP_LIMIT s plus the time the audio
-        it still owes us would take to record (what it should have sent by now, at real time,
-        less what it has sent): a hand-over is not expected to be slower than the recording was."""
+        recorder's own memory. One that sends nothing and does not exit for STOP_STALL s is
+        killed and what it had sent is kept. A recorder that still sends bytes past its hand-over
+        limit is killed and the dictation fails, as nothing tells where the stop was. The limit is
+        STOP_LIMIT s plus the time the audio it still owes us would take to record (what it should
+        have sent by now, at real time, less what it has sent). If it sends nothing past the limit,
+        give it the usual STOP_STALL s from its last byte to close the pipe: it may already have
+        handed over everything."""
         chunks: list[bytes] = []
         last = time.monotonic()
         owed = max(0.0, (last - self.opened) * 2 * SAMPLE_RATE - self.received) / (2 * SAMPLE_RATE)
@@ -3613,11 +3706,7 @@ class MicSource:
         try:
             self.proc.terminate()
             while not closed:
-                now = time.monotonic()
-                if now >= end:
-                    raise DictationFailure("recorder-timeout",
-                                           "the microphone recorder did not stop; the dictation was discarded")
-                left = min(last + self.STOP_STALL, end) - now
+                left = last + self.STOP_STALL - time.monotonic()
                 if left <= 0:
                     log(f"WARNING: the microphone recorder sent nothing for {self.STOP_STALL:g} s after the stop "
                         "and was killed; what it had sent is kept")
@@ -3631,9 +3720,12 @@ class MicSource:
                 if not data:
                     closed = True
                     break
+                last = time.monotonic()
+                if last >= end:
+                    raise DictationFailure("recorder-timeout",
+                                           "the microphone recorder did not stop; the dictation was discarded")
                 chunks.append(data)
                 self.received += len(data)
-                last = time.monotonic()
             if closed:   # (all it has to say is here; it is exiting)
                 try:
                     self.proc.wait(self.STOP_STALL)
@@ -4045,6 +4137,8 @@ def main(argv: list[str]) -> int:
             raise SystemExit(f"{PROG}: unknown language {args.language!r}; "
                              f"choose from: {' '.join(sorted(known))}")
         gen_kwargs["language"] = f"<|{args.language}|>"
+    elif args.meeting or args.live:
+        args.language = meeting_language(model_dir)
     if args.out:
         try:
             args.out.expanduser().mkdir(parents=True, exist_ok=True)

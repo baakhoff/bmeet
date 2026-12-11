@@ -36,7 +36,7 @@ main() {
 
     # Each platform is released on its own (docs/releasing.md); release/release bump sets these.
     local VERSION=0.10.0
-    local MACOS_VERSION=0.11.0
+    local MACOS_VERSION=0.12.0
     local REPO=baakhoff/bmeet
     local data="${XDG_DATA_HOME:-$HOME/.local/share}"
     local ROOT="$data/bmeet"

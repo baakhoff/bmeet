@@ -2210,7 +2210,7 @@ class E_LanguageTests(unittest.TestCase):
         Finder: those versions have lines of their own). A text made at run time (an f-string)
         would have none: tr() takes literals, or values marked with N_()."""
         ru, needed, problems = vn.texts.RU, {}, []
-        for path in (APP_PATH, MEETING_RUNNER, SUMMARIZE, SLACK):
+        for path in (APP_PATH, MEETING_RUNNER, SUMMARIZE, REPO / "bmeet/notes/bmeet-notes", SLACK):
             for line, name, first, second in tr_calls(path):
                 text = literal(first)
                 if isinstance(first, ast.Call) and getattr(first.func, "id", "") == "mac_words":

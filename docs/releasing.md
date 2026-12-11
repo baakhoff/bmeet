@@ -1,7 +1,9 @@
 # Releasing BMeet
 
 Each platform is released on its own. A Linux fix doesn't need a Mac release, and a Mac
-release doesn't touch the Linux one. Every platform has its own:
+release doesn't touch the Linux one. While Linux is not supported for now, no Linux release
+is made, and `CHANGELOG.md` goes on collecting the changes to the shared code. Every platform
+has its own:
 
 | | Linux | macOS |
 |---|---|---|

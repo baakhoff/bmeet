@@ -1,8 +1,8 @@
 # BMeet
 
-Voice typing, meeting transcripts and file transcription for **KDE Plasma 6** and for
-**Macs with Apple silicon**. Whisper runs locally on the **Intel NPU** of Core Ultra laptops,
-or on the **Neural Engine** of an M1 or later. It's fast, it stays on your machine unless you turn on
+Voice typing, meeting transcripts and file transcription for **Macs with Apple silicon** and
+for **KDE Plasma 6**. Whisper runs locally on the **Neural Engine** of an M1 or later, or on
+the **Intel NPU** of Core Ultra laptops. It's fast, it stays on your machine unless you turn on
 [meeting summaries](docs/summaries.md), and the
 CPU and GPU are left alone. On a Mac it is a menu bar app with ⌃⌥ shortcuts and a Settings
 window, in English or Russian: see [docs/macos.md](docs/macos.md).
@@ -11,6 +11,12 @@ window, in English or Russian: see [docs/macos.md](docs/macos.md).
 [![Linux release](https://img.shields.io/github/v/release/baakhoff/bmeet?filter=v*&label=linux)](https://github.com/baakhoff/bmeet/releases/latest)
 [![macOS release](https://img.shields.io/github/v/release/baakhoff/bmeet?filter=macos-v*&label=macOS)](https://github.com/baakhoff/bmeet/releases?q=macos-v&expanded=true)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+> **Linux is not supported for now.** BMeet for Linux (KDE Plasma 6, Intel NPU) is not being
+> developed or tested at the moment, and no new Linux release is planned until that changes:
+> the work goes into BMeet for macOS. The code stays here and the latest Linux release still
+> installs as described below, but new features may be Mac-only and problems on Linux are not
+> being fixed for now.
 
 ![BMeet app](docs/screenshot.png)
 
@@ -29,7 +35,7 @@ window, in English or Russian: see [docs/macos.md](docs/macos.md).
   - **Title:** *Rename…* in the app (or F2) changes a meeting's title, "Meeting 2026-11-30 14:37" until you do. The transcript's first line changes with it and nothing else in the file does; the files keep their date-time names. Not while the meeting records or is being saved, its speakers are being told apart, or the app is making its summary ([docs/voxtype.md](docs/voxtype.md#meeting-mode)).
   - **Names:** *Name speakers…* in the app turns *Person 1* into *Viktor*. If you let it remember voices, later meetings call Viktor by name on their own.
   - **Muted means muted:** with the small Chrome extension loaded, what you say while muted in Google Meet or a Slack huddle is left out of the transcript (see [Chrome extension](#chrome-extension)).
-- **Meeting summaries, off until you turn them on:** once a transcript is final, BMeet can add a summary above it (overview, decisions, action items, open questions, in the meeting's language), made by the AI you already pay for: your Claude subscription (through the Claude Code you installed), your ChatGPT subscription (through Codex) or an Anthropic or OpenAI API key. On a Mac, Settings → Summaries sets it up; the window's *Summarise* does one on request. It is the one feature that sends something off your computer: the transcript's text, and only then ([docs/summaries.md](docs/summaries.md), [Privacy](#privacy)).
+- **Meeting summaries, off until you turn them on:** once a transcript is final, BMeet can add a summary above it (overview, decisions, action items, open questions, in the meeting's language), made by the AI you already pay for: your Claude subscription (through the Claude Code you installed), your ChatGPT subscription (through Codex) or an Anthropic or OpenAI API key. On a Mac, Settings → Summaries sets it up; the window's *Summarise* does one on request. Choose a detailed follow-up by topic with a task register and a short version, or write your own format. This sends text off your computer only when summaries are on ([docs/summaries.md](docs/summaries.md), [Privacy](#privacy)).
 - **In-person meetings:** press **Meta+Alt+Shift+M** (or *In person* in the app or widget) for a meeting in the room. Only your microphone is recorded, and the voices on it are told apart: **You**, **Person 1**, **Person 2**, … BMeet knows your voice from your online meetings, and remembered people get their names.
 - **File transcription:**
   - Run `npu-transcribe talk.mp4`, or right-click a file in Dolphin → *Transcribe (NPU)*. You get `.srt` subtitles and a readable `.md` transcript.
@@ -58,10 +64,11 @@ BMeet adds:
 ## Requirements
 
 **Mac:** Apple silicon (M1 or later), macOS 14.2 or later, the Command Line Tools
-(`xcode-select --install`) and [Homebrew](https://brew.sh); about 5 GB of disk. Everything
-below about Linux has its Mac counterpart in [docs/macos.md](docs/macos.md).
+(`xcode-select --install`) and [Homebrew](https://brew.sh); about 5 GB of disk. The rest of
+this page describes BMeet for Linux, which is not supported for now; the Mac guide is
+[docs/macos.md](docs/macos.md).
 
-**Linux:**
+**Linux** (not supported for now):
 
 - **CPU:** an Intel Core Ultra with an NPU (`/dev/accel/accel0`).
   - Tested on Lunar Lake (Core Ultra 7 258V).
@@ -71,6 +78,8 @@ below about Linux has its Mac counterpart in [docs/macos.md](docs/macos.md).
 - **Disk and network:** about 7 GB of free disk space, and internet access for the first install (~2.2 GB of downloads).
 
 ## Install
+
+BMeet for Linux is not supported for now (see the notice above).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/baakhoff/bmeet/main/install.sh | bash

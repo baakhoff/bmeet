@@ -11,6 +11,7 @@ All notable changes to BMeet for Linux are documented here: its releases are the
 
 ### Added
 - **Choose how BMeet summarises a meeting:** put `detailed` in `~/.config/bmeet/summary-format` for a follow-up by topic with time ranges, tasks and a short version, or choose `custom` and write `summary-format.md` in the same folder. The default is unchanged. Put your name in `name` to use it instead of “You”. Read a saved follow-up without contacting a model with `bmeet-summarize --print FILE.md [--json]` ([#55](https://github.com/baakhoff/bmeet/pull/55)).
+- **Save meeting follow-ups to your notes:** put an existing folder (an Obsidian vault or any Markdown folder) in `~/.config/bmeet/notes-folder`. BMeet saves a note after each summary and collects checkbox tasks in `Meeting tasks.md` without changing the tasks you already have. See [how to set it up](docs/notes.md) ([#56](https://github.com/baakhoff/bmeet/pull/56)).
 
 ### Changed
 - **BMeet for Linux is not supported for now:** the README says so at the top, and the two Linux pages about dictation begin with it. BMeet for Linux (KDE Plasma 6, Intel NPU) is not being developed or tested at the moment, and no new Linux release is planned until that changes; the work goes into BMeet for macOS. The code stays in the repository and the latest Linux release still installs as before, but new features may be Mac-only and problems on Linux are not being fixed for now ([#58](https://github.com/baakhoff/bmeet/pull/58)).

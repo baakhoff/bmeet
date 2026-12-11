@@ -7,6 +7,11 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Save meeting follow-ups to your notes:** put an existing folder (an Obsidian vault or any Markdown folder) in `~/.config/bmeet/notes-folder`. BMeet saves a note after each summary and collects checkbox tasks in `Meeting tasks.md` without changing the tasks you already have. See [how to set it up](https://github.com/baakhoff/bmeet/blob/main/docs/notes.md) ([#56](https://github.com/baakhoff/bmeet/pull/56)).
+
 ## [0.12.0] - 2026-12-11
 
 ### Added

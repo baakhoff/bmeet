@@ -1,0 +1,1052 @@
+#!/usr/bin/env python3
+"""bmeet-slack - send a meeting's follow-up to Slack, where the user says, with their own Slack app.
+
+  bmeet-slack FILE.md --to DEST [--no-mentions]
+        Send the follow-up of that meeting to DEST: a channel ID (C…, G…), a member ID (U…, W…:
+        a direct message from the app) or a channel's Slack link. Prints where it went, exit 0;
+        otherwise exit 1 with one plain line on stderr that says why.
+  bmeet-slack --preview FILE.md [--no-mentions]
+        Print the message as it would be sent, each mention as @Name. No network, no token.
+  bmeet-slack --auto FILE.md
+        What bmeet-summarize starts after it wrote a summary. Does nothing (exit 0) unless the
+        settings slack and slack-auto are "on" and slack-me is set; then sends the follow-up to
+        slack-me, once per meeting. A failure is one notification with the reason.
+  bmeet-slack --check [--test] [--json] [--localized]
+        Is sending ready? No network unless --test, which asks Slack who the token is and sends
+        one line to slack-me when that is a member ID: not ready if Slack refuses either.
+  bmeet-slack --set-token        the bot token from stdin (never from the command line)
+  bmeet-slack --remove-token
+
+What is sent: the meeting's title and date, then the short version of its summary when it has
+one, else the whole summary, as `bmeet-summarize --print --json` reads them. The transcript is
+never sent. Nothing in the text can notify anyone or hide where a link goes: Slack's control
+characters are escaped and @channel, @here and @everyone are broken up. Anything in it shaped like
+a Slack token goes as (token). A name listed in slack-people becomes a mention of that member;
+nothing else does. docs/slack.md.
+
+The check --json answer:
+  {"ready": bool, "token": bool, "workspace": str|null, "me": str|null, "detail": str}
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import http.client
+import json
+import os
+import re
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlparse
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]                       # the BMeet program files (a checkout or the install)
+sys.path.insert(0, str(ROOT / "bmeet/app"))
+from bmeettext import N_, tr  # noqa: E402  (the texts in the interface language: the BMeet window's table)
+
+# (texts written as N_("...") where a reason is raised are translated where they are shown, by a
+# name the strings test does not read as a text of its own)
+translate = tr
+
+MAC = sys.platform == "darwin" and os.environ.get("BMEET_PLATFORM") != "linux"   # (tests: Linux on a Mac)
+PROG = "bmeet-slack"
+SUMMARIZE = ROOT / "bmeet/summarize/bmeet-summarize"
+API = "https://slack.com"
+KEYCHAIN_SERVICE = "com.bmeet.bmeet.slack"
+KEYCHAIN_ACCOUNT = "bot"
+# A bot token: xoxb- and what Slack makes tokens of. The shape also keeps `security -i` safe.
+TOKEN_SHAPE = re.compile(r"xoxb-[A-Za-z0-9-]{20,250}")
+MEMBER = re.compile(r"[UW][A-Z0-9]{6,20}")
+CHANNEL = re.compile(r"[CGD][A-Z0-9]{6,20}")
+DIRECT = re.compile(r"D[A-Z0-9]{6,20}")        # (a direct message's own ID)
+# A channel's link, in its two forms only: https://HOST/archives/ID and
+# https://app.slack.com/client/TEAM/ID, each with at most one slash after the ID. HOST is slack.com
+# or ASCII labels before .slack.com (capitals or not); no user, port, query, fragment or space.
+_HOST = r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*(?i:slack\.com)"
+_CLIENT = r"(?i:app\.slack\.com)/client/T[A-Z0-9]{6,20}"
+CHANNEL_LINK = re.compile(rf"https://(?:{_HOST}/archives|{_CLIENT})/({CHANNEL.pattern})/?")
+# (the same with more after the ID: a message's or a thread's link)
+MESSAGE_LINK = re.compile(rf"https://(?:{_HOST}/archives|{_CLIENT})/(?:{CHANNEL.pattern})[/?#].*", re.S)
+STAMP = re.compile(r"[0-9]{1,12}\.[0-9]{1,9}")    # (a message's ts)
+# Slack asks to keep a message's text within 4,000 characters (longer ones may be split by Slack and
+# past 40,000 are cut): https://docs.slack.dev/reference/methods/chat.postMessage#truncating
+PART_CHARS = 3500
+API_TIMEOUT = 30.0
+MAX_WAIT = 30                # seconds BMeet waits, once, when Slack asks it to slow down
+SHORT_MARKER = "<!-- bmeet:short -->"
+TEST_LINE = "BMeet can send meeting follow-ups here."
+
+
+# --------------------------------------------------------------------------- reasons
+
+class Fail(Exception):
+    """Why nothing (or not all) was sent: a text written as N_("...") with its {fields}. english()
+    is for the command line (which stays English), localized() for notifications and Settings."""
+
+    def __init__(self, text: str, **fields) -> None:
+        super().__init__(text)
+        self.text, self.fields = text, fields
+
+    def english(self) -> str:
+        fields = {k: v.english() if isinstance(v, Fail) else v for k, v in self.fields.items()}
+        return clean(self.text.format(**fields) if fields else self.text)
+
+    def localized(self) -> str:
+        # (a field that is itself a text with a Russian line, like where(), is translated too)
+        return clean(translate(self.text, **{k: v.localized() if isinstance(v, Fail) else
+                                             translate(v) if isinstance(v, str) else v
+                                             for k, v in self.fields.items()}))
+
+
+LOCALIZED = False
+
+
+def where() -> str:
+    """Where a person sets this up."""
+    return N_("Settings → Sharing") if MAC else N_("the settings files (docs/slack.md)")
+
+
+def say(text: str, **fields) -> str:
+    """A detail line: English, or in the interface language when --localized."""
+    if LOCALIZED:
+        return clean(translate(text, **{k: translate(v) if isinstance(v, str) else v for k, v in fields.items()}))
+    return clean(text.format(**fields) if fields else text)
+
+
+SECRET = re.compile(r"\b(?:xoxe\.)?(?:xox[a-z]|xapp|xwfp)-[A-Za-z0-9\-]{6,}|\b[A-Za-z0-9_\-]{40,}\b")
+# (in a meeting's own text: Slack's token shapes only, wherever they stand)
+TOKEN_LIKE = re.compile(r"(?:xoxe\.)?(?:xox[a-z]|xapp|xwfp)-[A-Za-z0-9\-]{6,}")
+CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+SAVED: list[str] = []        # (the token, once read or given: its exact text is taken out of anything said)
+
+
+def clean(text: object) -> str:
+    """The one way out for every text this tool prints, notifies or writes down: the token (the
+    exact one when it was read, and anything shaped like a token) taken out, all of it on one line.
+    Whatever is shortened is shortened after this (short()), never before."""
+    text = str(text)
+    for secret in SAVED:
+        text = text.replace(secret, "(token)")
+    return " ".join(CONTROL.sub(" ", SECRET.sub("(token)", text)).split())
+
+
+def short(text: object, limit: int) -> str:
+    return clean(text)[:limit]
+
+
+# --------------------------------------------------------------------------- settings, environment
+
+def testing() -> bool:
+    """A test's own folders, as the check modes of BMeet.app require. Only then do the test-only
+    switches for the Slack address and the Keychain work."""
+    return bool(os.environ.get("BMEET_RUNTIME_ROOT")) and bool(os.environ.get("XDG_CONFIG_HOME"))
+
+
+def config_dir() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "bmeet"
+
+
+def data_dir() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "bmeet"
+
+
+class NotRegularFile(OSError):
+    pass
+
+
+def open_setting(name: str):
+    def regular_only(path, flags):
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise NotRegularFile
+        # A replacement FIFO must not hang the reader between stat and open either.
+        fd = os.open(path, flags | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise NotRegularFile
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    return open(config_dir() / name, encoding="utf-8", opener=regular_only)
+
+
+def setting(name: str, default: str = "") -> str:
+    try:
+        with open_setting(name) as f:
+            return f.read().splitlines()[0].strip() or default
+    except (OSError, IndexError, UnicodeDecodeError):
+        return default
+
+
+def slack_on() -> bool:
+    return setting("slack", "off").lower() == "on"
+
+
+def api_base() -> str:
+    """Slack's address. A test may point it at a server of its own at 127.0.0.1, so this switch can
+    never send a token anywhere else, whatever is in the environment."""
+    override = os.environ.get("BMEET_SLACK_API_BASE", "")
+    if override and testing():
+        local = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})", override)
+        if local and 0 < int(local[1]) < 65536:
+            return override
+    return API
+
+
+def people() -> tuple[dict[str, str], list[str]]:
+    """slack-people: {name: member ID} and what was skipped, for --check. One `Name = MEMBERID` per
+    line, `#` starts a comment. A name given two different members is nobody's: a mention must
+    never reach the wrong person."""
+    try:
+        with open_setting("slack-people") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return {}, []
+    except (OSError, UnicodeDecodeError):
+        return {}, [say(N_("slack-people cannot be read: nobody is mentioned"))]
+    names: dict[str, str] = {}
+    twice: set[str] = set()
+    bad: list[str] = []
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        m = re.fullmatch(r"([^=]*?)\s*=\s*(\S+)", line)
+        if not m or not m[1] or not MEMBER.fullmatch(m[2]):
+            bad.append(str(n))
+            continue
+        if names.get(m[1], m[2]) != m[2]:
+            twice.add(m[1])
+        names[m[1]] = m[2]
+    problems = []
+    if bad:
+        problems.append(say(N_("slack-people: skipped, not Name = MEMBERID: line {lines}"), lines=", ".join(bad)))
+    for name in sorted(twice):
+        del names[name]
+        problems.append(say(N_("slack-people: {name} is listed for two members and is not mentioned"), name=name))
+    return names, problems
+
+
+# --------------------------------------------------------------------------- the token
+
+def security_program() -> str:
+    return (os.environ.get("BMEET_SECURITY") if testing() and os.environ.get("BMEET_SECURITY")
+            else "/usr/bin/security")
+
+
+def key_file() -> Path:
+    return data_dir() / "keys/slack"
+
+
+def _security(args: list[str], stdin: str = "") -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run([security_program(), *args], input=stdin, capture_output=True, text=True,
+                              timeout=20, env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Fail(N_("the Keychain did not answer ({why})"), why=short(type(exc).__name__, 80)) from None
+
+
+def have_token() -> bool:
+    """Is a token saved? On a Mac the Keychain says so without giving the token out (no dialog)."""
+    if MAC:
+        return _security(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT]).returncode == 0
+    return os.path.lexists(key_file())      # (whether it is any good is said when it is read)
+
+
+def keychain_token() -> str:
+    # (an item that `security` made is readable by `security` without a dialog; in a run
+    # nobody sits at, a dialog would only hang, hence the short timeout)
+    p = _security(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"])
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def damaged() -> Fail:
+    return Fail(N_("the saved Slack token is damaged: save it again in {where}"), where=where())
+
+
+KEY_BYTES = 300          # (a token is at most 255 characters: a longer key file is not one)
+
+
+def file_token() -> str:
+    """The key file's token: a regular file of this user's that nobody else may read. "" when
+    there is none; a file there that is blank or longer than a token can be is damaged."""
+    path = key_file()
+    try:
+        st = path.lstat()
+    except OSError:
+        return ""
+    if not stat.S_ISREG(st.st_mode):
+        raise damaged()
+    if st.st_mode & 0o077 or st.st_uid != os.getuid():
+        raise Fail(N_("the token file {path} is readable by others: run chmod 600 on it"), path=str(path))
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid():
+            raise damaged()
+        raw = f.read(KEY_BYTES + 1)
+    if len(raw) > KEY_BYTES:
+        raise damaged()
+    try:
+        token = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise damaged() from None
+    if not token:
+        raise damaged()
+    return token
+
+
+def read_token() -> str:
+    """The saved token, with the same shape check as --set-token before any use: a damaged one is
+    never sent anywhere."""
+    token = keychain_token() if MAC else file_token()
+    if not token:
+        raise Fail(N_("no Slack token is saved: add one in {where}"), where=where())
+    SAVED.append(token)
+    if not TOKEN_SHAPE.fullmatch(token):
+        raise damaged()
+    return token
+
+
+def store_token(token: str) -> None:
+    token = token.strip()
+    if token:
+        SAVED.append(token)
+    if token.startswith("xoxp-"):
+        raise Fail(N_("that is a personal token (xoxp-): BMeet would write as you. Copy the app's Bot User OAuth "
+                      "Token, which starts with xoxb-"))
+    if token.startswith("xoxe."):
+        # (Slack's page: token rotation, once on, cannot be turned off again)
+        raise Fail(N_("that is a rotating token, which BMeet does not support: make a new Slack app without "
+                      "token rotation (docs/slack.md)"))
+    if re.match(r"(?:xox[a-z]|xapp|xwfp)-", token) and not token.startswith("xoxb-"):
+        raise Fail(N_("that is not a bot token: copy the app's Bot User OAuth Token, which starts with xoxb-"))
+    if not TOKEN_SHAPE.fullmatch(token):
+        raise Fail(N_("that does not look like a Slack bot token"))
+    if MAC:
+        # `security -i` reads its commands on stdin, so the token is never in a command line (every
+        # process can read those). The item `security` makes lists `security` as the program that
+        # may read it without asking, which is how this tool reads it later, and no other program.
+        _security(["-i"], f"add-generic-password -U -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -w {token}\n")
+        if keychain_token() != token:      # (an older token still there is not this one)
+            raise Fail(N_("the token could not be saved in the Keychain"))
+        return
+    path = key_file()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    fd, tmp = tempfile.mkstemp(prefix=".key.", dir=path.parent)   # (0600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(token + "\n")
+    os.replace(tmp, path)
+
+
+def remove_token() -> None:
+    if MAC:
+        _security(["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT])
+        if have_token():
+            raise Fail(N_("the token could not be removed from the Keychain"))
+    else:
+        key_file().unlink(missing_ok=True)
+
+
+# --------------------------------------------------------------------------- destinations
+
+def destination(text: str) -> str:
+    """A channel or member ID, or a channel's Slack link with the ID read from it. Nothing else:
+    a channel's name can change and point somewhere else, an ID cannot."""
+    text = text.strip()
+    if MEMBER.fullmatch(text) or CHANNEL.fullmatch(text):
+        return text
+    if link := CHANNEL_LINK.fullmatch(text):
+        return link[1]
+    if MESSAGE_LINK.fullmatch(text):
+        # (a message's or a thread's link: the channel's own link was meant, or a reply)
+        raise Fail(N_("{dest} is a link to a message, not to a channel: copy the channel's link "
+                      "(docs/slack.md)"), dest=short(text, 120))
+    raise Fail(N_("{dest} is not a Slack channel or member ID, nor a channel's link: copy it from Slack "
+                  "(docs/slack.md)"), dest=short(text, 80))
+
+
+# --------------------------------------------------------------------------- the message
+
+def follow_up(path: Path) -> dict:
+    """The meeting's follow-up, as bmeet-summarize reads it (the one reader of that file)."""
+    try:
+        p = subprocess.run([sys.executable, "-I", str(SUMMARIZE), "--print", str(path), "--json"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Fail(N_("could not start {program}: {why}"), program="bmeet-summarize",
+                   why=short(type(exc).__name__, 80)) from None
+    if p.returncode != 0:
+        why = next((ln.strip() for ln in p.stderr.splitlines() if ln.strip()), "")
+        why = why.removeprefix("bmeet-summarize:").strip()
+        if why == "the file has no summary":
+            raise Fail(N_("the file has no summary"))
+        raise Fail(N_("{program} failed: {why}"), program="bmeet-summarize", why=short(why, 200) or "no message")
+    try:
+        answer = json.loads(p.stdout)
+    except ValueError:
+        raise Fail(N_("{program} failed: {why}"), program="bmeet-summarize", why="no JSON") from None
+    return answer
+
+
+def body_text(answer: dict) -> str:
+    """The short version when the summary has one, else the whole summary."""
+    if answer.get("short"):
+        return answer["short"]
+    return "\n".join(ln for ln in answer.get("summary", "").splitlines() if ln != SHORT_MARKER)
+
+
+MENTION = re.compile("\ue000(\\d+)\ue001")          # (a mention in the text: its number in Message.found)
+KEPT = re.compile("\ue003(\\d+)\ue004")             # (inline code or an address, set aside)
+PRIVATE = re.compile("[\ue000-\ue004]")
+LOUD = re.compile(r"@(?=(?:channel|here|everyone)\b)", re.I)
+CODE_SPAN = re.compile(r"`[^`\n]+`")
+LINK = re.compile(r"!?\[([^\]\n]*)\]\(([^)\s]+)(?:\s+\"[^\"\n]*\")?\)")
+ADDRESS = re.compile(r"\b(?:https?|mailto):[^\s<>()\[\]]+")
+
+
+class Message:
+    """The follow-up as Slack's mrkdwn, in parts of at most PART_CHARS characters. A mention stands
+    in the text as a private mark until it becomes <@ID> to send, or @Name to preview."""
+
+    def __init__(self, names: dict[str, str]) -> None:
+        self.names = names
+        self.found: list[tuple[str, str]] = []   # (name, member) of each mark, by its number
+        self.order = sorted(names, key=len, reverse=True)
+        # (a whole word: Anna is not in Annabel nor in Anna-Maria, but is in Anna's)
+        self.pattern = (re.compile(r"(?<![\w-])(?<!\w-)(?:" + "|".join(map(re.escape, self.order)) + ")")
+                        if self.order else None)
+
+    @staticmethod
+    def joined(char: str) -> bool:
+        """A character that makes one word of what is on either side of it: a letter or digit, a
+        combining mark (Cafe and a combining acute is another word), a joiner or a non-joiner."""
+        return bool(char) and (char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")
+                               or char in "\u200c\u200d\u2060")
+
+    def whole(self, text: str, start: int, end: int) -> bool:
+        before, after = text[start - 1:start], text[end:end + 1]
+        if self.joined(before) or self.joined(after):
+            return False
+        return not (after == "-" and self.joined(text[end + 1:end + 2]))
+
+    @staticmethod
+    def plain(text: str) -> str:
+        """Text in which nothing is a control character for Slack, and nobody is notified: Slack
+        reads <…> as a mention or a link, so &, < and > are sent as its entities; @channel, @here
+        and @everyone get an invisible joiner after the @."""
+        text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        return LOUD.sub("@\u2060", text)
+
+    def mention(self, text: str) -> str:
+        if not self.pattern:
+            return text
+        out, pos, at = [], 0, 0
+        while m := self.pattern.search(text, at):
+            name = next((n for n in self.order if text.startswith(n, m.start())
+                         and self.whole(text, m.start(), m.start() + len(n))), None)
+            if name is None:                 # (no listed name ends there as a word)
+                at = m.start() + 1
+                continue
+            self.found.append((name, self.names[name]))
+            out += [text[pos:m.start()], f"\ue000{len(self.found) - 1}\ue001"]
+            pos = at = m.start() + len(name)
+        return "".join(out) + text[pos:]
+
+    def inline(self, text: str) -> str:
+        """Bold, italic, strikethrough and links of one line, in Slack's marks. Inline code and
+        addresses stay as they are (and no mention is made inside them)."""
+        kept: list[str] = []
+
+        def keep(m: re.Match) -> str:
+            kept.append(m[0])
+            return f"\ue003{len(kept) - 1}\ue004"
+        text = CODE_SPAN.sub(keep, text)
+        text = LINK.sub(lambda m: m[2] if m[1] in ("", m[2]) else f"{m[1]} ({m[2]})", text)
+        text = ADDRESS.sub(keep, text)
+        text = self.plain(self.mention(text))
+        text = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__",
+                      lambda m: "\ue002" + (m[1] or m[2]) + "\ue002", text)
+        text = re.sub(r"(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])", r"_\1_", text)
+        text = re.sub(r"~~(?=\S)(.+?)(?<=\S)~~", r"~\1~", text).replace("\ue002", "*")
+        return KEPT.sub(lambda m: self.plain(kept[int(m[1])]), text)
+
+    def line(self, line: str) -> str | None:
+        """One Markdown line in mrkdwn; None for a line that has no place in Slack (a table's rule)."""
+        if m := re.fullmatch(r"\s{0,3}#{1,6}\s+(.*?)\s*#*\s*", line):
+            heading = self.inline(m[1].replace("**", "").replace("__", ""))
+            return f"*{heading}*" if heading else ""
+        if "|" in line and re.fullmatch(r"\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*", line):
+            return None
+        if re.fullmatch(r"\s*\|.*\|\s*", line):      # (a table's row: Slack shows no tables)
+            cells = re.split(r"(?<!\\)\|", line.strip()[1:-1])
+            return " | ".join(self.inline(c.strip().replace("\\|", "|")) for c in cells)
+        if re.fullmatch(r"\s*([-*_])(\s*\1){2,}\s*", line):
+            return "———"
+        if m := re.fullmatch(r"(\s*)[-*+] \[([ xX])\] (.*)", line):
+            return m[1] + ("☐ " if m[2] == " " else "☑ ") + self.inline(m[3])
+        if m := re.fullmatch(r"(\s*)[-*+] (.*)", line):
+            return m[1] + ("• " if len(m[1].expandtabs(4)) < 2 else "◦ ") + self.inline(m[2])
+        if m := re.fullmatch(r">\s?(.*)", line):
+            return ">" + self.inline(m[1])
+        return self.inline(line)
+
+    def lines(self, title: str, date: str, body: str) -> list[str]:
+        """The title in bold, the date, then the body, as mrkdwn lines."""
+        # (a token written in the meeting goes as (token), here and in the preview alike)
+        title, date, body = (TOKEN_LIKE.sub("(token)", PRIVATE.sub("", x)) for x in (title, date, body))
+        out = [f"*{self.inline(title.strip())}*"]
+        if date.strip():
+            out.append(self.plain(date.strip()))
+        out.append("")
+        fence = False
+        for raw in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            if raw.lstrip().startswith("```"):
+                fence = not fence
+                out.append("```")
+            elif fence:
+                out.append(self.plain(raw))
+            elif (converted := self.line(raw)) is not None:
+                out.append(converted)
+        if fence:
+            out.append("```")
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip("\n").split("\n")
+
+    def sent(self, text: str) -> str:
+        return MENTION.sub(lambda m: f"<@{self.found[int(m[1])][1]}>", text)
+
+    def shown(self, text: str) -> str:
+        """As a person reads it in Slack: each mention as @Name, the entities as their characters."""
+        text = MENTION.sub(lambda m: f"@{self.found[int(m[1])][0]}", text)
+        return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+    def fits(self, text: str, limit: int) -> bool:
+        return len(self.sent(text)) <= limit
+
+    def parts(self, lines: list[str], limit: int = PART_CHARS) -> list[str]:
+        """Whole lines to a part; a line longer than a part is broken at a space (never inside a
+        mention or an entity). A code block that goes on in the next part is closed and opened again,
+        so each part reads on its own. Nothing is left out, no part is longer than limit as sent
+        (the fences counted in), and none is empty."""
+        room = limit - 8                              # (a line with ``` opened before it and closed after it)
+        pieces: list[str] = []
+        for line in lines:
+            while not self.fits(line, room):
+                cut = line.rfind(" ", 0, room)
+                while cut > 0 and not self.fits(line[:cut], room):
+                    cut = line.rfind(" ", 0, cut)
+                if cut <= 0:                          # (no space: cut where it fits, outside a mark)
+                    cut = room
+                    while cut > 1 and not self.fits(line[:cut], room):
+                        cut -= 1
+                    for m in re.finditer("\ue000\\d+\ue001|&(?:amp|lt|gt);", line):
+                        if m.start() < cut < m.end():
+                            cut = m.start() or m.end()
+                pieces.append(line[:cut])
+                line = line[cut:].lstrip(" ")
+            pieces.append(line)
+        parts: list[str] = []
+        current: list[str] = []
+        size, fence = -1, False                       # (size: of "\n".join(current), as sent)
+
+        def close() -> None:
+            body = current[:]
+            if fence and body[-1:] == ["```"]:        # (a block opened at the very end: it starts the next part)
+                body.pop()
+            elif fence:
+                body.append("```")
+            if any(x.strip() and x != "```" for x in body):
+                parts.append("\n".join(body).strip("\n"))
+        for line in pieces:
+            cost = len(self.sent(line)) + 1
+            after = fence != (line == "```")
+            if current and size + cost + (4 if after else 0) > limit:
+                close()
+                current, size = (["```"] if fence else []), (3 if fence else -1)
+            current.append(line)
+            size += cost
+            fence = after
+        if current:
+            close()
+        return parts
+
+
+def compose(path: Path, mentions: bool) -> tuple[Message, list[str]]:
+    answer = follow_up(path)
+    names = people()[0] if mentions else {}
+    message = Message(names)
+    lines = message.lines(answer.get("title") or path.stem, (answer.get("info") or {}).get("Date", ""),
+                          body_text(answer))
+    return message, message.parts(lines)
+
+
+def preview(path: Path, mentions: bool) -> str:
+    message, parts = compose(path, mentions)
+    out = []
+    for n, part in enumerate(parts, 1):
+        if n > 1:
+            out.append(f"\n--- reply {n} of {len(parts)}, in the first message's thread ---\n")
+        out.append(message.shown(part))
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------- Slack's Web API
+
+class Refused(Exception):
+    """Slack answered, and not with ok."""
+
+    def __init__(self, error: str, answer: dict, retry_after: str | None = None) -> None:
+        super().__init__(error)
+        self.error, self.answer, self.retry_after = error, answer, retry_after
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Slack's API answers where it was asked. urllib would follow a redirect with the token in the
+    header, to wherever it points; here a redirect is an error."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def call(method: str, token: str, payload: dict) -> dict:
+    """One call of the Web API: JSON in, JSON out, the token in the Authorization header only."""
+    base = api_base()
+    host = urlparse(base).hostname or base
+    request = urllib.request.Request(f"{base}/api/{method}", data=json.dumps(payload).encode("utf-8"),
+                                     method="POST", headers={"Content-Type": "application/json; charset=utf-8",
+                                                             "Authorization": f"Bearer {token}"})
+    handlers: list = [urllib.request.HTTPSHandler(context=ssl.create_default_context()), NoRedirect()]
+    if base != API:
+        handlers.append(urllib.request.ProxyHandler({}))   # (a test's own server: never through a proxy)
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(request, timeout=API_TIMEOUT) as response:
+            raw, retry = response.read(), response.headers.get("Retry-After")
+    except urllib.error.HTTPError as exc:
+        retry = exc.headers.get("Retry-After") if exc.headers else None
+        if exc.code == 429:
+            raise Refused("ratelimited", {}, retry) from None
+        try:
+            raw = exc.read()
+            answer = json.loads(raw)
+        except (OSError, ValueError, http.client.HTTPException):
+            answer = None
+        if isinstance(answer, dict) and answer.get("error"):
+            raise Refused(str(answer["error"]), answer, retry) from None
+        raise Fail(N_("{host} failed: {why}"), host=host, why=f"HTTP {exc.code}") from None
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(reason):
+            raise Fail(N_("the certificate of {host} could not be checked: {why}"), host=host,
+                       why=short(getattr(reason, "verify_message", "") or reason, 160)) from None
+        if isinstance(reason, TimeoutError):
+            raise Fail(N_("{host} did not answer in time"), host=host) from None
+        raise Fail(N_("{host} cannot be reached: check the network connection"), host=host) from None
+    except TimeoutError:
+        raise Fail(N_("{host} did not answer in time"), host=host) from None
+    except (OSError, http.client.HTTPException):    # (no answer, or one that broke off)
+        raise Fail(N_("{host} cannot be reached: check the network connection"), host=host) from None
+    try:
+        answer = json.loads(raw)
+    except ValueError:
+        raise Fail(N_("{host} failed: {why}"), host=host, why="no JSON") from None
+    if not isinstance(answer, dict):
+        raise Fail(N_("{host} failed: {why}"), host=host, why="no JSON")
+    if not answer.get("ok"):
+        raise Refused(str(answer.get("error") or "unknown"), answer, retry)
+    return answer
+
+
+PLAIN_CODE = re.compile(r"[a-z0-9_]{1,80}")
+SCOPES = re.compile(r"[a-z][a-z0-9_.]*(?::[a-z0-9_.]+)*(?:,[a-z][a-z0-9_.]*(?::[a-z0-9_.]+)*)*")
+
+
+def explain(refused: Refused, dest: str = "") -> Fail:
+    """What Slack said, as a reason a person can act on. Of Slack's answer only a plain error code
+    and scope names are ever shown: anything else is an answer BMeet does not know."""
+    error = refused.error
+    if not PLAIN_CODE.fullmatch(error):
+        return Fail(N_("Slack gave an answer BMeet does not know"))
+    if error in ("not_in_channel",):
+        return Fail(N_("the BMeet app is not in {dest}: add it to the channel (/invite and the app's name)"), dest=dest)
+    if error in ("channel_not_found",):
+        return Fail(N_("Slack has no {dest} that the app can see: check the ID or link, and add the app to a "
+                       "private channel"), dest=dest)
+    if error in ("is_archived",):
+        return Fail(N_("{dest} is archived"), dest=dest)
+    if error in ("invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired"):
+        return Fail(N_("Slack refused the token, or it was revoked: make a new one and save it in {where}"),
+                    where=where())
+    if error == "not_allowed_token_type":
+        return Fail(N_("that is not a bot token: copy the app's Bot User OAuth Token, which starts with xoxb-"))
+    if error == "missing_scope":
+        scope = str(refused.answer.get("needed") or "chat:write")
+        if len(scope) > 120 or not SCOPES.fullmatch(scope):
+            return Fail(N_("Slack gave an answer BMeet does not know"))
+        return Fail(N_("the Slack app lacks the {scope} permission: add it under OAuth & Permissions and "
+                       "reinstall the app"), scope=scope)
+    if error == "messages_tab_disabled":
+        return Fail(N_("the Slack app's Messages tab is off: turn it on under App Home, then try again"))
+    if error in ("ratelimited", "rate_limited"):
+        return Fail(N_("Slack asks to slow down: try again in {seconds} s"),
+                    seconds=refused.retry_after if (refused.retry_after or "").isdigit() else 60)
+    return Fail(N_("Slack refused the message: {why}"), why=error)
+
+
+def call_once_more(method: str, token: str, payload: dict) -> dict:
+    """A call that Slack may ask to repeat later: wait once, as long as it says, up to MAX_WAIT s."""
+    try:
+        return call(method, token, payload)
+    except Refused as refused:
+        if refused.error not in ("ratelimited", "rate_limited"):
+            raise
+        wait = int(refused.retry_after) if (refused.retry_after or "").isdigit() else 1
+        if wait > MAX_WAIT:
+            raise
+        time.sleep(wait)
+        return call(method, token, payload)
+
+
+def post(parts: list[str], dest: str, token: str) -> int:
+    """The first part as a message, the others as replies under it, in order. Returns how many were
+    sent. A failure after the first part says how many arrived. The replies go to the channel asked
+    for; to a member, to the direct message Slack answered with, and only to one: an answer that does
+    not say where the first part is stops the rest."""
+    sent, thread, channel = 0, None, dest
+    try:
+        for part in parts:
+            payload = {"channel": channel, "text": part, "mrkdwn": True, "link_names": False,
+                       "unfurl_links": False, "unfurl_media": False}
+            if thread:
+                payload["thread_ts"] = thread
+            answer = call_once_more("chat.postMessage", token, payload)
+            sent += 1
+            if thread is None and len(parts) > 1:
+                thread = answer.get("ts")
+                if MEMBER.fullmatch(dest):        # (a member's replies go to the direct message, and only to one)
+                    channel = answer.get("channel")
+                    known = isinstance(channel, str) and DIRECT.fullmatch(channel)
+                else:                             # (a channel's to that channel, whatever the answer says)
+                    known = True
+                if not (known and isinstance(thread, str) and STAMP.fullmatch(thread)):
+                    raise Fail(N_("Slack's answer did not say where the first part is, so the other {left} were "
+                                  "not sent"), left=len(parts) - 1)
+    except (Refused, Fail) as exc:
+        fail = explain(exc, dest) if isinstance(exc, Refused) else exc
+        if sent:
+            raise Fail(N_("only {sent} of {total} parts arrived in {dest}: {why}"), sent=sent, total=len(parts),
+                       dest=dest, why=fail) from None
+        raise fail from None
+    return sent
+
+
+# --------------------------------------------------------------------------- what was sent
+
+def sent_log() -> Path:
+    return data_dir() / "slack.json"
+
+
+def read_log() -> dict:
+    try:
+        raw = sent_log().read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {"sent": []}
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Fail(N_("{file} cannot be read: {why}"), file=str(sent_log()), why=short(type(exc).__name__, 80)) from None
+    try:
+        log = json.loads(raw)
+    except ValueError:
+        log = None
+    if not isinstance(log, dict) or not isinstance(log.get("sent"), list):
+        # (never rewritten: then nothing would remember what went where)
+        raise Fail(N_("{file} cannot be read: {why}"), file=str(sent_log()), why="not BMeet's JSON")
+    return log
+
+
+def remember(log: dict, path: Path, dest: str, kind: str, parts: int) -> None:
+    # (the file's exact name is the meeting: two names that differ are two meetings)
+    log["sent"].append({"file": path.name, "to": dest, "kind": kind, "parts": parts,
+                        "when": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+    target = sent_log()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".slack.json.", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(log, f, ensure_ascii=False, indent=1)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+
+
+@contextlib.contextmanager
+def log_lock():
+    """One sender at a time looks at and adds to slack.json: two summaries of one meeting in a row
+    must not both send it."""
+    import fcntl
+    data_dir().mkdir(parents=True, exist_ok=True)
+    with open(data_dir() / ".slack.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def asked(path: Path, dest_text: str, mentions: bool) -> str:
+    dest = destination(dest_text)
+    if not slack_on():
+        raise Fail(N_("sending to Slack is off: turn it on in {where}"), where=where())
+    message, parts = compose(path, mentions)
+    token = read_token()
+    with log_lock():
+        try:
+            log = read_log()
+        except Fail:
+            log = None     # (what was asked for is sent all the same; a broken log is only not added to)
+        try:
+            count = post([message.sent(p) for p in parts], dest, token)
+        except Fail as fail:
+            if log is not None and fail.fields.get("sent"):
+                remember(log, path, dest, "asked", fail.fields["sent"])
+            raise
+        if log is not None:
+            remember(log, path, dest, "asked", count)
+    if count > 1:
+        return say(N_("Sent to {dest} in Slack, continued in its thread"), dest=dest)
+    return say(N_("Sent to {dest} in Slack"), dest=dest)
+
+
+# --------------------------------------------------------------------------- notifications, auto
+
+def notify(title: str, body: str) -> None:
+    """One notification: BMeet.app's on a Mac (bmeetmac), notify-send on Linux. Tests:
+    BMEET_NOTIFY_LOG, as bmeetmac does it. A notification that cannot be shown is one line on
+    stderr, never a traceback."""
+    try:
+        show(clean(title), clean(body))
+    except Exception as exc:
+        print(f"{PROG}: the notification could not be shown ({type(exc).__name__})", file=sys.stderr)
+
+
+def show(title: str, body: str) -> None:
+    if log := os.environ.get("BMEET_NOTIFY_LOG"):
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"title": title, "body": body, "ok": False}, ensure_ascii=False) + "\n")
+        return
+    if MAC:
+        sys.path.insert(0, str(ROOT / "macos"))
+        import bmeetmac
+        bmeetmac.setup()
+        bmeetmac.notify(title, body, ok=False)
+    else:
+        import shutil
+        if shutil.which("notify-send"):
+            subprocess.run(["notify-send", "-a", "BMeet", "-i", "dialog-warning", title, body], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def me() -> str:
+    """slack-me, checked: automatic follow-ups go to a person, never to a channel."""
+    value = setting("slack-me")
+    if MEMBER.fullmatch(value):
+        return value
+    if CHANNEL.fullmatch(value) or destination_or_none(value):
+        raise Fail(N_("slack-me is a channel: automatic follow-ups go to a person, so set your own member ID "
+                      "in {where}"), where=where())
+    raise Fail(N_("slack-me is not a member ID: set your own member ID in {where}"), where=where())
+
+
+def destination_or_none(text: str) -> str | None:
+    try:
+        return destination(text)
+    except Fail:
+        return None
+
+
+def auto(path: Path) -> int:
+    """--auto FILE: the follow-up to slack-me, once per meeting, if the user turned that on."""
+    if not slack_on() or setting("slack-auto", "off").lower() != "on" or not setting("slack-me"):
+        return 0
+    name = clean(path.name)        # (as it is shown; the exact name is what is looked up)
+    try:
+        dest = me()
+        with log_lock():
+            log = read_log()
+            if any(e.get("file") == path.name and e.get("kind") == "auto" for e in log["sent"] if isinstance(e, dict)):
+                return 0
+            try:
+                message, parts = compose(path, True)
+            except Fail as fail:
+                if fail.text == "the file has no summary":
+                    return 0
+                raise
+            token = read_token()
+            try:
+                count = post([message.sent(p) for p in parts], dest, token)
+            except Fail as fail:
+                if fail.fields.get("sent"):     # (part of it arrived: it is not sent again by itself)
+                    remember(log, path, dest, "auto", fail.fields["sent"])
+                raise
+            remember(log, path, dest, "auto", count)
+    except Fail as fail:
+        print(f"{PROG}: {fail.english()}", file=sys.stderr)
+        notify(tr("Follow-up not sent to Slack"), tr("{file}: {reason}", file=name, reason=fail.localized()))
+        return 1
+    except Exception as exc:   # (a bug must not go unseen either: its kind only, never its message)
+        print(f"{PROG}: an unexpected error: {type(exc).__name__}", file=sys.stderr)
+        notify(tr("Follow-up not sent to Slack"), tr("{file}: {reason}", file=name,
+                                                     reason=tr("an unexpected error: {why}", why=type(exc).__name__)))
+        return 1
+    return 0
+
+
+# --------------------------------------------------------------------------- the check
+
+def check(test: bool) -> dict:
+    result = {"ready": False, "token": False, "workspace": None, "me": None, "detail": ""}
+    if not slack_on():
+        result["detail"] = say(N_("Sending to Slack is off"))
+        return result
+    notes = people()[1]
+    try:
+        result["token"] = have_token()
+        value = setting("slack-me")
+        result["me"] = value if MEMBER.fullmatch(value) else None      # (else the detail says what is wrong)
+        if not result["token"]:
+            result["detail"] = say(N_("no Slack token is saved"))
+            return result
+        problem = None
+        try:
+            if value:
+                me()
+        except Fail as fail:
+            problem = fail
+        # (--test then asks Slack: a refused token or test line makes it not ready, with the reason)
+        result["ready"] = problem is None
+        result["detail"] = say(N_("Ready")) if problem is None else (problem.localized() if LOCALIZED
+                                                                     else problem.english())
+        if test:
+            token = read_token()
+            try:
+                who = call_once_more("auth.test", token, {})
+            except Refused as refused:
+                raise explain(refused) from None
+            if not who.get("bot_id"):
+                raise Fail(N_("that is not a bot token: copy the app's Bot User OAuth Token, which starts with xoxb-"))
+            result["workspace"] = short(who.get("team") or "", 80) or None
+            if problem is not None or not value:
+                why = problem or Fail(N_("slack-me is empty: set your own member ID in {where}"), where=where())
+                result["detail"] = say(N_("The token works in {workspace}, but no test line was sent: {why}"),
+                                       workspace=result["workspace"] or "Slack",
+                                       why=why.localized() if LOCALIZED else why.english())
+            else:
+                post([TEST_LINE], value, token)
+                result["detail"] = say(N_("The connection works: a test message went to {me}"), me=value)
+    except Fail as fail:
+        result["ready"] = False
+        result["detail"] = fail.localized() if LOCALIZED else fail.english()
+    if notes:
+        result["detail"] = "; ".join([result["detail"], *notes])
+    return result
+
+
+# --------------------------------------------------------------------------- main
+
+def describe(result: dict) -> str:
+    return "\n".join([f"token:      {'saved' if result['token'] else 'not saved'}",
+                      f"workspace:  {clean(result['workspace'] or '-')}",
+                      f"me:         {clean(result['me'] or '-')}",
+                      f"ready:      {'yes' if result['ready'] else 'no'}",
+                      f"detail:     {clean(result['detail'])}"])
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str):
+        # (argparse repeats what it did not understand: that, too, goes out through clean())
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: error: {clean(message)}\n")
+
+
+def main(argv: list[str]) -> int:
+    try:
+        return run(argv)
+    except Exception as exc:     # (never a traceback: its kind only, never its message)
+        print(f"{PROG}: an unexpected error: {type(exc).__name__}", file=sys.stderr)
+        return 1
+
+
+def run(argv: list[str]) -> int:
+    global LOCALIZED
+    ap = Parser(prog=PROG, description="Send a meeting's follow-up to Slack.")
+    ap.add_argument("file", nargs="?")
+    ap.add_argument("--to", metavar="DEST", help="a channel or member ID, or a channel's Slack link")
+    ap.add_argument("--no-mentions", action="store_true", help="mention nobody, even people in slack-people")
+    ap.add_argument("--preview", action="store_true", help="print what would be sent; send nothing")
+    ap.add_argument("--auto", action="store_true")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--test", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--localized", action="store_true")
+    ap.add_argument("--set-token", action="store_true", help="read the bot token from stdin and keep it")
+    ap.add_argument("--remove-token", action="store_true")
+    args = ap.parse_args(argv)
+    LOCALIZED = args.localized
+    if args.auto and (args.to is not None or args.preview):
+        ap.error("--auto sends only to slack-me: it takes no --to and no --preview")
+    if args.set_token and args.file:
+        ap.error("--set-token reads the token from standard input, never from the command line")
+    try:
+        if args.set_token:
+            if sys.stdin.isatty():      # (typed or pasted: not shown on the screen)
+                import getpass
+                store_token(getpass.getpass("Bot User OAuth Token: "))
+            else:
+                store_token(sys.stdin.readline())
+            return 0
+        if args.remove_token:
+            remove_token()
+            return 0
+        if args.check:
+            result = check(args.test)
+            result = {**result, "detail": clean(result["detail"])}
+            print(json.dumps(result, ensure_ascii=False) if args.json else describe(result))
+            return 0
+        if not args.file:
+            ap.print_usage(sys.stderr)
+            return 2
+        path = Path(args.file)
+        if args.auto:
+            return auto(path)
+        if args.preview:
+            if args.to is not None:
+                destination(args.to)
+            print(preview(path, not args.no_mentions))
+            return 0
+        if args.to is None:
+            ap.error("say where to send it: --to DEST (or --preview to see it)")
+        print(f"{PROG}: " + clean(asked(path, args.to, not args.no_mentions)))
+        return 0
+    except Fail as fail:
+        print(f"{PROG}: {fail.localized() if LOCALIZED else fail.english()}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

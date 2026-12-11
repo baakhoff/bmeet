@@ -11,6 +11,7 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 
 ### Added
 - **Save meeting follow-ups to your notes:** put an existing folder (an Obsidian vault or any Markdown folder) in `~/.config/bmeet/notes-folder`. BMeet saves a note after each summary and collects checkbox tasks in `Meeting tasks.md` without changing the tasks you already have. See [how to set it up](https://github.com/baakhoff/bmeet/blob/main/docs/notes.md) ([#56](https://github.com/baakhoff/bmeet/pull/56)).
+- **Send a meeting's follow-up to Slack:** `bmeet-slack FILE.md --to DEST` sends a meeting's summary (its short version when it has one, never the transcript) to the Slack channel or person you name, through a Slack app you make in your own workspace; `--preview` prints the text that would be sent. Names you list in `~/.config/bmeet/slack-people` become mentions, nothing in a summary can notify a channel, and a link always shows where it goes. To have each new summary sent to yourself, put your member ID in `slack-me` and `on` in `slack-auto`; BMeet records each meeting it sent that way and does not send it by itself again. Off until `echo on > ~/.config/bmeet/slack`; how to make the app and save its token: [docs/slack.md](../docs/slack.md) ([#57](https://github.com/baakhoff/bmeet/pull/57)).
 
 ## [0.12.0] - 2026-12-11
 

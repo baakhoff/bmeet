@@ -54,6 +54,7 @@ CTL_PATH = HERE.parent.parent / "bmeet-ctl"
 REPO = HERE.parents[2]
 MEETING_RUNNER = REPO / "macos/bmeet-meeting"
 SUMMARIZE = REPO / "bmeet/summarize/bmeet-summarize"
+SLACK = REPO / "bmeet/slack/bmeet-slack"
 # a test run must never write QSettings' native place on a Mac (an old run once did: 2026-10-20)
 MAC_PREFS = Path.home() / "Library/Preferences/com.bmeet.bmeet.plist"
 MAC_PREFS_BEFORE = os.stat(MAC_PREFS).st_mtime_ns if MAC_PREFS.exists() else None
@@ -2209,7 +2210,7 @@ class E_LanguageTests(unittest.TestCase):
         Finder: those versions have lines of their own). A text made at run time (an f-string)
         would have none: tr() takes literals, or values marked with N_()."""
         ru, needed, problems = vn.texts.RU, {}, []
-        for path in (APP_PATH, MEETING_RUNNER, SUMMARIZE, REPO / "bmeet/notes/bmeet-notes"):
+        for path in (APP_PATH, MEETING_RUNNER, SUMMARIZE, REPO / "bmeet/notes/bmeet-notes", SLACK):
             for line, name, first, second in tr_calls(path):
                 text = literal(first)
                 if isinstance(first, ast.Call) and getattr(first.func, "id", "") == "mac_words":

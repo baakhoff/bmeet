@@ -586,6 +586,20 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "BMeet could not make the RAM disk for the meeting audio": "BMeet не удалось создать RAM-диск для звука встречи",
     "The meeting audio would not be in RAM": "Звук встречи оказался бы не в оперативной памяти",
     "The meeting recorder did not start": "Запись встречи не запустилась",
+    "The microphone did not start. Check the input device in System Settings → Sound.":
+        "Микрофон не включился. Проверьте устройство ввода в Системных настройках → Звук.",
+    "Meeting started: your microphone is not recording": "Встреча началась: ваш микрофон не записывается",
+    "Meeting started: the other side is not recording": "Встреча началась: другая сторона не записывается",
+    "Only your microphone is recorded. Allow BMeet under System Audio Recording Only in System Settings → Privacy & Security → Screen & System Audio Recording.":
+        "Записывается только ваш микрофон. Разрешите BMeet в разделе «Только запись системного аудио» в Системных настройках → Конфиденциальность и безопасность → Запись экрана и системного аудио.",
+    "Neither the microphone nor the system audio started. Check the input device in System Settings → Sound, and BMeet under System Audio Recording Only in System Settings → Privacy & Security → Screen & System Audio Recording.":
+        "Не включились ни микрофон, ни системный звук. Проверьте устройство ввода в Системных настройках → Звук и BMeet в разделе «Только запись системного аудио» в Системных настройках → Конфиденциальность и безопасность → Запись экрана и системного аудио.",
+    "Meeting resumed: your microphone is not recording": "Встреча продолжена: ваш микрофон не записывается",
+    "Meeting resumed: the other side is not recording": "Встреча продолжена: другая сторона не записывается",
+    "Only silence is recorded since the resume; what was recorded before stays. Check the input device in System Settings → Sound, then pause and resume the meeting.":
+        "После продолжения записывается только тишина; записанное раньше сохранено. Проверьте устройство ввода в Системных настройках → Звук, затем поставьте встречу на паузу и продолжите.",
+    "Only the other side of the call is recorded. Check the input device in System Settings → Sound.":
+        "Записывается только другая сторона звонка. Проверьте устройство ввода в Системных настройках → Звук.",
     "In-person meeting started": "Очная встреча началась",
     "Microphone only; the voices are told apart when you stop.":
         "Только микрофон; голоса различаются, когда вы остановите встречу.",
@@ -596,8 +610,8 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "{file}\nTelling the speakers apart; the file is updated in a few minutes.":
         "{file}\nРазличаем собеседников; файл обновится через несколько минут.",
     "Meeting stopped": "Встреча остановлена",
-    "Telling the speakers apart; the transcript goes to {file} in a few minutes.":
-        "Различаем собеседников; через несколько минут расшифровка будет в {file}.",
+    "Telling the speakers apart; BMeet says where the transcript is once it is written.":
+        "Различаем собеседников; когда расшифровка будет записана, BMeet скажет, где она.",
     "Meeting transcript NOT saved": "Расшифровка встречи НЕ сохранена",
     "BMeet could not write in {folder}: {why}": "BMeet не удалось записать в {folder}: {why}",
     "Nothing was transcribed": "Ничего не расшифровано",
@@ -613,6 +627,14 @@ RU: dict[str, str | tuple[str, str, str]] = {
         "BMeet останавливает встречу и сохраняет записанное. Чтобы продолжить, начните новую.",
     "Meeting start or stop already running": "Встреча уже начинается или останавливается",
     "Press again in a moment if you meant another one.": "Если вы хотели другое, нажмите еще раз чуть позже.",
+    "The meeting recording is kept in {folder}.": "Запись встречи сохранена в {folder}.",
+    "Meeting recording kept": "Запись встречи сохранена",
+    "BMeet could not confirm that this meeting's words are in a transcript.":
+        "BMeet не удалось убедиться, что слова этой встречи есть в расшифровке.",
+    "The speaker pass ended without writing the transcript.":
+        "Различение собеседников завершилось, но не записало расшифровку.",
+    "The meeting recording is kept in {folder}, in memory only: a restart of the Mac deletes it.":
+        "Запись встречи сохранена в {folder}, только в памяти: после перезапуска Mac ее не будет.",
     # -- Slack (bmeet-slack: its reasons, details and notification)
     "Settings → Sharing": "Настройки → Выгрузка",
     "the settings files (docs/slack.md)": "файлы настроек (docs/slack.md)",

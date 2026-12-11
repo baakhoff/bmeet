@@ -165,6 +165,7 @@ The meetings and files transcribed before stay in the BMeet window and in *Recen
 | `live-dictation` | `on` (default on a Mac) or `off`: the words while you speak |
 | `push-to-talk` | `on` (default) / `off`: holding a dictation shortcut records while it is held and letting go stops and pastes ([Hold to talk](#hold-to-talk)); off, a release does nothing |
 | `speakers` | `on` / `off`: tell meeting speakers apart (Person 1, Person 2, …) |
+| `meeting-language` | `auto` (default) or a language code, e.g. `ru`: use it for the live transcript and the speaker pass without detection. To set it by hand, run `echo ru > ~/.config/bmeet/meeting-language`; write `auto` to go back to detection. With `auto`, the live transcript guesses at the start and the speaker pass listens across the recording. Dictation is unchanged. |
 | `remember-voices` | `on` / `off` (default): as on Linux; also set in the window's *Name speakers…* |
 | `summary` | `off` (default), `claude`, `codex`, `anthropic` or `openai`: how meeting summaries are made. **The only setting that sends something off the Mac**: with a route chosen, each finished transcript's text goes to Anthropic or OpenAI ([docs/summaries.md](summaries.md)) |
 | `summary-model` | a model name for that route; empty (default): the route's own. Choosing another route in Settings empties it |

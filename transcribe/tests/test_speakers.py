@@ -756,6 +756,398 @@ class FakeEngines:
         return self.engine, language
 
 
+class MeetingLanguage(unittest.TestCase):
+    """Run the real engine choice for both platforms, with scripted Whisper answers."""
+
+    class Whisper:
+        word_timestamps = True
+        device = "test"
+
+        def __init__(self, model_dir):
+            self.model_dir = model_dir
+            self.answers = {}
+            self.calls = []
+            self.spoken = []
+
+        def sample(self, block):
+            return round(float(np.max(np.abs(block))) * 100)
+
+        def ready_for_detection(self):
+            self.calls.append(("ready",))
+
+        def detect(self, block):
+            sample = self.sample(block)
+            self.calls.append(("free", sample, block.size))
+            return self.answers.get(sample, ("en", None))[0]
+
+        def detect_among(self, block, languages):
+            sample = self.sample(block)
+            self.calls.append(("among", sample, tuple(languages)))
+            probabilities = self.answers.get(sample, (None, None))[1]
+            return {"language": max(languages, key=probabilities.get),
+                    "probabilities": probabilities} if probabilities else None
+
+        def generate(self, block, **kwargs):
+            from types import SimpleNamespace as NS
+            sample = self.sample(block)
+            if not kwargs.get("return_timestamps", True):
+                self.calls.append(("openvino", sample, kwargs))
+                language = self.answers.get(sample, ("en", None))[0]
+                return NS(language=f"<|{language}|>") if language else None
+            language = kwargs.get("language", "<|en|>")
+            self.spoken.append((sample, language))
+            text = "Sample text."
+            return NS(language=language, words=[], chunks=[NS(text=text, start_ts=0, end_ts=1)])
+
+    def setUp(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = self.tmp / "config/bmeet"
+        self.config.mkdir(parents=True)
+        self.setting = self.config / "meeting-language"
+        self.model = self.tmp / "model"
+        self.model.mkdir()
+        (self.model / nt.MODEL_FILE).touch()
+        (self.model / "generation_config.json").write_text(
+            '{"lang_to_id": {"<|en|>": 1, "<|ru|>": 2, "<|de|>": 3, "<|fr|>": 4}}')
+        self.whisper = self.Whisper(self.model)
+        self.enterContext(mock.patch.dict(os.environ, XDG_CONFIG_HOME=str(self.config.parent),
+                                          BMEET_RECORDING_FILE=str(self.tmp / "recording")))
+        self.enterContext(mock.patch.multiple(nt, MAC=True, VERBATIM=False,
+                                              WhisperANE=mock.Mock(return_value=self.whisper),
+                                              Whisper=mock.Mock(return_value=self.whisper),
+                                              pick_devices=mock.Mock(return_value=["test"]),
+                                              diarize=mock.Mock(return_value=([], {}, {}))))
+        self.enterContext(mock.patch.object(nt.Engines, "speakers", return_value=mock.Mock(device="test")))
+        self.enterContext(mock.patch.object(nt, "speaker_models_missing", return_value=[]))
+        self.enterContext(mock.patch.object(nt, "record_history"))
+        self.log = self.enterContext(mock.patch.object(nt, "log"))
+
+    def run_cli(self, *args):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest import mock
+
+        # The CLI checks for ffmpeg/ffprobe, but this fixture supplies the audio in memory.
+        with redirect_stdout(StringIO()), mock.patch.object(nt.shutil, "which", return_value="unused"):
+            result = nt.main(["--model", str(self.model), "--engine", "whisper", *args])
+        self.assertEqual(result, 0, self.log.call_args_list)
+
+    def speaker_pass(self, remote=None, mic=None, *args):
+        from unittest import mock
+
+        if remote is None:
+            remote = np.full(RATE * 2, 0.15, np.float32)
+        if mic is None:
+            mic = np.full(RATE * 2, 0.09, np.float32)
+        dest = self.tmp / "output.md"
+        with mock.patch.object(nt, "read_meeting", return_value=(mic, remote, [])):
+            self.run_cli("--meeting", str(self.tmp), "--output", str(dest), *args)
+        return dest.read_text()
+
+    def live_pass(self, *args):
+        from unittest import mock
+
+        (self.tmp / "part-1.start").touch()
+        (self.tmp / "speaker-pass").touch()  # the recording is over; no clock or recorder needed
+        for name, level, start in (("mic", 0.09, 4), ("remote", 0.15, 1)):
+            samples = np.r_[np.zeros(start * RATE), np.full(2 * RATE, level), np.zeros(RATE)]
+            (self.tmp / f"part-1-{name}.wav").write_bytes(Live.header() + Live.pcm(samples))
+        with mock.patch.object(nt.signal, "signal"):
+            self.run_cli("--live", str(self.tmp), *args)
+        self.assertTrue((self.tmp / "live.done").exists())
+
+    def test_fixed_setting_applies_to_both_speaker_tracks_without_detection(self):
+        (self.config / "languages").write_text("en ru")
+        self.setting.write_text(" \n DE ignored\n")
+        md = self.speaker_pass()
+        self.assertEqual(self.whisper.calls, [])
+        self.assertEqual(self.whisper.spoken, [(15, "<|de|>"), (9, "<|de|>")])
+        self.assertIn("- **Language:** de\n", md)
+
+    def test_fixed_setting_applies_to_live_without_detection(self):
+        self.setting.write_text("de")
+        self.live_pass()
+        self.assertEqual(self.whisper.calls, [])
+        self.assertEqual(self.whisper.spoken, [(15, "<|de|>"), (9, "<|de|>")])
+
+    def test_fixed_setting_also_applies_to_openvino(self):
+        from unittest import mock
+
+        self.setting.write_text("de")
+        with mock.patch.object(nt, "MAC", False):
+            self.speaker_pass()
+        self.assertEqual(self.whisper.calls, [])
+        self.assertEqual(self.whisper.spoken, [(15, "<|de|>"), (9, "<|de|>")])
+
+    def test_auto_or_unusable_setting_detects_in_each_pass(self):
+        for content in (None, b"AUTO later", b" \n", b"\xff", b"unknown", b"directory"):
+            self.setting.unlink(missing_ok=True)
+            with self.subTest(content=content):
+                if content == b"directory":
+                    self.setting.mkdir()
+                elif content is not None:
+                    self.setting.write_bytes(content)
+                for run in (self.speaker_pass, self.live_pass):
+                    self.whisper.calls.clear()
+                    self.log.reset_mock()
+                    run()
+                    self.assertTrue(any(call[0] == "free" for call in self.whisper.calls))
+                    warnings = [line.args[0] for line in self.log.call_args_list
+                                if "meeting-language" in line.args[0]]
+                    if content == b"unknown":
+                        self.assertEqual(len(warnings), 1)
+                        self.assertIn("unknown", warnings[0])
+                    else:
+                        self.assertFalse(warnings)
+                if content == b"directory":
+                    self.setting.rmdir()
+                else:
+                    self.setting.unlink(missing_ok=True)
+
+    def test_malformed_model_language_list_does_not_stop_the_meeting(self):
+        self.setting.write_text("ru")
+        (self.model / "generation_config.json").write_text('{"lang_to_id": null}')
+        self.assertIn("- **Language:** en\n", self.speaker_pass())
+        self.assertTrue(any(call[0] == "free" for call in self.whisper.calls))
+        warnings = [line.args[0] for line in self.log.call_args_list
+                    if "meeting-language" in line.args[0]]
+        self.assertEqual(warnings, ["WARNING: meeting-language: cannot read the model's languages; using auto"])
+
+    def test_meeting_language_with_a_utf8_bom_is_used_without_detection(self):
+        self.setting.write_text("ru", encoding="utf-8-sig")
+        self.assertIn("- **Language:** ru\n", self.speaker_pass())
+        self.assertEqual(self.whisper.calls, [])
+
+    def test_without_a_model_language_list_the_setting_is_not_accepted(self):
+        (self.model / "generation_config.json").unlink()
+        self.setting.write_text("ru")
+        self.assertIn("- **Language:** en\n", self.speaker_pass())
+        self.assertTrue(any(call[0] == "free" for call in self.whisper.calls))
+
+    def test_unknown_meeting_language_warning_shows_at_most_40_characters(self):
+        word = "x" * 80
+        self.setting.write_text(word)
+        self.speaker_pass()
+        warnings = [line.args[0] for line in self.log.call_args_list
+                    if "meeting-language" in line.args[0]]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(word[:40], warnings[0])
+        self.assertNotIn(word[:41], warnings[0])
+
+    def test_explicit_language_wins_in_each_pass_without_reading_the_setting(self):
+        from unittest import mock
+
+        self.setting.write_text("de")
+        read_text = Path.read_text
+
+        def read(path, *args, **kwargs):
+            self.assertNotEqual(path, self.setting)
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", read):
+            self.speaker_pass(None, None, "--language", "fr")
+            self.live_pass("--language", "fr")
+        self.assertEqual(self.whisper.calls, [])
+        self.assertEqual([language for _, language in self.whisper.spoken], ["<|fr|>"] * 4)
+
+    def test_dictation_and_files_do_not_read_the_meeting_setting(self):
+        from unittest import mock
+
+        self.setting.write_text("de")
+        read_text = Path.read_text
+
+        def read(path, *args, **kwargs):
+            self.assertNotEqual(path, self.setting)
+            return read_text(path, *args, **kwargs)
+
+        src = self.tmp / "audio.wav"
+        src.touch()
+        samples = np.full(RATE * 2, 0.15, np.float32)
+        with mock.patch.object(Path, "read_text", read), \
+             mock.patch.object(nt, "audio_blocks", side_effect=lambda _: nt.array_blocks(samples)), \
+             mock.patch.object(nt, "probe_duration", return_value=2), \
+             mock.patch.object(nt, "dictate_serve", return_value=0) as dictate:
+            self.run_cli(str(src))
+            self.run_cli("--dictate")
+        self.assertEqual(dictate.call_args.args[0].language, "auto")
+        self.assertEqual(self.whisper.spoken, [(15, "<|en|>")])
+
+    def blocks(self, *levels):
+        return np.repeat(np.array(levels, dtype=np.float32) / 100, 30 * RATE)
+
+    def detect_over(self, *levels, candidates: str | None = "en ru", mac=True):
+        from unittest import mock
+
+        if candidates is not None:
+            (self.config / "languages").write_text(candidates)
+        self.whisper.calls.clear()
+        self.whisper.spoken.clear()
+        self.log.reset_mock()
+        # Distinct levels identify the windows. Real cuts can land a little before 30 s;
+        # these synthetic boundaries are already quiet, so test sampling without shifting them.
+        with mock.patch.object(nt, "MAC", mac), \
+             mock.patch.object(nt, "quietest_cut", side_effect=lambda samples, _: samples.size):
+            return self.speaker_pass(self.blocks(*levels))
+
+    def test_first_sample_does_not_decide_the_language(self):
+        for first, rest in (("en", "ru"), ("ru", "en")):
+            with self.subTest(first=first):
+                self.whisper.answers = {10: (first, {first: 0.9, rest: 0.1}),
+                                        20: (rest, {first: 0.1, rest: 0.9})}
+                md = self.detect_over(10, 20, 20, 20)
+                self.assertIn(f"- **Language:** {rest}\n", md)
+                self.assertEqual({language for _, language in self.whisper.spoken}, {f"<|{rest}|>"})
+                choices = [line.args[0] for line in self.log.call_args_list
+                           if "meeting language:" in line.args[0]]
+                self.assertEqual(len(choices), 1)
+                for message in ("4/4 samples", f"{first} 25%", f"{rest} 75%", f"first sample: {first}"):
+                    self.assertIn(message, choices[0])
+
+    def test_only_a_strict_foreign_majority_overrides_probabilities(self):
+        self.whisper.answers = {10: ("de", {"en": 0.1, "ru": 0.9}),
+                                20: ("en", {"en": 0.4, "ru": 0.6})}
+        for levels, winner in (((10, 10, 20), "de"), ((10, 20), "ru"), ((10, 20, 20), "ru")):
+            with self.subTest(levels=levels):
+                self.assertIn(f"- **Language:** {winner}\n", self.detect_over(*levels))
+
+    def test_candidate_probability_sums_use_configuration_order_on_a_tie(self):
+        self.whisper.answers = {10: ("en", {"en": 0.75, "ru": 0.25}),
+                                20: ("ru", {"en": 0.25, "ru": 0.75})}
+        self.assertIn("- **Language:** ru\n", self.detect_over(10, 20, candidates="ru en"))
+        self.assertIn("- **Language:** en\n", self.detect_over(20, 10, candidates="en ru"))
+
+    def test_without_probabilities_free_guesses_among_yours_decide(self):
+        self.whisper.answers = {10: ("ru", None), 20: ("en", None),
+                                30: ("de", None), 40: ("fr", None)}
+        for levels, language, reason in (
+            ((10, 10, 10), "ru", "free guesses among your languages"),
+            ((10, 20), "ru", "free guesses among your languages"),
+            ((30, 40), "en", "first of your languages, no usable answer"),
+        ):
+            with self.subTest(levels=levels):
+                self.assertIn(f"- **Language:** {language}\n", self.detect_over(*levels))
+                self.assertTrue(any(f"meeting language: {language} ({reason};" in line.args[0]
+                                    for line in self.log.call_args_list))
+
+    def test_without_probabilities_the_most_frequent_free_guess_wins(self):
+        self.whisper.answers = {10: ("en", None), 20: ("ru", None)}
+        self.assertIn("- **Language:** ru\n", self.detect_over(10, 20, 20, candidates="en ru"))
+        self.assertTrue(any("meeting language: ru (free guesses among your languages;" in line.args[0]
+                            for line in self.log.call_args_list))
+
+    def test_probability_sum_not_the_number_of_candidate_wins(self):
+        self.whisper.answers = {10: ("en", {"en": 0.55, "ru": 0.45}),
+                                20: ("ru", {"en": 0.01, "ru": 0.99})}
+        self.assertIn("- **Language:** ru\n", self.detect_over(10, 10, 20))
+
+    def test_one_configured_language_unless_a_foreign_language_has_a_majority(self):
+        self.whisper.answers = {10: ("de", None), 20: ("fr", None)}
+        self.assertIn("- **Language:** ru\n", self.detect_over(10, 20, candidates="ru"))
+        self.assertFalse(any(call[0] == "among" for call in self.whisper.calls))
+        self.assertIn("- **Language:** fr\n", self.detect_over(10, 20, 20, candidates="ru"))
+
+    def test_without_languages_most_free_guesses_win_and_the_first_breaks_a_tie(self):
+        self.whisper.answers = {10: ("en", None), 20: ("ru", None), 30: ("de", None)}
+        self.assertIn("- **Language:** ru\n", self.detect_over(10, 20, 20, 30, candidates=None))
+        self.assertFalse(any(call[0] == "among" for call in self.whisper.calls))
+        self.assertIn("- **Language:** en\n", self.detect_over(10, 20, 30, candidates=None))
+
+    def test_one_nonsilent_block_keeps_the_free_guess(self):
+        self.whisper.answers = {10: ("en", {"en": 0.1, "ru": 0.9})}
+        self.assertIn("- **Language:** en\n", self.detect_over(0, 10, 0))
+        self.assertEqual([c[:2] for c in self.whisper.calls if c[0] in ("free", "among")],
+                         [("free", 10), ("among", 10)])
+
+    def test_silence_or_no_answers_leave_the_language_unknown(self):
+        self.whisper.answers = {10: (None, None), 20: (None, None)}
+        md = self.detect_over(0, 0)
+        # The microphone has sound: when the system track is silent it is the fallback.
+        self.assertNotIn(("free", 0, 30 * RATE), self.whisper.calls)
+        self.assertIn("- **Language:** en\n", md)
+        for remote in (self.blocks(0), self.blocks(10, 20)):
+            self.whisper.calls.clear()
+            self.log.reset_mock()
+            self.speaker_pass(remote, self.blocks(0))
+            self.assertTrue(any("meeting language: ?" in line.args[0] for line in self.log.call_args_list))
+            self.assertFalse(any(call[0] == "free" for call in self.whisper.calls) if not remote.any()
+                             else any(call[1] == 0 for call in self.whisper.calls if call[0] == "free"))
+
+    def test_unanswered_sample_does_not_count_against_a_foreign_majority(self):
+        self.whisper.answers = {10: ("de", {"en": 0.1, "ru": 0.9}), 20: (None, None),
+                                30: ("en", {"en": 0.1, "ru": 0.9})}
+        self.assertIn("- **Language:** de\n", self.detect_over(10, 20, 20, 30, 10))
+        self.assertTrue(any("3/5 samples" in line.args[0] for line in self.log.call_args_list))
+
+    def test_answer_among_yours_counts_even_without_a_free_guess(self):
+        self.whisper.answers = {10: ("de", None), 20: (None, {"en": 0.1, "ru": 0.9})}
+        self.assertIn("- **Language:** ru\n", self.detect_over(10, 20))
+        self.assertTrue(any("2/2 samples" in line.args[0] for line in self.log.call_args_list))
+
+    def test_log_omits_the_first_guess_when_it_agrees(self):
+        self.whisper.answers = {10: ("ru", {"en": 0.1, "ru": 0.9})}
+        self.detect_over(10, 10)
+        choices = [line.args[0] for line in self.log.call_args_list
+                   if line.args[0].startswith("meeting language: ru ")]
+        self.assertEqual(len(choices), 1)
+        self.assertNotIn("first sample:", choices[0])
+
+    def test_samples_cover_the_track_without_exceeding_fourteen_requests(self):
+        levels = (0, *range(10, 17), 0, 0, *range(17, 23), 0)
+        self.detect_over(*levels)
+        free = [call[1:] for call in self.whisper.calls if call[0] == "free"]
+        among = [call[1:] for call in self.whisper.calls if call[0] == "among"]
+        expected = [10, 12, 15, 16, 17, 20, 22]
+        self.assertEqual(free, [(level, 30 * RATE) for level in expected])
+        self.assertEqual(among, [(level, ("en", "ru")) for level in expected])
+
+    def test_openvino_still_checks_only_the_first_and_next_nonsilent_blocks(self):
+        self.whisper.answers = {10: ("de", None), 20: ("ru", None), 30: ("en", None)}
+        self.assertIn("- **Language:** ru\n", self.detect_over(0, 10, 0, 20, 30, mac=False))
+        self.assertEqual(self.whisper.calls, [
+            ("ready",), ("openvino", 10, {"return_timestamps": False, "task": "transcribe"}),
+            ("ready",), ("openvino", 20, {"return_timestamps": False, "task": "transcribe"}),
+        ])
+
+    def test_sample_selection_spans_long_pauses_without_repeating_or_running_out(self):
+        from unittest import mock
+
+        # Supply the block timestamps directly, without allocating minutes of silent audio.
+        for times in ((0, 30, 60, 1800, 1830, 1860, 1890, 1920), (*range(0, 280, 40), 5000)):
+            with self.subTest(times=times):
+                blocks = [np.full(30 * RATE, level / 100, np.float32) for level in range(10, 18)]
+                with mock.patch.object(nt, "array_blocks", return_value=iter(zip(times, blocks))):
+                    picks = [self.whisper.sample(block) for block in nt.meeting_language_samples(blocks[0])]
+                self.assertEqual(len(picks), 7)
+                self.assertEqual(picks, sorted(set(picks)))
+                self.assertEqual((picks[0], picks[-1]), (10, 17))
+
+    def test_forced_russian_engine_does_not_detect_on_a_mac(self):
+        from unittest import mock
+
+        (self.config / "languages").write_text("en ru")
+        engine = FakeGigaAM([(0.15, "Пример текста.")])
+        with mock.patch.object(nt.Engines, "gigaam", return_value=engine):
+            md = self.speaker_pass(None, None, "--engine", "gigaam", "--no-english-terms")
+        self.assertIn("- **Language:** ru\n", md)
+        self.assertGreater(engine.fake.calls, 0)
+        self.assertEqual(self.whisper.calls, [])
+
+    def test_missing_system_sound_and_in_person_use_the_microphone_to_detect(self):
+        self.whisper.answers = {9: ("ru", None), 15: ("en", None)}
+        for in_person in (False, True):
+            with self.subTest(in_person=in_person):
+                if in_person:
+                    (self.tmp / "meeting.json").write_text('{"in_person": true}')
+                remote = np.full(2 * RATE, 0.15 if in_person else 0, np.float32)
+                self.whisper.calls.clear()
+                self.assertIn("- **Language:** ru\n", self.speaker_pass(remote))
+                self.assertEqual(self.whisper.calls, [("free", 9, 2 * RATE)])
+
+
 class Live(unittest.TestCase):
     """--live: the transcript while a meeting is recorded (LiveMeeting, LiveTrack)."""
     T0 = 1_760_000_000.0

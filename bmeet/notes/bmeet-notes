@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Save an existing meeting follow-up as a Markdown note."""
+
+import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+import errno
+import fcntl
+import hashlib
+from itertools import count
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from urllib.parse import quote
+
+
+ROOT = Path(__file__).resolve().parents[2]
+READER = ROOT / "bmeet/summarize/bmeet-summarize"
+MAC = sys.platform == "darwin" and os.environ.get("BMEET_PLATFORM") != "linux"
+TASKS_NAME = "Meeting tasks.md"
+UNSAFE = '/\\:*?"<>|#^[]'
+
+
+def N_(text):
+    """Mark a message for translation without loading any language settings yet."""
+    return text
+
+
+class Fail(Exception):
+    """A reason for not saving. Ordinary refusals are quiet in automatic runs."""
+
+    def __init__(self, text, *, quiet=False, **fields):
+        super().__init__(text.format(**fields))
+        self.text, self.fields, self.quiet = text, fields, quiet
+
+
+class Changed(Exception):
+    """A file no longer matches the version that a write was based on."""
+
+
+class NotRegular(Fail):
+    def __init__(self, path):
+        super().__init__(N_("Expected a file, but this is not a regular file: {file}"), file=path)
+
+
+def access_error(exc, path):
+    return Fail(N_("{file} could not be accessed: {why}"), file=path,
+                why=os.strerror(exc.errno or errno.EIO))
+
+
+@contextmanager
+def regular_file(path, flags):
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise NotRegular(path) from None
+        raise access_error(exc, path) from None
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError as exc:
+            raise access_error(exc, path) from None
+        if not stat.S_ISREG(info.st_mode):
+            raise NotRegular(path)
+        yield fd, info
+    finally:
+        os.close(fd)
+
+
+def config_dir():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "bmeet"
+
+
+def data_dir():
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "bmeet"
+
+
+def setting(name, default=""):
+    path = config_dir() / name
+    try:
+        # Settings may be symlinks. A FIFO swapped in after stat must not block.
+        if stat.S_ISREG(path.stat().st_mode):
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            with os.fdopen(fd, encoding="utf-8") as f:
+                if stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    return f.read().splitlines()[0].strip() or default
+    except (OSError, IndexError, UnicodeDecodeError):
+        pass
+    return default
+
+
+def on(name):
+    return setting(name, "on").lower() == "on"
+
+
+def notes_folder(value):
+    path = Path(value).expanduser() if value.startswith("~/") else Path(value)
+    if not path.is_absolute():
+        raise Fail(N_("Use an absolute path or start the notes folder with ~/."))
+    return path.resolve()
+
+
+def validate_folder(path):
+    home = Path.home()
+    roots = [home / "Documents/Meetings"]
+    if folder := os.environ.get("VOXTYPE_MEETING_DIR"):
+        roots.append(Path(folder))
+    if MAC:
+        roots.extend((home / ".local/share/bmeet/meetings", data_dir() / "meetings"))
+        if index := os.environ.get("BMEET_MEETING_DB"):
+            roots.append(Path(index).parent)
+
+    def comparable(p):
+        # The default Mac filesystem treats case and Unicode normalization as immaterial.
+        return Path(unicodedata.normalize("NFD", str(p)).casefold()) if MAC else p
+
+    if any(comparable(path).is_relative_to(comparable(root.resolve())) for root in roots):
+        raise Fail(N_("The notes folder cannot be inside the meetings folder: {folder}"), folder=path)
+    if not path.is_dir():
+        raise Fail(N_("The notes folder does not exist or is not a folder: {folder}"), folder=path)
+    if not os.access(path, os.W_OK | os.X_OK):
+        raise Fail(N_("The notes folder is not writable: {folder}"), folder=path)
+
+
+def read_result(result):
+    # Check only the reader's envelope, not the Markdown inside it.
+    if not isinstance(result, dict) or not all(isinstance(result.get(key), str)
+                                               for key in ("title", "summary", "transcript")):
+        return False
+    info, tasks = result.get("info"), result.get("tasks")
+    return (isinstance(info, dict) and all(isinstance(v, str) for v in info.values())
+            and isinstance(tasks, list)
+            and all(isinstance(task, dict) and isinstance(task.get("line"), str)
+                    and isinstance(task.get("details"), list)
+                    and all(isinstance(line, str) for line in task["details"]) for task in tasks))
+
+
+def unreadable_result(source):
+    return Fail(N_("The follow-up reader returned an unreadable result: {file}"), file=source)
+
+
+def follow_up(source):
+    try:
+        result = subprocess.run([sys.executable, "-I", "-B", str(READER), "--print", "--json", str(source)],
+                                capture_output=True, encoding="utf-8", timeout=30)
+    except subprocess.TimeoutExpired:
+        raise Fail(N_("Reading the follow-up took too long: {file}"), file=source) from None
+    except UnicodeDecodeError:
+        raise unreadable_result(source) from None
+    except OSError:
+        raise Fail(N_("The follow-up could not be read: {file}"), file=source) from None
+    if result.returncode:
+        reason = result.stderr.strip().removeprefix("bmeet-summarize: ")
+        if result.returncode == 1 and reason == "the file has no summary":
+            raise Fail(N_("the file has no summary"), quiet=True)
+        raise Fail(N_("The follow-up could not be read: {file}"), file=source)
+    try:
+        payload = json.loads(result.stdout)
+    except (ValueError, RecursionError):
+        raise unreadable_result(source) from None
+    if not read_result(payload):
+        raise unreadable_result(source)
+    return payload
+
+
+def meeting_date(info, source):
+    value = info.get("Date", "")
+    if not value:
+        # Some older transcripts only have a date in their standard file name.
+        match = re.match(r"(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})-meeting(?:-|\.)", source.name)
+        if match:
+            value = f"{match[1]} {match[2]}:{match[3]}"
+    try:
+        return datetime.strptime(value, "%Y-%m-%d %H:%M")
+    except ValueError:
+        raise Fail(N_("The meeting has no usable date: {file}"), file=source) from None
+
+
+def safe_title(title):
+    name = "".join(" " if c in UNSAFE or unicodedata.category(c) in ("Cc", "Cs") else c for c in title)
+    name = " ".join(name.split()).lstrip(". ")
+    # Leave room for the date, extension and collision suffix on filesystems with byte limits.
+    end = len(name[:80].encode("utf-8")[:220].decode("utf-8", "ignore"))
+    if end < len(name) and unicodedata.category(name[end]).startswith("M"):
+        # Drop the whole partly kept letter, not just its remaining accents.
+        while end and unicodedata.category(name[end - 1]).startswith("M"):
+            end -= 1
+        end = max(0, end - 1)
+    trim = " .\u200c\u200d"
+    kept = name[:end].rstrip(trim)
+    while flags := re.search(r"[\U0001f1e6-\U0001f1ff]+$", kept):
+        if len(flags[0]) % 2 == 0:
+            break
+        kept = kept[:-1].rstrip(trim)
+    return kept or "Meeting"
+
+
+def quoted(value):
+    # JSON double quotes are YAML double quotes too, except some literal control characters.
+    return re.sub(r"[\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff]", lambda m: f"\\u{ord(m[0]):04x}",
+                  json.dumps(value, ensure_ascii=False))
+
+
+def note_text(source, followup, date):
+    info = followup["info"]
+    names = info.get("Speakers", "")
+    speakers = [name.strip() for name in names.split(", ") if name.strip() not in ("", "-")]
+    speaker_lines = ["speakers:", *(f"  - {quoted(name)}" for name in speakers)] if speakers else ["speakers: []"]
+    lines = ["---", f"date: {quoted(date.isoformat(sep=' ', timespec='minutes'))}",
+             f"duration: {quoted(info.get('Duration', ''))}", *speaker_lines,
+             f"source: {quoted(str(source))}", "---", "", f"# {followup['title'] or 'Meeting'}", "", followup["summary"]]
+    if on("notes-transcript"):
+        lines.extend(("", "## Transcript", "", followup["transcript"]))
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    data: bytes
+    device: int
+    inode: int
+    mode: int
+
+
+def snapshot(path):
+    try:
+        with regular_file(path, os.O_RDONLY) as (fd, info):
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                return Snapshot(f.read(), info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise access_error(exc, path) from None
+
+
+def write_file(fd, data, mode=None):
+    with os.fdopen(fd, "wb", closefd=False) as f:
+        f.write(data)
+        if mode is not None:
+            os.fchmod(fd, mode)
+        f.flush()
+        os.fsync(fd)
+
+
+def create_exclusive(path, data):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        raise Changed from None
+    try:
+        info = os.fstat(fd)
+        try:
+            write_file(fd, data)
+        except BaseException:
+            # Keep the descriptor open to pin its inode. Do not remove a replacement.
+            try:
+                current = path.lstat()
+                if os.path.samestat(current, info):
+                    path.unlink()
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(fd)
+
+
+def atomic_write(path, data, before, *, record=False):
+    try:
+        fd, name = tempfile.mkstemp(prefix=".bmeet-notes-", dir=path.parent)
+        try:
+            try:
+                write_file(fd, data, before.mode if before is not None else None)
+            finally:
+                os.close(fd)
+            if before is None and not record:
+                # Publish a complete file, but never take a name another app just used.
+                try:
+                    os.link(name, path)
+                except FileExistsError:
+                    raise Changed from None
+                except OSError as exc:
+                    if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM,
+                                         errno.EXDEV, errno.ENOSYS, errno.EMLINK}:
+                        raise
+                    create_exclusive(path, data)
+            else:
+                if snapshot(path) != before:
+                    raise Changed
+                os.replace(name, path)
+        finally:
+            Path(name).unlink(missing_ok=True)
+    except OSError as exc:
+        # Report the destination, not a descriptor or the temporary file's name.
+        raise access_error(exc, path) from None
+
+
+@contextmanager
+def lock(directory):
+    # The lock has its own inode: replacing notes.json must not release the lock.
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory / "notes.lock"
+    with regular_file(path, os.O_CREAT | os.O_RDWR) as (fd, _):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise access_error(exc, path) from None
+        yield
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def new_note(folder, name, content):
+    for n in count(1):
+        path = folder / (f"{name}.md" if n == 1 else f"{name} ({n}).md")
+        if os.path.lexists(path):
+            continue
+        try:
+            atomic_write(path, content, None)
+            return path
+        except Changed:
+            continue
+
+
+def edited(note):
+    return Fail(N_("The meeting note was edited and was left alone: {file}"), quiet=True, file=note)
+
+
+def save_note(folder, name, content, record, auto):
+    if record:
+        note = Path(record["path"])
+        if note.parent == folder:
+            if note.is_symlink():
+                raise edited(note)
+            try:
+                before = snapshot(note)
+            except NotRegular:
+                raise edited(note) from None
+            if before is not None:
+                if digest(before.data) != record["sha256"]:
+                    raise edited(note)
+                if before.data != content:
+                    try:
+                        atomic_write(note, content, before)
+                    except Changed:
+                        raise edited(note) from None
+                return note
+        if auto:
+            raise Fail(N_("The meeting note is no longer in the notes folder: {file}"), quiet=True, file=note)
+    return new_note(folder, name, content)
+
+
+def append_tasks(path, source, note, date, tasks):
+    stem = quote(source.stem, safe="-_.")
+    marker = f"<!-- bmeet-task:{stem}-"
+    existing = re.compile(re.escape(marker.encode()) + rb"[1-9][0-9]* -->")
+    lines = []
+    for n, task in enumerate(tasks, 1):
+        lines.append(f"- [ ] {task['line']} {marker}{n} -->")
+        lines.extend(f"    - {detail}" for detail in task["details"])
+        lines.append(f"    - [[{note.stem}]] · {date:%Y-%m-%d}")
+    entries = ("\n".join(lines) + "\n").encode("utf-8")
+    for _ in range(2):
+        before = snapshot(path)
+        raw = before.data if before is not None else b""
+        # The markers also cover a run that saved the tasks but stopped before recording that fact.
+        if existing.search(raw):
+            return
+        separator = b"\n" if raw and not raw.endswith((b"\n", b"\r")) else b""
+        try:
+            atomic_write(path, raw + separator + entries, before)
+            return
+        except Changed:
+            continue
+    raise Fail(N_("The tasks note kept changing and was left alone: {file}"), file=path)
+
+
+def load_records(path, before):
+    if before is None or not before.data:
+        return {}
+    try:
+        records = json.loads(before.data)
+        if isinstance(records, dict) and all(
+            isinstance(record, dict)
+            and isinstance(record.get("path"), str) and Path(record["path"]).is_absolute()
+            and isinstance(record.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", record["sha256"])
+            and isinstance(record.get("tasks_added"), bool)
+            for record in records.values()
+        ):
+            return records
+    except (ValueError, RecursionError):
+        pass
+    raise Fail(N_("The notes record could not be read: {file}. "
+                  "Move it away to start a new record; saved notes stay as they are."), file=path)
+
+
+def save_records(path, records, before):
+    atomic_write(path, (json.dumps(records, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), before, record=True)
+
+
+def save(source, folder, auto):
+    followup = follow_up(source)
+    date = meeting_date(followup["info"], source)
+    title = safe_title(followup["title"])
+    name = f"{date:%Y-%m-%d %H%M} {title}"
+    content = note_text(source, followup, date)
+    directory = data_dir()
+    state = directory / "notes.json"
+    with lock(directory):
+        before = snapshot(state)
+        records = load_records(state, before)
+        record = records.get(source.name, {})
+        note = save_note(folder, name, content, record, auto)
+        updated = {**record, "path": str(note), "sha256": digest(content),
+                   "tasks_added": record.get("tasks_added", False)}
+        if updated != record:
+            records[source.name] = updated
+            save_records(state, records, before)
+            before = snapshot(state)
+        if followup["tasks"] and not updated["tasks_added"] and on("notes-tasks"):
+            append_tasks(folder / TASKS_NAME, source, note, date, followup["tasks"])
+            updated["tasks_added"] = True
+            save_records(state, records, before)
+    return note
+
+
+def translate(text, **fields):
+    sys.dont_write_bytecode = True
+    app = str(ROOT / "bmeet/app")
+    if app not in sys.path:
+        sys.path.insert(0, app)
+    from bmeettext import tr as render
+    return render(text, **fields)
+
+
+def notify(source, reason):
+    title = translate(N_("Meeting note not saved"))
+    body = translate(N_("{file}: {reason}"), file=source.name, reason=reason)
+    if log := os.environ.get("BMEET_NOTIFY_LOG"):
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"title": title, "body": body, "ok": False}, ensure_ascii=False) + "\n")
+    elif MAC:
+        sys.path.insert(0, str(ROOT / "macos"))
+        import bmeetmac
+        bmeetmac.setup()
+        bmeetmac.notify(title, body, ok=False)
+    elif (program := shutil.which("notify-send")):
+        subprocess.run([program, "-a", "BMeet", "-i", "dialog-warning", title, body], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def plain(text):
+    return " ".join(text.splitlines())
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--auto", action="store_true", help="Save only when automatic notes are on.")
+    mode.add_argument("--check", action="store_true", help="Check the configured notes folder without writing.")
+    parser.add_argument("--json", action="store_true", help="Print the check as JSON.")
+    parser.add_argument("--localized", action="store_true", help="Use the interface language for the check.")
+    parser.add_argument("file", nargs="?", type=Path)
+    args = parser.parse_args(argv)
+    if args.check == (args.file is not None) or (args.json or args.localized) and not args.check:
+        parser.error("provide FILE to save a note, or use --check [--json] [--localized]")
+    folder = None
+    ready = False
+    try:
+        value = setting("notes-folder")
+        if args.auto and (not value or not on("notes-auto")):
+            return 0
+        if not value:
+            raise Fail(N_("No notes folder is set."))
+        folder = notes_folder(value)
+        validate_folder(folder)
+        if not args.check:
+            print(save(args.file.absolute(), folder, args.auto))
+            return 0
+        ready, detail = True, Fail(N_("The notes folder is ready."))
+    except Exception as exc:
+        if isinstance(exc, Fail):
+            detail = exc
+        elif isinstance(exc, Changed):
+            detail = Fail(N_("The notes record changed while saving. Try again."))
+        elif isinstance(exc, OSError) and isinstance(exc.filename, (str, Path)):
+            detail = access_error(exc, exc.filename)
+        else:
+            detail = Fail(N_("Unexpected error while saving the meeting note."))
+        if not args.check:
+            if args.auto and detail.quiet:
+                return 0
+            print(plain(str(detail)), file=sys.stderr)
+            if args.auto:
+                try:
+                    notify(args.file, plain(translate(detail.text, **detail.fields)))
+                except OSError:
+                    pass   # The error was already reported on stderr.
+            return 1
+    reason = plain(translate(detail.text, **detail.fields) if args.localized else str(detail))
+    if args.json:
+        print(json.dumps({"ready": ready, "folder": str(folder) if folder else None, "detail": reason},
+                         ensure_ascii=False))
+    else:
+        print(reason)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

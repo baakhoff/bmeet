@@ -635,10 +635,115 @@ RU: dict[str, str | tuple[str, str, str]] = {
         "Различение собеседников завершилось, но не записало расшифровку.",
     "The meeting recording is kept in {folder}, in memory only: a restart of the Mac deletes it.":
         "Запись встречи сохранена в {folder}, только в памяти: после перезапуска Mac ее не будет.",
+    # -- Slack (bmeet-slack: its reasons, details and notification)
+    "Settings → Sharing": "Настройки → Выгрузка",
+    "the settings files (docs/slack.md)": "файлы настроек (docs/slack.md)",
+    "Follow-up not sent to Slack": "Резюме встречи не отправлено в Slack",
+    "Sending to Slack is off": "Отправка в Slack выключена",
+    "sending to Slack is off: turn it on in {where}": "отправка в Slack выключена: включите ее: {where}",
+    "Sent to {dest} in Slack": "Отправлено в Slack: {dest}",
+    "Sent to {dest} in Slack, continued in its thread": "Отправлено в Slack: {dest}, продолжение в ветке",
+    "{dest} is not a Slack channel or member ID, nor a channel's link: copy it from Slack (docs/slack.md)":
+        "{dest} не является ни ID канала или участника Slack, ни ссылкой на канал: скопируйте ID или ссылку "
+        "в Slack (docs/slack.md)",
+    "slack-me is a channel: automatic follow-ups go to a person, so set your own member ID in {where}":
+        "в slack-me указан канал: резюме сами отправляются только человеку, укажите свой ID участника: {where}",
+    "slack-me is not a member ID: set your own member ID in {where}":
+        "в slack-me указан не ID участника: укажите свой ID участника: {where}",
+    "slack-people cannot be read: nobody is mentioned": "не удается прочитать slack-people: никто не упомянут",
+    "slack-people: skipped, not Name = MEMBERID: line {lines}":
+        "slack-people: пропущены строки не в виде Name = MEMBERID, их номера: {lines}",
+    "slack-people: {name} is listed for two members and is not mentioned":
+        "slack-people: {name} указан у двух участников и не упоминается",
+    "no Slack token is saved: add one in {where}": "токен Slack не сохранен: добавьте его: {where}",
+    "no Slack token is saved": "токен Slack не сохранен",
+    "the token file {path} is readable by others: run chmod 600 on it":
+        "файл токена {path} могут читать другие: выполните для него chmod 600",
+    "that is a personal token (xoxp-): BMeet would write as you. Copy the app's Bot User OAuth Token, which "
+    "starts with xoxb-": "это личный токен (xoxp-): BMeet писал бы от вашего имени. Скопируйте Bot User OAuth "
+                         "Token приложения, он начинается с xoxb-",
+    "that is a rotating token, which BMeet does not support: make a new Slack app without token rotation "
+    "(docs/slack.md)": "это токен с ротацией, BMeet такие не поддерживает: создайте новое приложение Slack без "
+                       "ротации токенов (docs/slack.md)",
+    "the saved Slack token is damaged: save it again in {where}":
+        "сохраненный токен Slack поврежден: сохраните его заново: {where}",
+    "that is not a bot token: copy the app's Bot User OAuth Token, which starts with xoxb-":
+        "это не токен бота: скопируйте Bot User OAuth Token приложения, он начинается с xoxb-",
+    "that does not look like a Slack bot token": "это не похоже на токен бота Slack",
+    "the token could not be saved in the Keychain": "токен не удалось сохранить в Связке ключей",
+    "the token could not be removed from the Keychain": "токен не удалось удалить из Связки ключей",
+    "the certificate of {host} could not be checked: {why}": "сертификат {host} не удалось проверить: {why}",
+    "the BMeet app is not in {dest}: add it to the channel (/invite and the app's name)":
+        "приложения BMeet нет в {dest}: добавьте его в канал (/invite и имя приложения)",
+    "Slack has no {dest} that the app can see: check the ID or link, and add the app to a private channel":
+        "в Slack нет {dest}, видимого приложению: проверьте ID или ссылку, в закрытый канал добавьте приложение",
+    "{dest} is archived": "{dest} в архиве",
+    "{dest} is a link to a message, not to a channel: copy the channel's link (docs/slack.md)":
+        "{dest} ведет на сообщение, а не на канал: скопируйте ссылку на канал (docs/slack.md)",
+    "Slack gave an answer BMeet does not know": "Slack дал ответ, которого BMeet не знает",
+    "Slack refused the token, or it was revoked: make a new one and save it in {where}":
+        "Slack отклонил токен или он отозван: создайте новый и сохраните его: {where}",
+    "the Slack app lacks the {scope} permission: add it under OAuth & Permissions and reinstall the app":
+        "у приложения Slack нет разрешения {scope}: добавьте его в разделе OAuth & Permissions и "
+        "переустановите приложение",
+    "the Slack app's Messages tab is off: turn it on under App Home, then try again":
+        "вкладка Messages приложения Slack выключена: включите ее в разделе App Home и попробуйте еще раз",
+    "Slack asks to slow down: try again in {seconds} s": "Slack просит отправлять реже: попробуйте через {seconds} с",
+    "Slack refused the message: {why}": "Slack отклонил сообщение: {why}",
+    "only {sent} of {total} parts arrived in {dest}: {why}":
+        "в {dest} дошла только часть сообщения ({sent} из {total}): {why}",
+    "The token works in {workspace}, but no test line was sent: {why}":
+        "Токен работает в {workspace}, но тестовая строка не отправлена: {why}",
+    "slack-me is empty: set your own member ID in {where}": "slack-me не заполнен: укажите свой ID участника: {where}",
+    "Slack's answer did not say where the first part is, so the other {left} were not sent":
+        "Slack не сообщил, где первая часть, поэтому остальные ({left}) не отправлены",
+    "The connection works: a test message went to {me}": "Соединение работает: тестовое сообщение отправлено: {me}",
     # -- summaries (bmeet-summarize: its reasons, details and notifications)
     "Settings → Summaries": "Настройки → Резюме",
     "the settings files (docs/summaries.md)": "файлы настроек (docs/summaries.md)",
     "Meeting summary not made": "Резюме встречи не составлено",
+    # -- notes (bmeet-notes: its check and save failures)
+    "Meeting note not saved": "Заметка о встрече не сохранена",
+    "No notes folder is set.": "Папка заметок не задана.",
+    "The notes folder is ready.": "Папка заметок готова.",
+    "Use an absolute path or start the notes folder with ~/.": "Укажите абсолютный путь или начните его с ~/.",
+    "The notes folder cannot be inside the meetings folder: {folder}":
+        "Папка заметок не может быть внутри папки встреч: {folder}",
+    "The notes folder does not exist or is not a folder: {folder}":
+        "Папка заметок не найдена или по этому пути находится файл: {folder}",
+    "The notes folder is not writable: {folder}": "Нет доступа на запись в папку заметок: {folder}",
+    "The follow-up could not be read: {file}": "Не удалось прочитать резюме встречи: {file}",
+    "Reading the follow-up took too long: {file}": "Чтение резюме заняло слишком много времени: {file}",
+    "The follow-up reader returned an unreadable result: {file}":
+        "Не удалось разобрать данные резюме: {file}",
+    "Expected a file, but this is not a regular file: {file}": "Ожидался обычный файл: {file}",
+    "Unexpected error while saving the meeting note.": "Непредвиденная ошибка при сохранении заметки о встрече.",
+    "The meeting has no usable date: {file}": "Не удалось прочитать дату встречи: {file}",
+    "The meeting note was edited and was left alone: {file}":
+        "Заметка о встрече была изменена. BMeet ее не тронул: {file}",
+    "The meeting note is no longer in the notes folder: {file}": "Заметки о встрече больше нет в папке: {file}",
+    "The tasks note kept changing and was left alone: {file}":
+        "Заметка с задачами менялась во время записи. BMeet ее не тронул: {file}",
+    "The notes record could not be read: {file}. Move it away to start a new record; saved notes stay as they are.":
+        "Не удалось прочитать учет заметок: {file}. Переместите этот файл, чтобы начать новый учет. "
+        "Сохраненные заметки останутся как есть.",
+    "The notes record changed while saving. Try again.": "Учет заметок изменился во время записи. Попробуйте еще раз.",
+    "{file} could not be accessed: {why}": "Нет доступа к {file}: {why}",
+    "summary-format.md is missing: set it in {where}": "Файл summary-format.md не найден. Создайте его: {where}",
+    "summary-format.md is not a regular file: check it in {where}":
+        "summary-format.md не обычный файл. Проверьте его: {where}",
+    "summary-format.md cannot be read: check the file and its permissions in {where}":
+        "Не удалось прочитать summary-format.md. Проверьте файл и права доступа: {where}",
+    "summary-format.md is not valid UTF-8: save it as UTF-8 in {where}":
+        "Файл summary-format.md не в кодировке UTF-8. Сохраните его в UTF-8: {where}",
+    "summary-format.md must have at most {chars} characters: shorten it in {where}":
+        "В файле summary-format.md должно быть не больше {chars} символов. Сократите его: {where}",
+    "summary-format.md is empty: write a format in {where}":
+        "Файл summary-format.md пуст. Запишите в него формат: {where}",
+    "summary-format.md contains a NUL character: remove it in {where}":
+        "В файле summary-format.md есть нулевой символ. Удалите его: {where}",
+    "the file has no summary": "В файле нет резюме",
+    "could not start {program}: {why}": "Не удалось запустить {program}: {why}",
     "{file}: {reason}": "{file}: {reason}",
     "an unexpected error: {why}": "непредвиденная ошибка: {why}",
     "{program} failed: {why}": "{program}: ошибка: {why}",

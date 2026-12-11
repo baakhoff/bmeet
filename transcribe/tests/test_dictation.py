@@ -333,6 +333,39 @@ while True:
             nt.MicSource.COMMAND = old
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_pipe_closed_just_after_the_stop_limit_keeps_the_audio(self):
+        # The recorder keeps sending until just before the limit and closes its pipe shortly
+        # after it. Use a clock and a stand-in for select so the order does not depend on load.
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb", buffering=0) as stdout, os.fdopen(write_fd, "wb", buffering=0) as writer:
+            proc = mock.Mock(stdout=stdout)
+            proc.poll.side_effect = lambda: 0 if writer.closed else None
+            now = 0.0
+            events = [(0.5, b"\x01\x00"), (1.25, b"\x02\x00"), (1.75, b"\x03\x00"), (2.25, None)]
+
+            def ready(readers, _writers, _errors, timeout):
+                nonlocal now
+                at, data = events[0]
+                if now + timeout < at:
+                    now += timeout
+                    return [], [], []
+                events.pop(0)
+                now = at
+                if data is None:
+                    writer.close()
+                else:
+                    writer.write(data)
+                return readers, [], []
+
+            with mock.patch.object(nt.subprocess, "Popen", return_value=proc), \
+                 mock.patch.object(nt.time, "monotonic", side_effect=lambda: now), \
+                 mock.patch.object(nt.select, "select", side_effect=ready):
+                mic = nt.MicSource()
+                mic.STOP_LIMIT, mic.STOP_STALL = 2.0, 1.0
+                self.assertEqual(mic.close().tolist(), [1 / 32768, 2 / 32768, 3 / 32768])
+                self.assertFalse(events)
+                proc.kill.assert_not_called()
+
 
 # A stand-in for the microphone's recorder (bmeet-record raw, pw-record): it "hears" the speech in
 # the folder it is given (said-N.wav for the Nth recording, else said.wav) at the speed in
@@ -580,6 +613,7 @@ sys.exit(nt.dictate_serve(args, Engines()))
         # (the setting from a folder of this test's own, never your ~/.config/bmeet; on a Mac a
         # runtime folder of its own too, never the running BMeet's)
         self.env = dict(os.environ, XDG_CONFIG_HOME=str(self.tmp / "config"), BMEET_RUNTIME_ROOT=str(self.tmp / "run"))
+        self.pending = {}
         for k in ("BMEET_UNLOAD_AFTER_SECONDS", "HARNESS_PRESSURE", "HARNESS_TICK"):
             self.env.pop(k, None)
         (self.tmp / "config/bmeet").mkdir(parents=True)
@@ -633,17 +667,36 @@ sys.exit(nt.dictate_serve(args, Engines()))
         return write_wav(self.tmp / "said.wav", speech.x)
 
     def read_until(self, proc, key: str, timeout: float = 15.0) -> list[dict]:
+        # select sees the pipe, not bytes a buffered readline has already taken from it.
+        stdout = proc.stdout
+        pending = self.pending.pop(stdout, b"")
         out, end = [], time.monotonic() + timeout
         while time.monotonic() < end:
-            if not select.select([proc.stdout], [], [], 0.2)[0]:
+            line, newline, rest = pending.partition(b"\n")
+            if newline:
+                pending = rest
+                out.append(json.loads(line))
+                if key in out[-1]:
+                    self.pending[stdout] = pending
+                    return out
                 continue
-            line = proc.stdout.readline()
-            if not line:
+            if not select.select([stdout], [], [], max(0.0, end - time.monotonic()))[0]:
                 break
-            out.append(json.loads(line))
-            if key in out[-1]:
-                return out
+            data = os.read(stdout.fileno(), 1 << 16)
+            if not data:
+                break
+            pending += data
         self.fail(f"no {key!r} event: {out}")
+
+    def test_read_until_does_not_wait_for_more_output_with_events_pending(self):
+        # A draft and done can reach the pipe before the test reads either. The engine is still
+        # alive but idle now, so keep the write end open without sending any more bytes.
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd) as stdout, os.fdopen(write_fd, "wb", buffering=0) as writer:
+            writer.write(b'{"draft":"Alpha"}\n{"done":true}\n{"ready":true}\n')
+            proc = mock.Mock(stdout=stdout)
+            self.assertEqual(self.read_until(proc, "done", timeout=1.0), [{"draft": "Alpha"}, {"done": True}])
+            self.assertEqual(self.read_until(proc, "ready", timeout=1.0), [{"ready": True}])
 
     # (a stop, a cancel and the end of stdin while the engine is busy: issue #46)
 

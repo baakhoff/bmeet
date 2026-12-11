@@ -1,16 +1,23 @@
 # BMeet
 
-Voice typing, meeting transcripts and file transcription for **KDE Plasma 6** and for
-**Macs with Apple silicon**. Whisper runs locally on the **Intel NPU** of Core Ultra laptops,
-or on the **Neural Engine** of an M1 or later. It's fast, it stays on your machine unless you turn on
-[meeting summaries](docs/summaries.md), and the
-CPU and GPU are left alone. On a Mac it is a menu bar app with ⌃⌥ shortcuts and a Settings
+Voice typing, meeting transcripts and file transcription for **Macs with Apple silicon** and
+for **KDE Plasma 6**. Whisper runs locally on the **Neural Engine** of an M1 or later, or on
+the **Intel NPU** of Core Ultra laptops. It's fast, the audio never leaves your machine, a
+meeting's text leaves it only when you turn on [meeting summaries](docs/summaries.md) or
+[Slack follow-ups](docs/slack.md), and the CPU and GPU are left alone. On a Mac it is a menu
+bar app with ⌃⌥ shortcuts and a Settings
 window, in English or Russian: see [docs/macos.md](docs/macos.md).
 
 [![CI](https://github.com/baakhoff/bmeet/actions/workflows/ci.yml/badge.svg)](https://github.com/baakhoff/bmeet/actions/workflows/ci.yml)
 [![Linux release](https://img.shields.io/github/v/release/baakhoff/bmeet?filter=v*&label=linux)](https://github.com/baakhoff/bmeet/releases/latest)
 [![macOS release](https://img.shields.io/github/v/release/baakhoff/bmeet?filter=macos-v*&label=macOS)](https://github.com/baakhoff/bmeet/releases?q=macos-v&expanded=true)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+> **Linux is not supported for now.** BMeet for Linux (KDE Plasma 6, Intel NPU) is not being
+> developed or tested at the moment, and no new Linux release is planned until that changes:
+> the work goes into BMeet for macOS. The code stays here and the latest Linux release still
+> installs as described below, but new features may be Mac-only and problems on Linux are not
+> being fixed for now.
 
 ![BMeet app](docs/screenshot.png)
 
@@ -29,7 +36,9 @@ window, in English or Russian: see [docs/macos.md](docs/macos.md).
   - **Title:** *Rename…* in the app (or F2) changes a meeting's title, "Meeting 2026-11-30 14:37" until you do. The transcript's first line changes with it and nothing else in the file does; the files keep their date-time names. Not while the meeting records or is being saved, its speakers are being told apart, or the app is making its summary ([docs/voxtype.md](docs/voxtype.md#meeting-mode)).
   - **Names:** *Name speakers…* in the app turns *Person 1* into *Viktor*. If you let it remember voices, later meetings call Viktor by name on their own.
   - **Muted means muted:** with the small Chrome extension loaded, what you say while muted in Google Meet or a Slack huddle is left out of the transcript (see [Chrome extension](#chrome-extension)).
-- **Meeting summaries, off until you turn them on:** once a transcript is final, BMeet can add a summary above it (overview, decisions, action items, open questions, in the meeting's language), made by the AI you already pay for: your Claude subscription (through the Claude Code you installed), your ChatGPT subscription (through Codex) or an Anthropic or OpenAI API key. On a Mac, Settings → Summaries sets it up; the window's *Summarise* does one on request. It is the one feature that sends something off your computer: the transcript's text, and only then ([docs/summaries.md](docs/summaries.md), [Privacy](#privacy)).
+- **Meeting summaries, off until you turn them on:** once a transcript is final, BMeet can add a summary above it (overview, decisions, action items, open questions, in the meeting's language), made by the AI you already pay for: your Claude subscription (through the Claude Code you installed), your ChatGPT subscription (through Codex) or an Anthropic or OpenAI API key. On a Mac, Settings → Summaries sets it up; the window's *Summarise* does one on request. Choose a detailed follow-up by topic with a task register and a short version, or write your own format. This sends text off your computer only when summaries are on ([docs/summaries.md](docs/summaries.md), [Privacy](#privacy)).
+- **Meeting follow-ups in your notes:** choose a Markdown folder, including an Obsidian vault, and BMeet saves each follow-up there and adds its tasks to one checklist ([docs/notes.md](docs/notes.md)).
+- **Follow-ups in Slack, off until you turn them on:** send a meeting's summary to a Slack channel or person you choose, or have each one sent by itself to the member ID you set as your own, ready to forward, through a Slack app you make in your own workspace ([docs/slack.md](docs/slack.md)).
 - **In-person meetings:** press **Meta+Alt+Shift+M** (or *In person* in the app or widget) for a meeting in the room. Only your microphone is recorded, and the voices on it are told apart: **You**, **Person 1**, **Person 2**, … BMeet knows your voice from your online meetings, and remembered people get their names.
 - **File transcription:**
   - Run `npu-transcribe talk.mp4`, or right-click a file in Dolphin → *Transcribe (NPU)*. You get `.srt` subtitles and a readable `.md` transcript.
@@ -58,10 +67,11 @@ BMeet adds:
 ## Requirements
 
 **Mac:** Apple silicon (M1 or later), macOS 14.2 or later, the Command Line Tools
-(`xcode-select --install`) and [Homebrew](https://brew.sh); about 5 GB of disk. Everything
-below about Linux has its Mac counterpart in [docs/macos.md](docs/macos.md).
+(`xcode-select --install`) and [Homebrew](https://brew.sh); about 5 GB of disk. The rest of
+this page describes BMeet for Linux, which is not supported for now; the Mac guide is
+[docs/macos.md](docs/macos.md).
 
-**Linux:**
+**Linux** (not supported for now):
 
 - **CPU:** an Intel Core Ultra with an NPU (`/dev/accel/accel0`).
   - Tested on Lunar Lake (Core Ultra 7 258V).
@@ -71,6 +81,8 @@ below about Linux has its Mac counterpart in [docs/macos.md](docs/macos.md).
 - **Disk and network:** about 7 GB of free disk space, and internet access for the first install (~2.2 GB of downloads).
 
 ## Install
+
+BMeet for Linux is not supported for now (see the notice above).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/baakhoff/bmeet/main/install.sh | bash
@@ -171,6 +183,7 @@ the meeting being recorded, in RAM, and nowhere else. Without the extension, not
 ## Configure
 
 - **Dictation languages:** `~/.config/bmeet/languages`, for example `en de fr`. They are also the languages the app's *Transcribe a file* offers, next to *Detect automatically*. On a Mac, `~/.config/bmeet/language` may say `auto` (*Automatic*, with two or more languages): BMeet picks one of them for each dictation; `bmeet-ctl lang auto` sets it, and Linux keeps one fixed language.
+- **Meeting language:** `~/.config/bmeet/meeting-language` says `auto` (default) or a code like `ru` to use for the live transcript and the speaker pass without detection. On a Mac, automatic speaker passes listen across the recording, not just at the start.
 - **Features you don't use:** `~/.config/bmeet/dictation`, `meetings`, `in-person-meetings` and `file-transcription` each say `on` (the default) or `off`. A feature that is off disappears from the app while it is open: its buttons, its *Transcribe a file* page, its shortcuts in the app. What it made stays listed under *Meetings* and *Transcribed files*. `bmeet-ctl dictate` and `bmeet-ctl lang` then refuse, and so does `bmeet-ctl meeting start`; a meeting that runs can still be stopped. A refusal says why and exits with status 3.
 - **Interface language:** `~/.config/bmeet/interface-language` says `system` (the default: the first of your system's languages that is English or Russian, else English; on Linux the locale, `LC_ALL`, `LC_MESSAGES` or `LANG`), `en` or `ru`. The app, and on a Mac the meeting notifications, speak it; command-line output and transcripts stay English. After a change, the open app offers **Restart**.
 - **Text while you speak:** `~/.config/bmeet/live-dictation` says `on`, `panel` or `off` (the default on Linux, see above; on a Mac the default is `on`, as BMeet.app and `bmeet-ctl` read it).
@@ -184,8 +197,9 @@ the meeting being recorded, in RAM, and nowhere else. Without the extension, not
 
 ## Privacy
 
-- **Local only:** audio is transcribed on your machine, and nothing is uploaded. The one exception is meeting summaries, below.
-- **Meeting summaries (off until you turn them on):** the only feature that sends something off your computer. When you turn it on, each finished meeting's transcript text goes to Anthropic (Claude, or an Anthropic API key) or to OpenAI (ChatGPT through Codex, or an OpenAI API key), whichever you chose, under your own account and its terms. The audio and the voices never leave the computer. BMeet runs the `claude` you installed and signed in to with no tools and, through Claude Code's own `--safe-mode`, none of your own settings or memory, or the `codex` you installed in its read-only sandbox (which can still read files), and never reads their logins; API keys stay in the Keychain (on Linux a file only you can read). The summary is written into the meeting's own file. `echo off > ~/.config/bmeet/summary` (or Settings → Summaries on a Mac) stops it ([docs/summaries.md](docs/summaries.md)).
+- **Local only:** audio is transcribed on your machine, and nothing is uploaded. The exceptions are meeting summaries and Slack follow-ups, below, both off until you turn them on.
+- **Meeting summaries (off until you turn them on):** when you turn them on, the transcript text of each meeting summarised (by itself once it is final, unless `summary-auto` is `off`, or when you ask for one) goes to Anthropic (Claude, or an Anthropic API key) or to OpenAI (ChatGPT through Codex, or an OpenAI API key), whichever you chose, under your own account and its terms, with the summary format's text (your own, if you wrote one) and your name from `name` when you set it. The audio and the voices never leave the computer. BMeet runs the `claude` you installed and signed in to with no tools and, through Claude Code's own `--safe-mode`, none of your own settings or memory, or the `codex` you installed in its read-only sandbox (which can still read files), and never reads their logins; API keys stay in the Keychain (on Linux a file only you can read). The summary is written into the meeting's own file. `echo off > ~/.config/bmeet/summary` (or Settings → Summaries on a Mac) stops it ([docs/summaries.md](docs/summaries.md)).
+- **Slack follow-ups (off until you turn them on):** BMeet sends a meeting's title, date and summary (its short version when it has one, never the transcript) to Slack only through an app you make in your own workspace, and only where you say: to the channel or person you name for that one meeting, or, when each summary is sent by itself, to the member ID you set as your own. Nothing in a summary can notify a channel or anyone you did not list, a link always shows where it goes, and anything in it shaped like a Slack token is sent as `(token)`. The app's token is saved in the Keychain (on Linux in a file only your user can read), is sent only to `slack.com`, and is never in a settings file, a command line or a message ([docs/slack.md](docs/slack.md)).
 - **Update check:** once a day, BMeet asks GitHub for the list of its releases, a plain request with no data about you or your use of BMeet. GitHub sees your IP address, as with any website. To turn it off: `echo off > ~/.config/bmeet/update-check`, or on a Mac Settings → General (`bmeet-ctl update` still works).
 - **Meetings:** only the text is stored.
   - To tell the speakers apart, the meeting audio is recorded into RAM (`$XDG_RUNTIME_DIR`, a tmpfs; ~230 MB per hour) while the meeting runs. It is deleted as soon as the speaker pass ends, whether it succeeds, fails or is stopped. A logout or reboot clears it too.

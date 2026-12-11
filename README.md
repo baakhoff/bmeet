@@ -1,8 +1,8 @@
 # BMeet
 
-Voice typing, meeting transcripts and file transcription for **KDE Plasma 6** and for
-**Macs with Apple silicon**. Whisper runs locally on the **Intel NPU** of Core Ultra laptops,
-or on the **Neural Engine** of an M1 or later. It's fast, it stays on your machine unless you turn on
+Voice typing, meeting transcripts and file transcription for **Macs with Apple silicon** and
+for **KDE Plasma 6**. Whisper runs locally on the **Neural Engine** of an M1 or later, or on
+the **Intel NPU** of Core Ultra laptops. It's fast, it stays on your machine unless you turn on
 [meeting summaries](docs/summaries.md), and the
 CPU and GPU are left alone. On a Mac it is a menu bar app with ⌃⌥ shortcuts and a Settings
 window, in English or Russian: see [docs/macos.md](docs/macos.md).
@@ -11,6 +11,12 @@ window, in English or Russian: see [docs/macos.md](docs/macos.md).
 [![Linux release](https://img.shields.io/github/v/release/baakhoff/bmeet?filter=v*&label=linux)](https://github.com/baakhoff/bmeet/releases/latest)
 [![macOS release](https://img.shields.io/github/v/release/baakhoff/bmeet?filter=macos-v*&label=macOS)](https://github.com/baakhoff/bmeet/releases?q=macos-v&expanded=true)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+> **Linux is not supported for now.** BMeet for Linux (KDE Plasma 6, Intel NPU) is not being
+> developed or tested at the moment, and no new Linux release is planned until that changes:
+> the work goes into BMeet for macOS. The code stays here and the latest Linux release still
+> installs as described below, but new features may be Mac-only and problems on Linux are not
+> being fixed for now.
 
 ![BMeet app](docs/screenshot.png)
 
@@ -59,10 +65,11 @@ BMeet adds:
 ## Requirements
 
 **Mac:** Apple silicon (M1 or later), macOS 14.2 or later, the Command Line Tools
-(`xcode-select --install`) and [Homebrew](https://brew.sh); about 5 GB of disk. Everything
-below about Linux has its Mac counterpart in [docs/macos.md](docs/macos.md).
+(`xcode-select --install`) and [Homebrew](https://brew.sh); about 5 GB of disk. The rest of
+this page describes BMeet for Linux, which is not supported for now; the Mac guide is
+[docs/macos.md](docs/macos.md).
 
-**Linux:**
+**Linux** (not supported for now):
 
 - **CPU:** an Intel Core Ultra with an NPU (`/dev/accel/accel0`).
   - Tested on Lunar Lake (Core Ultra 7 258V).
@@ -72,6 +79,8 @@ below about Linux has its Mac counterpart in [docs/macos.md](docs/macos.md).
 - **Disk and network:** about 7 GB of free disk space, and internet access for the first install (~2.2 GB of downloads).
 
 ## Install
+
+BMeet for Linux is not supported for now (see the notice above).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/baakhoff/bmeet/main/install.sh | bash
@@ -172,6 +181,7 @@ the meeting being recorded, in RAM, and nowhere else. Without the extension, not
 ## Configure
 
 - **Dictation languages:** `~/.config/bmeet/languages`, for example `en de fr`. They are also the languages the app's *Transcribe a file* offers, next to *Detect automatically*. On a Mac, `~/.config/bmeet/language` may say `auto` (*Automatic*, with two or more languages): BMeet picks one of them for each dictation; `bmeet-ctl lang auto` sets it, and Linux keeps one fixed language.
+- **Meeting language:** `~/.config/bmeet/meeting-language` says `auto` (default) or a code like `ru` to use for the live transcript and the speaker pass without detection. On a Mac, automatic speaker passes listen across the recording, not just at the start.
 - **Features you don't use:** `~/.config/bmeet/dictation`, `meetings`, `in-person-meetings` and `file-transcription` each say `on` (the default) or `off`. A feature that is off disappears from the app while it is open: its buttons, its *Transcribe a file* page, its shortcuts in the app. What it made stays listed under *Meetings* and *Transcribed files*. `bmeet-ctl dictate` and `bmeet-ctl lang` then refuse, and so does `bmeet-ctl meeting start`; a meeting that runs can still be stopped. A refusal says why and exits with status 3.
 - **Interface language:** `~/.config/bmeet/interface-language` says `system` (the default: the first of your system's languages that is English or Russian, else English; on Linux the locale, `LC_ALL`, `LC_MESSAGES` or `LANG`), `en` or `ru`. The app, and on a Mac the meeting notifications, speak it; command-line output and transcripts stay English. After a change, the open app offers **Restart**.
 - **Text while you speak:** `~/.config/bmeet/live-dictation` says `on`, `panel` or `off` (the default on Linux, see above; on a Mac the default is `on`, as BMeet.app and `bmeet-ctl` read it).

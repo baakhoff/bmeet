@@ -10,14 +10,19 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 ## [Unreleased]
 
 ### Added
-- **Choose how BMeet summarises a meeting:** put `detailed` in `~/.config/bmeet/summary-format` for a follow-up by topic with time ranges, tasks and a short version, or choose `custom` and write `summary-format.md` in the same folder. The default is unchanged. Put your name in `name` to use it instead of “You”. Read a saved follow-up without contacting a model with `bmeet-summarize --print FILE.md [--json]` ([#55](https://github.com/baakhoff/bmeet/pull/55)).
 - **Save meeting follow-ups to your notes:** put an existing folder (an Obsidian vault or any Markdown folder) in `~/.config/bmeet/notes-folder`. BMeet saves a note after each summary and collects checkbox tasks in `Meeting tasks.md` without changing the tasks you already have. See [how to set it up](https://github.com/baakhoff/bmeet/blob/main/docs/notes.md) ([#56](https://github.com/baakhoff/bmeet/pull/56)).
+
+## [0.12.0] - 2026-12-11
+
+### Added
+- **Choose how BMeet summarises a meeting:** put `detailed` in `~/.config/bmeet/summary-format` for a follow-up by topic with time ranges, tasks and a short version, or choose `custom` and write `summary-format.md` in the same folder. The default is unchanged. Put your name in `name` to use it instead of “You”. Read a saved follow-up without contacting a model with `bmeet-summarize --print FILE.md [--json]` ([#55](https://github.com/baakhoff/bmeet/pull/55)).
 
 ### Fixed
 - **Six of the BMeet window's icons were missing:** *Rename…* (in a meeting's menu and the toolbar), *What's New* and *Update…* in the update banner, and the done, cancelled and queued marks in *Transcribe a file*'s list had none. The installer draws the window's icons from SF Symbols, and these six names were not in its table (`macos/tools/make-symbols.swift`). They are now a pencil, an ⓘ, a down arrow, a check, a cross and a clock, and they appear once the update has installed them. A test now fails when the window asks for an icon that has no SF Symbol ([#41](https://github.com/baakhoff/bmeet/issues/41)).
 - **Summarising could erase transcript text:** with a `## Summary` heading typed into a transcript, the next summary, the automatic one too, deleted everything from that heading to the next `## ` heading or the end of the file; and a reply with a bare `##` line left part of the old summary behind, to be read as transcript the next time. BMeet now replaces only its own `## Summary` above `## Transcript`, sends the transcript whole and never changes it ([#47](https://github.com/baakhoff/bmeet/issues/47)).
 - **Naming speakers could erase a summary:** *Name speakers…* wrote back the transcript as it was when its dialog opened, so a summary (the automatic one starts just as the dialog becomes available) or an edit from another app saved meanwhile was lost without a word. It now reads the file again at *OK*; if it is not what the dialog was opened on, nothing is saved, no voices are remembered and a message says so. A transcript that is read-only, or that the window cannot read whole as UTF-8 (the window reads 16 MiB), is refused before the dialog opens instead of being cut or changed, and *Name speakers…* is greyed out, with the reason, while the window makes a summary of that meeting ([#48](https://github.com/baakhoff/bmeet/issues/48)).
 - **The microphone stayed on after Stop or Cancel while the speech model was loading:** when *Free memory after* had released the model (after 5 minutes by default), or at the first dictation after an update, Stop and Cancel only took effect once the model was loaded again, seconds or minutes later. Until then BMeet went on recording: words said after Stop were pasted too, and after Cancel the menu said the dictation was over while the microphone was still on. A Whisper server that never answered kept a dictation *Transcribing* for good. Now Stop and Cancel turn the microphone off the moment you press them: after Stop, what you said up to it is pasted once the model is there, and nothing after it; after Cancel nothing is pasted, also when the load ends later. A dictation now gives the Whisper server 10 minutes to load the model and 60 seconds for a short request, with more time if a request carries more than 30 seconds of audio. If it does not answer in time, BMeet shows *Dictation failed* and turns the microphone off. A recorder that is slow to hand over what it holds at Stop loses nothing, and Russian dictation no longer drops what came after the first 30 seconds of sound that had piled up before the engine heard it ([#46](https://github.com/baakhoff/bmeet/issues/46)).
+- **A few words at the start could put a whole meeting in the wrong language:** the speaker pass now listens across the recording. To fix the language yourself, put a code like `ru` in `~/.config/bmeet/meeting-language`; the live transcript and speaker pass will both use it without detection ([#59](https://github.com/baakhoff/bmeet/pull/59)).
 
 ## [0.11.0] - 2026-12-02
 
@@ -201,7 +206,8 @@ curl -fsSL https://raw.githubusercontent.com/baakhoff/bmeet/main/install.sh | ba
   - bmeet-ctl's commands to BMeet.app.
 - **The app's tests on a Mac:** they run there too (`BMEET_PLATFORM=linux` runs the Linux window with its fake voxtype), and keep their files out of your own Trash.
 
-[Unreleased]: https://github.com/baakhoff/bmeet/compare/macos-v0.11.0...main
+[Unreleased]: https://github.com/baakhoff/bmeet/compare/macos-v0.12.0...main
+[0.12.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.12.0
 [0.11.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.11.0
 [0.10.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.10.0
 [0.9.1]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.9.1

@@ -1,5 +1,7 @@
 # Troubleshooting
 
+BMeet for Linux is not supported for now: see the [notice in the README](../README.md).
+
 Start with the health check. It changes nothing except a temporary WAV file:
 
 ```bash

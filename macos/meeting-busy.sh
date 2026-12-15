@@ -94,3 +94,29 @@ meeting_release() {
         /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 126' 5 "$1" -I "$2" release "$$" >/dev/null 2>&1 || true
     fi
 }
+
+# reserve_when_idle PYTHON RUNNER RUN_DIR SECONDS: reserves BMeet (meeting_reserve) once a stop
+# that is still saving, or a speaker pass, has finished (wait_while_busy), for up to SECONDS.
+# Status 0: reserved; 1: a meeting is being recorded; 2: no reservation to be had (as
+# meeting_reserve: nothing was waited for); 3: still saving at the deadline; 4: another installer
+# or uninstaller holds it.
+reserve_when_idle() {
+    local deadline=$((SECONDS + $4)) status remaining
+    while :; do
+        status=0
+        meeting_reserve "$1" "$2" || status=$?
+        [ "$status" -eq 3 ] || return "$status"
+        case "$(head -n1 "$3/meeting_state" 2>/dev/null || echo idle)" in
+            recording|paused) return 1 ;;
+        esac
+        remaining=$((deadline - SECONDS))
+        [ "$remaining" -gt 0 ] || return 3
+        if ! wait_while_busy "$1" "$2" "$3" "$remaining"; then
+            case "$(head -n1 "$3/meeting_state" 2>/dev/null || echo idle)" in
+                recording|paused) return 1 ;;
+            esac
+            return 3
+        fi
+        sleep 1   # (refused while a start or stop held meeting.lock: it has let go by now, or is busy)
+    done
+}

@@ -32,14 +32,18 @@ main() {
 
     local src
     src="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    # On the way out: a BMeet.app that step 4 quit is opened again if a later step failed
+    # On the way out: the reservation step 3 took is given back (BMEET_RESERVED: the installed
+    # bmeet-meeting's folder), a BMeet.app that step 4 quit is opened again if a later step failed
     # (BMEET_REOPEN), and the release that install.sh downloaded is deleted
     BMEET_REOPEN=""
+    BMEET_RESERVED=""
+    bmeet_exit=0
     local clean=":"
     if [ -n "${BMEET_TMP:-}" ] && [ "$src" = "$(cd "$BMEET_TMP" && pwd)" ]; then
         clean='rm -rf "$BMEET_TMP"'
     fi
-    trap '[ $? -eq 0 ] || [ -z "$BMEET_REOPEN" ] || open -g "$BMEET_REOPEN" >/dev/null 2>&1 || true; '"$clean" EXIT
+    trap 'bmeet_exit=$?; [ -z "$BMEET_RESERVED" ] || meeting_release "$BMEET_RESERVED/venv/bin/python" "$BMEET_RESERVED/src/macos/bmeet-meeting"; '\
+'[ "$bmeet_exit" -eq 0 ] || [ -z "$BMEET_REOPEN" ] || open -g "$BMEET_REOPEN" >/dev/null 2>&1 || true; '"$clean" EXIT
     local VERSION
     VERSION="$(cat "$src/macos/VERSION")"   # BMeet for macOS's own release line (docs/releasing.md)
     local data="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -160,9 +164,10 @@ main() {
     case "$(head -n1 "$run_dir/meeting_state" 2>/dev/null || echo idle)" in
         recording|paused) die "a meeting is being recorded - stop it first (⌃⌥M), then run this again once BMeet says it is saved" ;;
     esac
-    # ...or still being saved, or cut short before it was, or its speaker pass runs: step 4 quits
-    # BMeet.app and may replace the Whisper server. The installed bmeet-meeting knows; when it
-    # cannot say (one older than `busy`, or none), meeting_busy looks at what it leaves behind.
+    # ...or still being saved, or cut short before it was, or its speaker pass runs: steps 3 and 4
+    # replace what a meeting runs on. The installed bmeet-meeting knows; when it cannot say (one
+    # older than `busy`, or none), meeting_busy looks at what it leaves behind. (Step 3 asks again,
+    # and reserves BMeet, before it replaces anything.)
     if meeting_busy "$ROOT/venv/bin/python" "$ROOT/src/macos/bmeet-meeting" "$run_dir"; then
         die "BMeet is still saving a meeting or telling its speakers apart - run this again in a few minutes (if it still says so, run bmeet-ctl meeting stop first)"
     fi
@@ -252,28 +257,42 @@ main() {
 
     # --- 3. program files and the Python environment ---------------------------------------
     step "Program files and Python packages"
+    # Reserved before the first file a meeting runs on is replaced (the program files, the Python
+    # environment, the recorder and the Whisper server): a stop that is still saving, or a speaker
+    # pass, is waited for first, and from then on no meeting starts (BMeet.app, a hotkey,
+    # bmeet-ctl) until step 9 or the way out gives it back. A fresh install has nothing to
+    # reserve; an installed bmeet-meeting older than the reservation (0.12.0 and before) cannot
+    # take it: then this goes on as those versions did, and checks again in step 4.
+    local reserved=0
+    reserve_when_idle "$ROOT/venv/bin/python" "$ROOT/src/macos/bmeet-meeting" "$run_dir" 300 || reserved=$?   # [reserve]
+    case "$reserved" in
+        0) BMEET_RESERVED="$ROOT" ;;
+        1) die "a meeting was started while this ran - stop it (⌃⌥M), then run this again once BMeet says it is saved" ;;
+        3) die "BMeet is still saving a meeting or telling its speakers apart after 5 minutes - run this again later (if it still says so, run bmeet-ctl meeting stop first)" ;;
+        4) die "BMeet is being installed, updated or removed by another run of its installer - run this again once that is done" ;;
+    esac
     mkdir -p "$ROOT/bin" "$HOME/.local/share/npu-transcribe"
     # Only you: other accounts on this Mac may look into your home folder (unlike its Documents or
     # Library), and these hold meeting titles, voices and the transcription history
     chmod 700 "$ROOT" "$HOME/.local/share/npu-transcribe"
     local stage="$ROOT/.src.new"
-    rm -rf "$stage"
+    rm -rf "$stage"   # [replaces]
     mkdir -p "$stage"
     tar -C "$src" --exclude='tests' --exclude='__pycache__' --exclude='.work' --exclude='.build' \
         --exclude='macos/icons' -cf - VERSION LICENSE install.sh uninstall.sh voxtype transcribe bmeet macos \
         | tar -C "$stage" -xf -
-    rm -rf "$ROOT/src.old"
-    [ ! -d "$ROOT/src" ] || mv "$ROOT/src" "$ROOT/src.old"
-    mv "$stage" "$ROOT/src"
-    rm -rf "$ROOT/src.old"
+    rm -rf "$ROOT/src.old"   # [replaces]
+    [ ! -d "$ROOT/src" ] || mv "$ROOT/src" "$ROOT/src.old"   # [replaces]
+    mv "$stage" "$ROOT/src"   # [replaces]
+    rm -rf "$ROOT/src.old"   # [replaces]
     local build_src="$src"      # (Swift builds from the source tree; the build itself goes to the cache)
     src="$ROOT/src"
     ok "BMeet $VERSION in ${ROOT/#$HOME/~}"
     local venv="$ROOT/venv"
     if ! "$venv/bin/python" -c 'import platform, sys; sys.exit(sys.version_info[:2] != (3, 13) or platform.machine() != "arm64")' \
         2>/dev/null; then
-        rm -rf "$venv"
-        "$py" -m venv "$venv" >> "$LOG" 2>&1 || die "could not make a Python environment"
+        rm -rf "$venv"   # [replaces]
+        "$py" -m venv "$venv" >> "$LOG" 2>&1 || die "could not make a Python environment"   # [replaces]
     fi
     run "numpy, Core ML tools, ONNX Runtime, PyQt6, the summary SDKs" sh -c "'$venv/bin/python' -m pip install --disable-pip-version-check --upgrade pip \
         && '$venv/bin/python' -m pip install --disable-pip-version-check -r '$src/macos/requirements.txt' \
@@ -298,14 +317,14 @@ main() {
     local new_whisper=""
     if [ ! -x "$ROOT/bin/bmeet-whisper" ] || [ "$(cat "$ROOT/bin/.bmeet-whisper.stamp" 2>/dev/null)" != "$whisper_stamp" ]; then
         new_whisper=1
-        rm -rf "$HOME/Library/Caches/bmeet-whisper/com.apple.e5rt.e5bundlecache"
-        install -m 0755 "$out/bmeet-whisper" "$ROOT/bin/bmeet-whisper.new"
-        mv -f "$ROOT/bin/bmeet-whisper.new" "$ROOT/bin/bmeet-whisper"
-        echo "$whisper_stamp" > "$ROOT/bin/.bmeet-whisper.stamp"
+        rm -rf "$HOME/Library/Caches/bmeet-whisper/com.apple.e5rt.e5bundlecache"   # [replaces]
+        install -m 0755 "$out/bmeet-whisper" "$ROOT/bin/bmeet-whisper.new"   # [replaces]
+        mv -f "$ROOT/bin/bmeet-whisper.new" "$ROOT/bin/bmeet-whisper"   # [replaces]
+        echo "$whisper_stamp" > "$ROOT/bin/.bmeet-whisper.stamp"   # [replaces]
     fi
-    rm -f "$ROOT/bin/bmeet-whisper.built"   # (how 0.9.0's first builds decided it)
-    install -m 0755 "$out/bmeet-record" "$ROOT/bin/bmeet-record.new"
-    mv -f "$ROOT/bin/bmeet-record.new" "$ROOT/bin/bmeet-record"
+    rm -f "$ROOT/bin/bmeet-whisper.built"   # (how 0.9.0's first builds decided it) [replaces]
+    install -m 0755 "$out/bmeet-record" "$ROOT/bin/bmeet-record.new"   # [replaces]
+    mv -f "$ROOT/bin/bmeet-record.new" "$ROOT/bin/bmeet-record"   # [replaces]
     # Asked again: a meeting may have been started while this built (step 1 was minutes ago)
     case "$(head -n1 "$run_dir/meeting_state" 2>/dev/null || echo idle)" in
         recording|paused) die "a meeting was started while this ran - stop it (⌃⌥M), then run this again once BMeet says it is saved" ;;
@@ -313,17 +332,19 @@ main() {
     # An update: quit the running app first (SIGTERM: it quits as from its menu; an AppleScript
     # "quit" would have macOS ask whether this terminal may control BMeet).
     if pgrep -qf "$APP/Contents/MacOS/BMeet"; then
-        pkill -TERM -f "$APP/Contents/MacOS/BMeet" 2>/dev/null || true
+        pkill -TERM -f "$APP/Contents/MacOS/BMeet" 2>/dev/null || true   # [replaces]
         for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -qf "$APP/Contents/MacOS/BMeet" || break; sleep 0.3; done
-        pkill -KILL -f "$APP/Contents/MacOS/BMeet" 2>/dev/null || true
+        pkill -KILL -f "$APP/Contents/MacOS/BMeet" 2>/dev/null || true   # [replaces]
         note "quit the running BMeet.app (it starts again at the end)"
         [ -z "$start" ] || BMEET_REOPEN="$APP"   # (or on the way out, should a later step fail)
     fi
     # BMeet.app is quit: no hotkey starts a meeting now. A stop that is still saving, or a speaker
-    # pass, uses the Whisper server: wait for it. (A start from bmeet-ctl in these seconds is not covered.)
+    # pass, uses the Whisper server: wait for it. (With BMeet reserved in step 3 none can be
+    # running; this is for an installed bmeet-meeting older than the reservation, as are the
+    # check above and the wait's seconds, when a start from bmeet-ctl is not covered.)
     wait_while_busy "$venv/bin/python" "$src/macos/bmeet-meeting" "$run_dir" 300 \
         || die "BMeet is still saving a meeting or telling its speakers apart after 5 minutes - run this again later (if it still says so, run bmeet-ctl meeting stop first)"
-    [ -z "$new_whisper" ] || pkill -f "$ROOT/bin/bmeet-whisper serve" 2>/dev/null || true   # (the next request starts the new one)
+    [ -z "$new_whisper" ] || pkill -f "$ROOT/bin/bmeet-whisper serve" 2>/dev/null || true   # (the next request starts the new one) [replaces]
     local stage_app="$CACHE/BMeet.app"
     local window="$stage_app/Contents/Helpers/BMeet Window.app"
     rm -rf "$stage_app"
@@ -355,13 +376,13 @@ main() {
     codesign --force --sign "$identity" "$window" >> "$LOG" 2>&1 || die "signing the BMeet window failed"
     codesign --force --sign "$identity" --identifier io.github.baakhoff.bmeet "$stage_app" >> "$LOG" 2>&1 \
         || die "signing BMeet.app failed"
-    codesign --force --sign "$identity" "$ROOT/bin/bmeet-record" >> "$LOG" 2>&1 || true
-    [ -z "$new_whisper" ] || codesign --force --sign "$identity" "$ROOT/bin/bmeet-whisper" >> "$LOG" 2>&1 || true
+    codesign --force --sign "$identity" "$ROOT/bin/bmeet-record" >> "$LOG" 2>&1 || true   # [replaces]
+    [ -z "$new_whisper" ] || codesign --force --sign "$identity" "$ROOT/bin/bmeet-whisper" >> "$LOG" 2>&1 || true   # [replaces]
     mkdir -p "$HOME/Applications"
-    rm -rf "$APP.old"
-    [ ! -d "$APP" ] || mv "$APP" "$APP.old"
-    mv "$stage_app" "$APP"
-    rm -rf "$APP.old"
+    rm -rf "$APP.old"   # [replaces]
+    [ ! -d "$APP" ] || mv "$APP" "$APP.old"   # [replaces]
+    mv "$stage_app" "$APP"   # [replaces]
+    rm -rf "$APP.old"   # [replaces]
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
         -f "$APP" >/dev/null 2>&1 || true
     ok "${APP/#$HOME/~}"
@@ -519,6 +540,11 @@ EOF
 
     # --- 9. start ---------------------------------------------------------------------------------
     step "Starting BMeet"
+    # BMeet is updated: meetings may start again
+    if [ -n "$BMEET_RESERVED" ]; then
+        meeting_release "$venv/bin/python" "$src/macos/bmeet-meeting"   # [release]
+        BMEET_RESERVED=""
+    fi
     /System/Library/CoreServices/pbs -update >/dev/null 2>&1 || true   # (Finder's Services menu)
     if [ -n "$start" ]; then
         open "$APP" && ok "BMeet is in your menu bar (the microphone)"

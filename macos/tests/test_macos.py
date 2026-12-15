@@ -1919,6 +1919,116 @@ class InstallerGuard(unittest.TestCase):
                         "after 5 minutes; the app and Chrome helper may already be removed"):
             self.assertIn(message, text)
 
+    def reserving(self, script: str) -> subprocess.CompletedProcess:
+        """`script` with a stand-in runner that answers `reserve` with the next of the statuses in
+        the file reserve-answers (the last one for ever) and `busy` likewise from busy-answers; each
+        question is written to the file asked."""
+        python = ('printf "%s\\n" "$3" >> asked; f="$3-answers"; a="$(head -n1 "$f")"; '
+                  '[ "$(wc -l < "$f")" -le 1 ] || { tail -n +2 "$f" > "$f.n"; mv "$f.n" "$f"; }; exit "$a"')
+        return self.sh(script, python)
+
+    def answers(self, reserve: str, busy: str = "1") -> None:
+        (self.tmp / "reserve-answers").write_text(reserve.replace(" ", "\n") + "\n")
+        (self.tmp / "busy-answers").write_text(busy.replace(" ", "\n") + "\n")
+
+    def asked(self) -> list[str]:
+        path = self.tmp / "asked"
+        asked = path.read_text().split() if path.exists() else []
+        path.unlink(missing_ok=True)
+        return asked
+
+    def test_the_update_reserves_once_a_save_is_done(self) -> None:
+        script = 's=0; reserve_when_idle "$PY" runner "$RUN" {} || s=$?; echo "$s"'
+        # granted at once; another installer holds it; a runner older than the reservation
+        for reserve, status in (("0", "0"), ("4", "4"), ("2", "2"), ("127", "2")):
+            with self.subTest(reserve=reserve):
+                self.answers(reserve)
+                r = self.reserving(script.format(300))
+                self.assertEqual((r.returncode, r.stdout), (0, f"{status}\n"), r.stderr)
+                self.assertEqual(self.asked(), ["reserve"])      # (nothing waited for)
+        # refused while a stop saves: waited for, then granted
+        self.answers("3 0", "0 1")
+        r = self.reserving(script.format(300))
+        self.assertEqual((r.returncode, r.stdout), (0, "0\n"), r.stderr)
+        self.assertEqual(self.asked(), ["reserve", "busy", "busy", "reserve"])
+        self.assertIn("waiting for it", r.stderr)
+        # refused as a meeting is being recorded
+        (self.run_dir / "meeting_state").write_text("recording\n")
+        self.answers("3")
+        r = self.reserving(script.format(300))
+        self.assertEqual((r.returncode, r.stdout), (0, "1\n"), r.stderr)
+        (self.run_dir / "meeting_state").write_text("idle\n")
+        # still saving at the deadline; refused for as long (a start or stop that holds the lock)
+        self.answers("3", "0")
+        r = self.reserving(script.format(0))
+        self.assertEqual((r.returncode, r.stdout), (0, "3\n"), r.stderr)
+        self.answers("3", "1")
+        began = time.monotonic()
+        r = self.reserving(script.format(2))
+        self.assertEqual((r.returncode, r.stdout), (0, "3\n"), r.stderr)
+        self.assertLess(time.monotonic() - began, 20)
+
+    def test_nothing_is_replaced_before_the_update_reserves(self) -> None:
+        # (read, not run: the update reserves, after waiting for a save, before the first step that
+        # replaces what a meeting runs on - each marked [replaces] - and gives it back in step 9 and
+        # on its way out, also after a failure)
+        text = (MACOS / "install.sh").read_text()
+        lines = text.splitlines()
+        [reserve] = [n for n, line in enumerate(lines) if line.rstrip().endswith("# [reserve]")]
+        self.assertIn("reserve_when_idle", lines[reserve])
+        replaces = [n for n, line in enumerate(lines) if line.rstrip().endswith("[replaces]")]
+        self.assertGreaterEqual(len(replaces), 20)
+        self.assertLess(reserve, min(replaces))
+        changing = [n for n, line in enumerate(lines) if not line.lstrip().startswith("#")
+                    and re.search(r"(^|[\s;{(|&])(rm|rmdir|mv|pkill|install -m|codesign|ln)\s", line)
+                    and n > text[:text.index('step "Checking this Mac"')].count("\n")]   # (not the helpers above)
+        self.assertLess(reserve, min(changing))
+        for step in ('tar -C "$src"', "pip install", '"$py" -m venv', "swift build -c release"):
+            self.assertLess(text.index("# [reserve]"), text.index(step), step)
+        [release] = [n for n, line in enumerate(lines) if line.rstrip().endswith("# [release]")]
+        self.assertLess(max(replaces), release)
+        self.assertLess(release, text[:text.index('open "$APP" &&')].count("\n"))
+        self.assertIn("meeting_release", lines[release])
+        trap = text[text.index("    trap 'bmeet_exit=$?"):text.index(" EXIT\n")]
+        self.assertIn('meeting_release "$BMEET_RESERVED/venv/bin/python" "$BMEET_RESERVED/src/macos/bmeet-meeting"', trap)
+        for message in ("a meeting is being recorded - stop it first (⌃⌥M)",
+                        "a meeting was started while this ran - stop it (⌃⌥M)",
+                        "BMeet is still saving a meeting or telling its speakers apart - run this again in a few minutes",
+                        "BMeet is still saving a meeting or telling its speakers apart after 5 minutes"):
+            self.assertIn(message, text)
+
+    def test_the_updates_way_out_gives_the_reservation_back(self) -> None:
+        # (install.sh's own EXIT trap, read from it and run here with stand-ins: the installed
+        # runner, which records what it is asked, and `open`)
+        text = (MACOS / "install.sh").read_text()
+        trap = text[text.index("    trap 'bmeet_exit=$?"):text.index(" EXIT\n") + len(" EXIT")]
+        root = self.tmp / "root"
+        (root / "venv/bin").mkdir(parents=True)
+        (root / "src/macos").mkdir(parents=True)
+        (root / "src/macos/bmeet-meeting").touch()
+        py = root / "venv/bin/python"
+        py.write_text(f'#!/bin/bash\nprintf "%s\\n" "$@" >> "{self.tmp}/asked"\n')
+        py.chmod(0o755)
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "open").write_text(f'#!/bin/bash\nprintf "%s\\n" "$@" >> "{self.tmp}/opened"\n')
+        (bin_dir / "open").chmod(0o755)
+        for reserved, reopen, end in (("1", "", "exit 1"), ("1", "1", "exit 130"), ("1", "1", "true"), ("", "1", "exit 1")):
+            with self.subTest(reserved=reserved, reopen=reopen, end=end):
+                (self.tmp / "opened").unlink(missing_ok=True)
+                body = (f'set -euo pipefail; . "$1"; PATH="$2:$PATH"; BMEET_RESERVED="{root if reserved else ""}"; '
+                        f'BMEET_REOPEN="{"/Apps/BMeet.app" if reopen else ""}"; clean=":"; {trap}\necho "$$"; {end}')
+                r = subprocess.run(["bash", "-c", body, "sh", str(MACOS / "meeting-busy.sh"), str(bin_dir)],
+                                   cwd=self.tmp, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, int(end.split()[1]) if end != "true" else 0, r.stderr)
+                asked = self.asked()
+                if reserved:
+                    self.assertEqual(asked, ["-I", str(root / "src/macos/bmeet-meeting"), "release", r.stdout.strip()])
+                else:
+                    self.assertEqual(asked, [])
+                opened = (self.tmp / "opened").read_text().split() if (self.tmp / "opened").exists() else []
+                self.assertEqual(opened, ["-g", "/Apps/BMeet.app"] if reopen and end != "true" else [])
+
 
 class RuntimeFolder(unittest.TestCase):
     def test_the_temp_folder_whatever_the_shell_says(self) -> None:

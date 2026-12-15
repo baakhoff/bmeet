@@ -895,10 +895,32 @@ class Sharing(Base):
                            "slack-auto", "slack-people", "slack-test")
         self.assertEqual(self.calls("slack"), [])
         self.assertEqual(list(self.f.config.iterdir()), [])
-        self.assertEqual(out["token_field"], "")
+        self.assertTrue(out["token_empty"])
         self.f.set("slack", "maybe")   # (only "on" is on, as bmeet-slack reads it)
         self.assertFalse(self.sharing()["slack"])
         self.assertEqual(self.calls("slack"), [])
+
+    def last_token_act(self, act: str, slack: str) -> dict:
+        """The check's output when `act` with the token is its last act: it says whether the field is
+        empty, and never what is in it (not in `sharing`, not in the page's texts, not on stderr)."""
+        self.f.set("slack", slack)
+        p = self.f.run("--settings-act", "page:sharing", f"{act}:{self.TOKEN}")
+        self.assertNotIn(self.TOKEN, p.stdout + p.stderr)
+        out = json.loads(p.stdout)
+        self.assertNotIn("token_field", out["sharing"])
+        self.assertNotIn(self.TOKEN, out["texts"])
+        return out["sharing"]
+
+    def test_the_check_never_shows_the_token_when_save_is_its_last_act(self) -> None:
+        # (with Slack off, Save cannot be clicked: the field keeps what the act put in it, unsaid)
+        self.assertFalse(self.last_token_act("slack-token", "off")["token_empty"])
+        self.assertEqual(self.calls("slack"), [])
+        self.assertTrue(self.last_token_act("slack-token", "on")["token_empty"])
+
+    def test_the_check_never_shows_the_token_when_return_is_its_last_act(self) -> None:
+        self.assertTrue(self.last_token_act("slack-token-return", "off")["token_empty"])
+        self.assertEqual(self.calls("slack"), [])
+        self.assertTrue(self.last_token_act("slack-token-return", "on")["token_empty"])
 
     def test_the_switch_writes_its_file_and_asks_the_tool(self) -> None:
         out = self.sharing("slack")
@@ -918,7 +940,7 @@ class Sharing(Base):
                 out = json.loads(p.stdout)["sharing"]
                 saves = [c for c in self.calls("slack") if "--set-token" in c["argv"]]
                 self.assertEqual(saves[-1], {"tool": "slack", "argv": ["--set-token", "--localized"], "stdin": self.TOKEN + "\n"})
-                self.assertEqual(out["token_field"], "")              # (the field is emptied at once)
+                self.assertTrue(out["token_empty"])                   # (the field is emptied at once)
                 self.assertEqual(out["token_placeholder"], "Token saved")
                 self.assertEqual(out["slack_status"], "✓ Ready")
                 self.assertNotIn(self.TOKEN, p.stdout + p.stderr)
@@ -932,8 +954,8 @@ class Sharing(Base):
         self.mode(token_fail=True)
         out = self.sharing(f"slack-token:{self.TOKEN}")
         self.assertEqual(out["test"], "✗ the token could not be saved in the Keychain")
-        self.assertEqual(out["token_field"], "")
-        self.assertEqual(self.sharing("slack-token:   ")["token_field"], "")   # (an empty one is not sent)
+        self.assertTrue(out["token_empty"])
+        self.assertTrue(self.sharing("slack-token:   ")["token_empty"])   # (an empty one is not sent)
         self.assertEqual(len([c for c in self.calls("slack") if "--set-token" in c["argv"]]), 1)
 
     def test_remove_takes_the_token_away(self) -> None:

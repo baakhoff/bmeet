@@ -309,7 +309,8 @@ enum Checks {
         if let popup = view as? NSPopUpButton {
             found += popup.itemTitles
         } else if let label = view as? NSTextField {
-            if !label.stringValue.isEmpty { found.append(label.stringValue) }
+            // (a secure field's contents are a secret, not a text of the page: only its placeholder)
+            if !label.stringValue.isEmpty, !(label is NSSecureTextField) { found.append(label.stringValue) }
             if let hint = label.placeholderString { found.append(hint) }
         } else if let button = view as? NSButton, !button.title.isEmpty {
             found.append(button.title)
@@ -648,7 +649,7 @@ enum Checks {
                          "notes_auto": window.notesAutoBox.state == .on, "notes_transcript": window.notesTranscriptBox.state == .on,
                          "notes_tasks": window.notesTasksBox.state == .on, "notes_switches": window.notesAutoBox.isEnabled,
                          "slack": window.slackBox.state == .on, "slack_status": window.slackStatus.stringValue,
-                         "token_field": window.slackTokenField.stringValue,
+                         "token_empty": window.slackTokenField.stringValue.isEmpty,   // (never what is in it)
                          "token_placeholder": window.slackTokenField.placeholderString ?? "",
                          "me": window.slackMeField.stringValue, "slack_auto": window.slackAutoBox.state == .on,
                          "slack_controls": window.slackMeField.isEnabled, "test": window.slackTestResult.stringValue],

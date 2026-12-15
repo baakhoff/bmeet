@@ -434,6 +434,12 @@ if "--check" in args:
             answer.update(ready=False, detail="no key is saved")
     print(json.dumps(answer))
     sys.exit(0)
+if "--format-text" in args:
+    if mode.get("format_fail"):
+        print("bmeet-summarize: something went wrong", file=sys.stderr)
+        sys.exit(1)
+    print(mode.get("format_text", "## Result\n\n## Topics\n"), end="")
+    sys.exit(0)
 sys.exit(2)
 '''
 
@@ -598,6 +604,119 @@ class Summaries(Base):
         for path in (MACOS / "Sources/BMeet").glob("*.swift"):
             code = "\n".join(line for line in path.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("//"))
             self.assertNotRegex(code, r"import Security|SecItem|SecKeychain|kSecClass", path.name)
+
+    # The format and the name (summary-format, summary-format.md, name: bmeet-summarize reads them)
+
+    def format_calls(self) -> list[dict]:
+        return [c for c in self.calls() if "--format-text" in c["argv"]]
+
+    def test_the_format_writes_its_file_for_each_choice(self) -> None:
+        out = self.f.act("summary:claude")["summary"]
+        self.assertEqual((out["format"], out["format_popup"]), ("brief", ["Brief", "Detailed", "Custom"]))
+        self.assertIsNone(self.f.get("summary-format"))                       # (shown, never written)
+        self.assertFalse(out["edit_format_shown"])
+        for choice in ("detailed", "custom", "brief"):
+            with self.subTest(choice=choice):
+                out = self.f.act(f"summary-format:{choice}")["summary"]
+                self.assertEqual(self.f.get("summary-format"), choice)
+                self.assertEqual(out["format"], choice)
+                self.assertEqual(out["edit_format_shown"], choice == "custom")
+        self.assertEqual(self.f.run("--settings-act", "summary-format:verbose", check=False).returncode, 2)
+        self.assertEqual(self.format_calls(), [])                              # (a choice asks the tool for nothing)
+
+    def test_the_file_is_read_as_the_tool_reads_it(self) -> None:
+        self.f.set("summary", "claude")
+        for content, shown in (("Detailed", "detailed"), ("CUSTOM", "custom"), ("verbose", "brief"), ("", "brief")):
+            with self.subTest(content=content):
+                self.f.set("summary-format", content)
+                self.assertEqual(self.f.act("page:summaries")["summary"]["format"], shown)
+                self.assertEqual(self.f.get("summary-format"), content)        # (left as it is)
+
+    def test_edit_format_makes_the_file_once_from_the_detailed_format(self) -> None:
+        text = "## Result\n\nOne line.\n\n## Тема\n- [ ] Task\n"
+        self.mode(format_text=text)
+        out = self.f.act("summary:claude", "summary-format:custom", "summary-edit-format")
+        path = self.f.config / "summary-format.md"
+        self.assertEqual(path.read_text(encoding="utf-8"), text)
+        self.assertEqual(out["edited"], [{"file": "summary-format.md", "created": True}])
+        self.assertEqual([c["argv"] for c in self.format_calls()], [["--format-text", "detailed"]])
+        self.assertEqual([p.name for p in self.f.config.iterdir() if p.name.startswith(".")], [])   # (no temporary left)
+        # once there, it is the user's: opened again, never written, and the tool is not asked again
+        path.write_text("my own\n", encoding="utf-8")
+        out = self.f.act("summary-edit-format")
+        self.assertEqual(path.read_text(encoding="utf-8"), "my own\n")
+        self.assertEqual(out["edited"], [{"file": "summary-format.md", "created": False}])
+        self.assertEqual(len(self.format_calls()), 1)
+
+    def test_an_existing_format_file_is_never_written_not_even_an_empty_one(self) -> None:
+        path = self.f.config / "summary-format.md"
+        for name, content in (("empty", b""), ("blank", b"\n\n"), ("own", "Свой формат\n".encode()), ("not UTF-8", b"\xff\xfe")):
+            with self.subTest(file=name):
+                path.write_bytes(content)
+                out = self.f.act("summary:claude", "summary-format:custom", "summary-edit-format")
+                self.assertEqual(path.read_bytes(), content)
+                self.assertEqual(out["edited"], [{"file": "summary-format.md", "created": False}])
+        path.unlink()
+        path.symlink_to(self.f.root / "nowhere.md")                              # (a link that leads nowhere is there too)
+        self.f.act("summary-edit-format")
+        self.assertTrue(path.is_symlink())
+        self.assertFalse((self.f.root / "nowhere.md").exists())
+        self.assertEqual(self.format_calls(), [])
+
+    def test_when_the_tool_gives_no_format_nothing_is_written_or_opened(self) -> None:
+        self.mode(format_fail=True)
+        out = self.f.act("summary:claude", "summary-format:custom", "summary-edit-format")
+        self.assertFalse((self.f.config / "summary-format.md").exists())
+        self.assertEqual(out["edited"], [])
+        self.assertEqual(out["summary"]["format_note"], "✗ BMeet could not run its summary tool: run the installer again")
+        self.assertEqual([p.name for p in self.f.config.iterdir() if p.name.startswith(".")], [])   # (no temporary left)
+
+    def test_edit_format_is_only_there_with_custom(self) -> None:
+        for choice in ("brief", "detailed"):
+            with self.subTest(choice=choice):
+                self.assertEqual(self.f.run("--settings-act", "summary:claude", f"summary-format:{choice}", "summary-edit-format",
+                                            check=False).returncode, 2)
+        self.assertFalse((self.f.config / "summary-format.md").exists())
+
+    def test_your_name(self) -> None:
+        out = self.f.act("summary:claude", "summary-name:  Anna Petrova  ")
+        self.assertEqual(self.f.get("name"), "Anna Petrova")
+        self.assertEqual(out["summary"]["name"], "Anna Petrova")
+        self.assertIn("A summary then calls you by it instead of “You”.", out["texts"])
+        self.assertIn("Your name:", out["texts"])
+        self.f.set("name", "Иван")
+        self.assertEqual(self.f.act("page:summaries")["summary"]["name"], "Иван")
+        self.f.act("summary-name:")
+        self.assertEqual(self.f.get("name"), "")
+        self.assertEqual(self.format_calls(), [])
+
+    def test_the_format_and_the_name_hide_with_summaries_off(self) -> None:
+        out = self.f.act("summary:off")
+        self.assertFalse(out["summary"]["name_shown"])
+        self.assertFalse(out["summary"]["edit_format_shown"])
+        for text in ("Format:", "Your name:", "Brief", "An overview, decisions, action items and open questions."):
+            self.assertNotIn(text, out["texts"])
+        self.f.set("summary-format", "custom")
+        out = self.f.act("summary:codex")
+        self.assertTrue(out["summary"]["name_shown"])
+        self.assertTrue(out["summary"]["edit_format_shown"])
+        for text in ("Format:", "Your name:", "Edit Format…",
+                     "Your own format, in summary-format.md. Edit Format… makes it from Detailed when it is missing."):
+            self.assertIn(text, out["texts"])
+
+    def test_the_page_follows_the_format_and_the_name(self) -> None:
+        out = self.f.act("summary:claude", "set:summary-format=detailed", "set:name=Bob")["summary"]
+        self.assertEqual((out["format"], out["name"]), ("detailed", "Bob"))
+        self.assertEqual(out["format_note"], "By topic, with time ranges, a task list and a short version for a chat.")
+
+    def test_the_format_and_the_name_in_russian(self) -> None:
+        self.f.set("summary", "claude")
+        self.f.set("summary-format", "custom")
+        out = self.f.json("--settings-act", "page:summaries", "--lang", "ru")
+        self.assertEqual(out["summary"]["format_popup"], ["Краткий", "Подробный", "Свой"])
+        for text in ("Формат:", "Ваше имя:", "Изменить формат…", "Тогда резюме называет вас так, а не «You».",
+                     "Ваш собственный формат в файле summary-format.md. Если файла нет, «Изменить формат…» создаст его из подробного."):
+            self.assertIn(text, out["texts"])
 
 
 class Languages(Base):

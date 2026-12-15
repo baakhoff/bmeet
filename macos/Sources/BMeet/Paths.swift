@@ -63,6 +63,18 @@ enum Paths {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? (text + "\n").write(to: url, atomically: true, encoding: .utf8)
     }
+
+    /// Writes a new file whole, and only while nothing is at `url`, not even an empty file or a
+    /// dangling link: a file the user may have written is never replaced. False when one was there
+    /// or it could not be written.
+    static func create(_ text: String, at url: URL) -> Bool {
+        let folder = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let temporary = folder.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString)")
+        guard (try? Data(text.utf8).write(to: temporary)) != nil else { return false }
+        defer { unlink(temporary.path) }
+        return link(temporary.path, url.path) == 0   // (fails when anything is there already)
+    }
 }
 
 /// The settings BMeet keeps in ~/.config/bmeet: one value per file, as on Linux, a missing file
@@ -126,6 +138,15 @@ enum Settings {
     static var summaryModel: String { word("summary-model", default: "") }
     /// Summarise each meeting once its transcript is final: "on" (the default) or "off".
     static var summaryAuto: Bool { word("summary-auto", default: "on").lowercased() != "off" }
+    /// How a summary is written: "brief" (the default), "detailed", or "custom" (the user's own text in
+    /// summary-format.md); anything else counts as "brief", as bmeet-summarize reads it.
+    static let summaryFormats = ["brief", "detailed", "custom"]
+    static var summaryFormat: String {
+        let value = word("summary-format", default: "brief").lowercased()
+        return summaryFormats.contains(value) ? value : "brief"
+    }
+    /// The user's own name, which a summary uses instead of "You"; "" for none.
+    static var name: String { word("name", default: "") }
     /// Minutes a process that waits for work keeps a model after its last use (0: none), 5 by default.
     /// A number outside 0-60 counts as the nearest end, as npu-transcribe and bmeet-whisper read it.
     static var unloadAfter: Int {
@@ -161,7 +182,7 @@ enum Settings {
         var summary = "off", summaryModel = "", summaryAuto = true
         /// Files only the Settings window shows (the tools read them themselves): it shows them again when they change.
         var shown: [String] = []
-        static let shownFiles = ["meeting-language"]
+        static let shownFiles = ["meeting-language", "summary-format", "name"]
 
         static func read() -> Snapshot {
             var s = Snapshot()

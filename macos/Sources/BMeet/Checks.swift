@@ -28,6 +28,7 @@ enum Checks {
                      restore-shortcuts interface:system|en|ru unload:MINUTES login update-check
                      summary:off|claude|codex|anthropic|openai summary-model:TEXT summary-auto
                      summary-key:TEXT summary-remove summary-test summary-sign-in summary-get
+                     summary-format:brief|detailed|custom summary-name:TEXT summary-edit-format
                      set:FILE=VALUE (a settings file written by another program while the window is open)
                BMeet --talk-check EVENT...
                      push to talk without keys: presses and releases of the dictation shortcuts
@@ -180,6 +181,7 @@ enum Checks {
                            account: String? = nil, model: String = "default", detail: String = "") -> () -> Void {
                     {
                         Settings.set("summary", route)
+                        for file in ["summary-format", "name"] { try? FileManager.default.removeItem(at: Settings.file(file)) }
                         var s = SummaryState(route: route)
                         (s.program, s.signedIn, s.key, s.ready, s.account, s.model, s.detail) = (program, signedIn, key, ready, account, model, detail)
                         window.summaryForCheck = s
@@ -196,7 +198,12 @@ enum Checks {
                             ("codex failing", state("codex", program: "/usr/local/bin/codex", signedIn: true, detail: long)),
                             ("anthropic key saved", state("anthropic", key: true, ready: true, model: "claude-opus-5-5")),
                             ("openai no key", state("openai", key: false, model: "gpt-6.2-astra")),
-                            ("openai failing", state("openai", key: true, model: "gpt-6.2-astra", detail: long))]
+                            ("openai failing", state("openai", key: true, model: "gpt-6.2-astra", detail: long)),
+                            ("openai failing, custom format", {
+                                state("openai", key: true, model: "gpt-6.2-astra", detail: long)()
+                                Settings.set("summary-format", "custom")
+                                Settings.set("name", "Анна-Мария Константинопольская")
+                            })]
             } else if page == .shortcuts {
                 variants = [("", { window.notesForCheck = nil }),
                             ("off", { window.notesForCheck = L("Off on the Features page") }),
@@ -459,6 +466,22 @@ enum Checks {
             case "summary-auto":
                 window.select(.summaries)
                 window.summaryAutoBox.performClick(nil)
+            case "summary-format":
+                window.select(.summaries)
+                guard let item = window.summaryFormatPopup.itemArray.first(where: { $0.representedObject as? String == arg }) else {
+                    complain("no summary format \(arg)")
+                    return 2
+                }
+                window.summaryFormatPopup.select(item)
+                window.summaryFormatPopup.sendAction(window.summaryFormatPopup.action, to: window.summaryFormatPopup.target)
+            case "summary-name":
+                window.select(.summaries)
+                window.summaryNameField.stringValue = arg
+                window.summaryNameField.sendAction(window.summaryNameField.action, to: window.summaryNameField.target)
+            case "summary-edit-format":
+                window.select(.summaries)
+                guard !window.summaryEditFormat.isHidden else { complain("Edit Format… is not shown"); return 2 }
+                window.summaryEditFormat.performClick(nil)
             case "summary-key":
                 window.select(.summaries)
                 window.summaryKeyField.stringValue = arg
@@ -560,7 +583,13 @@ enum Checks {
                          "auto": window.summaryAutoBox.state == .on, "sign_in": SettingsWindow.signIns,
                          "opened": SettingsWindow.opened, "popup": window.summaryPopup.itemTitles,
                          "sign_in_shown": !window.summarySignIn.isHidden, "get_shown": !window.summaryGet.isHidden,
-                         "get_title": window.summaryGet.title, "key_shown": !window.summaryKeyField.isHiddenOrHasHiddenAncestor],
+                         "get_title": window.summaryGet.title, "key_shown": !window.summaryKeyField.isHiddenOrHasHiddenAncestor,
+                         "format": window.summaryFormatPopup.selectedItem?.representedObject as? String ?? "",
+                         "format_popup": window.summaryFormatPopup.itemTitles, "format_note": window.summaryFormatNote.stringValue,
+                         "edit_format_shown": !window.summaryEditFormat.isHiddenOrHasHiddenAncestor,
+                         "name": window.summaryNameField.stringValue,
+                         "name_shown": !window.summaryNameField.isHiddenOrHasHiddenAncestor],
+             "edited": SettingsWindow.edited,
              "texts": texts(in: window.window.contentView ?? NSView()),
              "disabled": disabledButtons(in: window.window.contentView ?? NSView())])
         return 0

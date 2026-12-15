@@ -240,3 +240,16 @@
 "BMeet could not run its summary tool: run the installer again" = "BMeet не смог запустить свою программу резюме: запустите установщик еще раз";
 "The key could not be saved" = "Ключ не удалось сохранить";
 "The key could not be removed" = "Ключ не удалось удалить";
+
+/* Settings → Summaries: the format and your name */
+"Format:" = "Формат:";
+"Your name:" = "Ваше имя:";
+"Brief" = "Краткий";
+"Detailed" = "Подробный";
+"Custom" = "Свой";
+"Edit Format…" = "Изменить формат…";
+"An overview, decisions, action items and open questions." = "Обзор, решения, задачи и открытые вопросы.";
+"By topic, with time ranges, a task list and a short version for a chat." = "По темам, с отрезками времени, списком задач и короткой версией для чата.";
+"Your own format, in summary-format.md. Edit Format… makes it from Detailed when it is missing." = "Ваш собственный формат в файле summary-format.md. Если файла нет, «Изменить формат…» создаст его из подробного.";
+"A summary then calls you by it instead of “You”." = "Тогда резюме называет вас так, а не «You».";
+"%@ could not be written" = "Не удалось записать %@";

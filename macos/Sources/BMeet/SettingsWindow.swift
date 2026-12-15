@@ -6,6 +6,7 @@
 // builds and draws it without ever showing it (Checks.swift).
 
 import AppKit
+import UniformTypeIdentifiers
 
 final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate,
                             NSSearchFieldDelegate {
@@ -94,6 +95,12 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     private(set) var summaryAutoBox = NSButton()
     private(set) var summaryTest = NSButton()
     private(set) var summaryTestResult = NSTextField()
+    private(set) var summaryFormatPopup = NSPopUpButton()
+    private(set) var summaryEditFormat = NSButton()
+    private(set) var summaryFormatNote = NSTextField()
+    private(set) var summaryNameField = NSTextField()
+    /// The files Edit Format… and Edit People… would have opened in a check, and whether each was made.
+    static var edited: [[String: Any]] = []
     private var summaryRows: [NSGridRow] = []
     /// What the tool last said about the route on show, and the check's own stand-in for it.
     private(set) var summaryState = SummaryState()
@@ -868,7 +875,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     }
 
     private func buildSummaries() -> NSView {
-        let labels = [L("Connect with:"), L("Status:"), L("API key:"), L("Model:")]
+        let labels = [L("Connect with:"), L("Status:"), L("API key:"), L("Model:"), L("Format:"), L("Your name:")]
         let first = ceil(labels.map { rowLabel($0).intrinsicContentSize.width }.max() ?? 0)
         let second = SettingsWindow.width - first - 10
 
@@ -914,6 +921,25 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         summaryModelField.widthAnchor.constraint(equalToConstant: 260).isActive = true
         let modelNote = caption(L("Optional: leave it empty for the default. Choosing another way to connect clears it."), width: second)
 
+        summaryFormatPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        for (format, title) in zip(Settings.summaryFormats, [L("Brief"), L("Detailed"), L("Custom")]) {
+            summaryFormatPopup.addItem(withTitle: title)
+            summaryFormatPopup.lastItem?.representedObject = format
+        }
+        summaryFormatPopup.target = self
+        summaryFormatPopup.action = #selector(summaryFormatChanged)
+        summaryEditFormat = button(L("Edit Format…"), #selector(summaryEditFormatClicked))
+        let formatRow = NSStackView(views: [summaryFormatPopup, summaryEditFormat])
+        formatRow.spacing = 8
+        summaryFormatNote = caption("", width: second)
+
+        summaryNameField = NSTextField()
+        summaryNameField.target = self
+        summaryNameField.action = #selector(summaryNameChanged)
+        summaryNameField.translatesAutoresizingMaskIntoConstraints = false
+        summaryNameField.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        let nameNote = caption(L("A summary then calls you by it instead of “You”."), width: second)
+
         summaryAutoBox = checkbox(L("Summarise each meeting by itself"), #selector(summaryAutoChanged))
         let autoNote = indent(caption(L("When a meeting's transcript is final, BMeet puts its summary above it. The BMeet window and bmeet-ctl summarize make one whenever you ask."), width: second - 20))
 
@@ -929,6 +955,8 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
             (labels[1], statusBox),
             (labels[2], keyRow), (nil, keyNote),
             (labels[3], summaryModelField), (nil, modelNote),
+            (labels[4], formatRow), (nil, summaryFormatNote),
+            (labels[5], summaryNameField), (nil, nameNote),
             (nil, nil),
             (nil, summaryAutoBox), (nil, autoNote),
             (nil, summaryTest), (nil, summaryTestResult),
@@ -947,15 +975,21 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         summaryRouteNote.stringValue = summaryRouteText(route)
         summaryModelField.stringValue = Settings.summaryModel
         summaryAutoBox.state = Settings.summaryAuto ? .on : .off
+        let format = Settings.summaryFormat
+        if let item = summaryFormatPopup.itemArray.first(where: { $0.representedObject as? String == format }) { summaryFormatPopup.select(item) }
+        summaryEditFormat.isHidden = format != "custom"
+        summaryFormatNote.stringValue = summaryFormatText(format)
+        summaryNameField.stringValue = Settings.name
         let api = route == "anthropic" || route == "openai"
         let cli = route == "claude" || route == "codex"
         let on = route != "off"
-        // rows: 0 route, 1 its note, 2 status, 3 key, 4 key note, 5 model, 6 model note, 7 rule, 8 auto, 9 its note, 10 test, 11 its result
+        // rows: 0 route, 1 its note, 2 status, 3 key, 4 key note, 5 model, 6 model note, 7 format, 8 its note,
+        // 9 name, 10 its note, 11 rule, 12 auto, 13 its note, 14 test, 15 its result
         for (i, row) in summaryRows.enumerated() {
             switch i {
             case 2: row.isHidden = !on
             case 3, 4: row.isHidden = !api
-            case 5, 6, 7, 8, 9, 10, 11: row.isHidden = !on
+            case 5...15: row.isHidden = !on
             default: break
             }
         }
@@ -1035,6 +1069,67 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     @objc private func summaryAutoChanged() {
         Settings.set("summary-auto", summaryAutoBox.state == .on ? "on" : "off")
         app.settingsChanged()
+    }
+
+    private func summaryFormatText(_ format: String) -> String {
+        switch format {
+        case "detailed": return L("By topic, with time ranges, a task list and a short version for a chat.")
+        case "custom": return L("Your own format, in summary-format.md. Edit Format… makes it from Detailed when it is missing.")
+        default: return L("An overview, decisions, action items and open questions.")
+        }
+    }
+
+    @objc private func summaryFormatChanged() {
+        guard let format = summaryFormatPopup.selectedItem?.representedObject as? String else { return }
+        Settings.set("summary-format", format)
+        app.settingsChanged()
+        summaryEditFormat.isHidden = format != "custom"
+        summaryFormatNote.stringValue = summaryFormatText(format)
+    }
+
+    @objc private func summaryNameChanged() {
+        Settings.set("name", summaryNameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        app.settingsChanged()
+    }
+
+    /// Edit Format…: the user's own format. A missing summary-format.md is made first from the
+    /// Detailed format's text, as bmeet-summarize prints it; one that is there, empty or not, is never
+    /// written. Then it opens in the Mac's text editor.
+    @objc private func summaryEditFormatClicked() {
+        let url = Settings.file("summary-format.md")
+        if exists(url) { return openInEditor(url, created: false) }
+        summaryEditFormat.isEnabled = false
+        SummaryTool.run(["--format-text", "detailed"]) { [weak self] code, out, _ in
+            guard let self else { return }
+            self.summaryEditFormat.isEnabled = true
+            guard code == 0, !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                self.summaryFormatNote.stringValue = "✗ " + L("BMeet could not run its summary tool: run the installer again")
+                return
+            }
+            let created = Paths.create(out, at: url)
+            guard created || self.exists(url) else {
+                self.summaryFormatNote.stringValue = "✗ " + L("%@ could not be written", url.lastPathComponent)
+                return
+            }
+            self.openInEditor(url, created: created)
+        }
+    }
+
+    /// Anything at `url`, a dangling link too.
+    private func exists(_ url: URL) -> Bool { (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil }
+
+    /// Opens a file of the user's in the Mac's text editor (in a check: only notes it).
+    private func openInEditor(_ url: URL, created: Bool) {
+        if SettingsWindow.offScreen {
+            SettingsWindow.edited.append(["file": url.lastPathComponent, "created": created])
+            return
+        }
+        let workspace = NSWorkspace.shared
+        guard let editor = workspace.urlForApplication(toOpen: .plainText) ?? workspace.urlForApplication(toOpen: url) else {
+            workspace.open(url)
+            return
+        }
+        workspace.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
     }
 
     @objc private func summaryCheckAgain() {

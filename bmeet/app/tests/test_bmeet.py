@@ -3764,7 +3764,8 @@ class G_FeatureTests(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(ctl.main(["settings", "bogus"]), 2)
                     self.assertEqual(ctl.main(["settings", "general", "about"]), 2)
-                self.assertIn("usage: bmeet-ctl settings [general|features|languages|shortcuts|about|summaries]", err.getvalue())
+                self.assertIn("usage: bmeet-ctl settings [general|features|languages|shortcuts|about|summaries|sharing]",
+                                  err.getvalue())
             log.unlink()
             r = subprocess.run([sys.executable, "-I", str(CTL_PATH), "settings"], capture_output=True, text=True,
                                timeout=30)                           # Linux: the folder

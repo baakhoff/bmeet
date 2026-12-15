@@ -92,6 +92,14 @@ enum Settings {
         let codes = words.filter { $0.range(of: "^[a-z]{2,3}$", options: .regularExpression) != nil && seen.insert($0).inserted }
         return codes.isEmpty ? ["en"] : codes
     }
+    /// The language of each meeting's transcript, read by npu-transcribe at each meeting pass:
+    /// "auto" (it listens to several parts of the recording and picks one language for the whole
+    /// meeting) or any code Whisper knows, on or not. Read as the engine reads it (the first word,
+    /// in small letters); "" when the file is missing or cannot be read.
+    static var meetingLanguage: String {
+        guard let text = try? String(contentsOf: file("meeting-language"), encoding: .utf8) else { return "" }
+        return text.replacingOccurrences(of: "\u{FEFF}", with: "").split(whereSeparator: \.isWhitespace).first.map { $0.lowercased() } ?? ""
+    }
     /// Text while you speak: "on" (the default on a Mac: a panel shows it) or "off".
     static var liveText: Bool { word("live-dictation", default: "on") != "off" }
     static var speakers: Bool { word("speakers", default: "on") == "on" }
@@ -151,6 +159,9 @@ enum Settings {
         var pushToTalk = true
         var unloadAfter = 5
         var summary = "off", summaryModel = "", summaryAuto = true
+        /// Files only the Settings window shows (the tools read them themselves): it shows them again when they change.
+        var shown: [String] = []
+        static let shownFiles = ["meeting-language"]
 
         static func read() -> Snapshot {
             var s = Snapshot()
@@ -169,6 +180,7 @@ enum Settings {
             s.summary = Settings.summary
             s.summaryModel = Settings.summaryModel
             s.summaryAuto = Settings.summaryAuto
+            s.shown = shownFiles.map { (try? String(contentsOf: file($0), encoding: .utf8)) ?? "" }
             return s
         }
     }

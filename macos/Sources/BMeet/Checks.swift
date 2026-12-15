@@ -23,10 +23,12 @@ enum Checks {
                BMeet --settings-act ACT... [--lang en|ru]
                      works the Settings window's controls, then prints the settings files and the
                      shortcuts (JSON). ACT: page:P feature:F live speakers voices answer:yes|no
-                     language:CODE dictation-language:CODE hold search:TEXT shortcut:ACTION=KEYS|delete|esc
+                     language:CODE dictation-language:CODE meeting-language:CODE hold search:TEXT
+                     shortcut:ACTION=KEYS|delete|esc
                      restore-shortcuts interface:system|en|ru unload:MINUTES login update-check
                      summary:off|claude|codex|anthropic|openai summary-model:TEXT summary-auto
                      summary-key:TEXT summary-remove summary-test summary-sign-in summary-get
+                     set:FILE=VALUE (a settings file written by another program while the window is open)
                BMeet --talk-check EVENT...
                      push to talk without keys: presses and releases of the dictation shortcuts
                      as BMeet handles them, then one JSON line per event (needs BMEET_PYTHON, a
@@ -506,6 +508,23 @@ enum Checks {
                 }
                 window.dictationPopup.select(item)
                 window.dictationPopup.sendAction(window.dictationPopup.action, to: window.dictationPopup.target)
+            case "meeting-language":
+                window.select(.languages)
+                guard let item = window.meetingPopup.itemArray.first(where: { $0.representedObject as? String == arg }) else {
+                    complain("\(arg) is not in the meeting language's pop-up")
+                    return 2
+                }
+                window.meetingPopup.select(item)
+                window.meetingPopup.sendAction(window.meetingPopup.action, to: window.meetingPopup.target)
+            case "set":
+                // (another program writes a settings file while the window is open; BMeet looks every 2 s)
+                let parts = arg.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                guard parts.count == 2, !parts[0].isEmpty, !parts[0].hasPrefix("."), !parts[0].contains("/") else {
+                    complain("set:FILE=VALUE")
+                    return 2
+                }
+                Settings.set(parts[0], parts[1])
+                app.settingsChanged()
             case "shortcut":
                 let parts = arg.split(separator: "=", maxSplits: 1).map(String.init)
                 guard parts.count == 2, let recorder = window.recorders[parts[0]] else { complain("shortcut:ACTION=KEYS"); return 2 }
@@ -530,6 +549,9 @@ enum Checks {
              "toolbar": (window.window.toolbar?.items ?? []).map(\.label), "message": window.shortcutMessage.stringValue,
              "rows": Array(window.rows.prefix(6)), "lang": Interface.language, "recording": window.recorders.values.contains(where: \.isRecording),
              "unload": window.unloadPopup.titleOfSelectedItem ?? "", "dictation_language": Settings.language,
+             "dictation_popup": window.dictationPopup.itemTitles,
+             "meeting_language": ["chosen": window.meetingPopup.selectedItem?.representedObject as? String ?? "",
+                                  "popup": window.meetingPopup.itemTitles],
              "hold": window.holdBox.state == .on,
              "summary": ["route": window.summaryPopup.selectedItem?.representedObject as? String ?? "",
                          "status": window.summaryStatus.stringValue, "test": window.summaryTestResult.stringValue,

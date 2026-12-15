@@ -148,6 +148,8 @@
 "Russian is transcribed with GigaAM v3 (Sber), which makes about 20 % fewer errors than Whisper on Russian speech. Whisper takes the other languages." = "Русский расшифровывает модель GigaAM v3 (Сбер): на русской речи у нее примерно на 20 % меньше ошибок, чем у Whisper. Остальные языки расшифровывает Whisper.";
 "Russian is transcribed with Whisper here: GigaAM v3 is not installed (the installer's --no-gigaam)." = "Здесь русский расшифровывает Whisper: GigaAM v3 не установлена (--no-gigaam у установщика).";
 "At least one language stays on." = "Хотя бы один язык остается включенным.";
+"Meeting language:" = "Язык встречи:";
+"Automatic listens to several parts of the recording and picks one language for the whole meeting. Choose a language when BMeet picks the wrong one." = "«Автоматически»: BMeet слушает несколько частей записи и выбирает один язык для всей встречи. Выберите язык, если BMeet ошибается.";
 
 /* Settings → Shortcuts */
 "Click a shortcut and press the new keys. ⌫ turns it off, Esc leaves it as it was. The shortcuts work in every app while BMeet runs." = "Нажмите на сочетание, а затем новые клавиши. ⌫ выключает его, Esc оставляет как было. Сочетания работают в любой программе, пока BMeet запущен.";

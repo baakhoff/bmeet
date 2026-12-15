@@ -71,6 +71,8 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     private(set) var rows: [String] = []
     private var languageNote = NSTextField()
     private var automaticNote = NSTextField()
+    private(set) var meetingPopup = NSPopUpButton()
+    private var languagesStack: (stack: NSStackView, dictationNote: NSView)?
     // Shortcuts
     private(set) var recorders: [String: ShortcutRecorder] = [:]
     private var notes: [String: NSTextField] = [:]
@@ -558,6 +560,19 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         row.spacing = 8
         let rowNote = caption(L("The language you dictate in now. The language shortcut goes to the next language that is on."), width: SettingsWindow.width)
         automaticNote = caption(L("Automatic: BMeet listens to the first seconds of each dictation and picks one of the languages that are on."), width: SettingsWindow.width)
+        let meetingLabel = NSTextField(labelWithString: L("Meeting language:"))
+        meetingPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        meetingPopup.target = self
+        meetingPopup.action = #selector(meetingLanguageChanged)
+        let meetingRow = NSStackView(views: [meetingLabel, meetingPopup])
+        meetingRow.spacing = 8
+        // (the two pop-ups start at the same place)
+        let labelWidth = ceil(max(label.intrinsicContentSize.width, meetingLabel.intrinsicContentSize.width))
+        for l in [label, meetingLabel] {
+            l.alignment = .right
+            l.widthAnchor.constraint(equalToConstant: labelWidth).isActive = true
+        }
+        let meetingNote = caption(L("Automatic listens to several parts of the recording and picks one language for the whole meeting. Choose a language when BMeet picks the wrong one."), width: SettingsWindow.width)
         search = NSSearchField()
         search.placeholderString = L("Search languages")
         search.delegate = self
@@ -589,11 +604,14 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
             : L("Russian is transcribed with Whisper here: GigaAM v3 is not installed (the installer's --no-gigaam)."),
             width: SettingsWindow.width)
         let onNote = caption(L("At least one language stays on."), width: SettingsWindow.width)
-        let s = stack([row, rowNote, automaticNote, search, scroll, languageNote, onNote])
+        let s = stack([row, rowNote, automaticNote, meetingRow, meetingNote, search, scroll, languageNote, onNote])
         s.setCustomSpacing(2, after: row)
         s.setCustomSpacing(4, after: rowNote)
         s.setCustomSpacing(12, after: automaticNote)
+        s.setCustomSpacing(2, after: meetingRow)
+        s.setCustomSpacing(12, after: meetingNote)
         s.setCustomSpacing(4, after: languageNote)
+        languagesStack = (s, rowNote)
         return s
     }
 
@@ -609,7 +627,24 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         if let item = dictationPopup.itemArray.first(where: { $0.representedObject as? String == Settings.language }) {
             dictationPopup.select(item)
         }
+        if let (s, note) = languagesStack { s.setCustomSpacing(automaticNote.isHidden ? 12 : 4, after: note) }
+        fillMeetingLanguage(on)
         sortRows()
+    }
+
+    /// Automatic, then the languages that are on. A language the file names that is not on (written
+    /// by hand, or turned off since) is one more item, chosen: the engine takes any language Whisper
+    /// knows. A word that is no language shows Automatic. Nothing is written until a choice is made.
+    private func fillMeetingLanguage(_ on: [String]) {
+        let chosen = Settings.meetingLanguage
+        var codes = [Settings.automatic] + on
+        if whisperLanguages.contains(chosen) && !on.contains(chosen) { codes.append(chosen) }
+        meetingPopup.removeAllItems()
+        for code in codes {
+            meetingPopup.addItem(withTitle: Interface.languageName(code))
+            meetingPopup.lastItem?.representedObject = code
+        }
+        meetingPopup.selectItem(at: codes.firstIndex(of: chosen) ?? 0)
     }
 
     /// The languages that are on first, in their order (⌃⌥⇧H's), then the others by name; only
@@ -671,6 +706,13 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         Settings.set("language", code)
         app.settingsChanged()
         table.reloadData()
+    }
+
+    /// The next meeting pass reads it: nothing restarts.
+    @objc private func meetingLanguageChanged() {
+        guard let code = meetingPopup.selectedItem?.representedObject as? String else { return }
+        Settings.set("meeting-language", code)
+        app.settingsChanged()
     }
 
     // MARK: Shortcuts

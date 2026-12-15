@@ -651,7 +651,7 @@ class Languages(Base):
         self.f.set("languages", "ru")
         out = self.f.act("page:languages")
         self.assertEqual(out["dictation_language"], "ru")
-        self.assertNotIn("Automatic", out["texts"])
+        self.assertNotIn("Automatic", out["dictation_popup"])   # (the meeting language's pop-up has its own)
         self.assertNotIn(self.NOTE, out["texts"])
 
     def test_choosing_automatic_writes_auto(self) -> None:
@@ -682,6 +682,89 @@ class Languages(Base):
         self.assertEqual(self.f.act("search:haw")["rows"], ["haw"])
         # a language that is not Whisper's cannot be found
         self.assertEqual(self.f.run("--settings-act", "language:xx", check=False).returncode, 2)
+
+
+class MeetingLanguage(Base):
+    """Settings → Languages: the language of a meeting's transcript (meeting-language, which
+    npu-transcribe reads at each meeting pass), beside the dictation language and apart from it."""
+
+    NOTE = ("Automatic listens to several parts of the recording and picks one language for the whole meeting. "
+            "Choose a language when BMeet picks the wrong one.")
+
+    def test_automatic_first_then_the_languages_that_are_on(self) -> None:
+        for on, names in (("en", ["Automatic", "English"]), ("ru en", ["Automatic", "Russian", "English"]),
+                          ("de en ru", ["Automatic", "German", "English", "Russian"])):
+            with self.subTest(on=on):
+                self.f.set("languages", on)
+                out = self.f.act("page:languages")
+                self.assertEqual(out["meeting_language"], {"chosen": "auto", "popup": names})
+                self.assertIn(self.NOTE, out["texts"])
+                self.assertIn("Meeting language:", out["texts"])
+        self.assertNotIn("meeting-language", self.f.act("page:languages")["files"])   # (shown, never written)
+
+    def test_each_choice_writes_its_word_and_nothing_else(self) -> None:
+        self.f.set("languages", "en ru")
+        self.f.set("language", "ru")
+        for choice in ("ru", "en", "auto"):
+            with self.subTest(choice=choice):
+                out = self.f.act(f"meeting-language:{choice}")
+                self.assertEqual(self.f.get("meeting-language"), choice)
+                self.assertEqual(out["meeting_language"]["chosen"], choice)
+                self.assertEqual((self.f.get("languages"), self.f.get("language")), ("en ru", "ru"))   # (dictation's own)
+        self.assertEqual(self.f.run("--settings-act", "meeting-language:de", check=False).returncode, 2)   # (not offered)
+
+    def test_auto_missing_empty_unreadable_and_garbage_show_automatic_and_stay(self) -> None:
+        self.f.set("languages", "en ru")
+        path = self.f.config / "meeting-language"
+        for name, content in (("auto", b"auto\n"), ("empty", b""), ("blank", b"  \n"), ("garbage", b"klingon please\n"),
+                              ("not UTF-8", b"\xff\xfe\xfa\n"), ("missing", None)):
+            with self.subTest(file=name):
+                if content is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(content)
+                out = self.f.act("page:languages", "language:de", "language:de")   # (and a language on and off again)
+                self.assertEqual(out["meeting_language"]["chosen"], "auto")
+                if content is None:
+                    self.assertFalse(path.exists())
+                else:
+                    self.assertEqual(path.read_bytes(), content)
+
+    def test_a_code_that_is_off_is_shown_chosen_and_kept(self) -> None:
+        self.f.set("languages", "en ru")
+        self.f.set("meeting-language", "De")                     # (written by hand; the engine takes it in small letters)
+        out = self.f.act("page:languages")
+        self.assertEqual(out["meeting_language"], {"chosen": "de", "popup": ["Automatic", "English", "Russian", "German"]})
+        self.assertEqual(self.f.get("meeting-language"), "De")
+        ru = self.f.json("--settings-act", "page:languages", "--lang", "ru")["meeting_language"]
+        self.assertEqual(ru["popup"], ["Автоматически", "Английский", "Русский", "Немецкий"])
+        # its language turned on and off again: still the meeting's, and the file is not touched
+        out = self.f.act("language:de", "language:de")
+        self.assertEqual(self.f.get("languages"), "en ru")
+        self.assertEqual(self.f.get("meeting-language"), "De")
+        self.assertEqual(out["meeting_language"]["chosen"], "de")
+
+    def test_turning_the_chosen_language_off_keeps_the_file(self) -> None:
+        self.f.set("languages", "en ru")
+        self.f.act("meeting-language:ru")
+        out = self.f.act("language:ru")
+        self.assertEqual(self.f.get("languages"), "en")
+        self.assertEqual(self.f.get("meeting-language"), "ru")
+        self.assertEqual(out["meeting_language"], {"chosen": "ru", "popup": ["Automatic", "English", "Russian"]})
+
+    def test_the_row_follows_the_file_while_the_page_is_open(self) -> None:
+        self.f.set("languages", "en ru")
+        out = self.f.act("page:languages", "set:meeting-language=ru")
+        self.assertEqual(out["meeting_language"]["chosen"], "ru")
+        out = self.f.act("page:languages", "set:meeting-language=auto")
+        self.assertEqual(out["meeting_language"]["chosen"], "auto")
+
+    def test_in_russian(self) -> None:
+        self.f.set("languages", "en ru")
+        texts = self.f.json("--settings-act", "page:languages", "--lang", "ru")["texts"]
+        self.assertIn("Язык встречи:", texts)
+        self.assertIn("«Автоматически»: BMeet слушает несколько частей записи и выбирает один язык для всей встречи. "
+                      "Выберите язык, если BMeet ошибается.", texts)
 
 
 class Shortcuts(Base):

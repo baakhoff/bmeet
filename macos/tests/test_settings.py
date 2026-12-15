@@ -439,6 +439,9 @@ if "--format-text" in args:
     if mode.get("format_fail"):
         print("bmeet-summarize: something went wrong", file=sys.stderr)
         sys.exit(1)
+    if mode.get("format_meanwhile"):   # (the user saves a format file of their own while the tool answers)
+        path, text = mode["format_meanwhile"]
+        open(path, "w", encoding="utf-8").write(text)
     print(mode.get("format_text", "## Result\n\n## Topics\n"), end="")
     sys.exit(0)
 sys.exit(2)
@@ -677,6 +680,18 @@ class Summaries(Base):
         self.assertFalse((self.f.root / "nowhere.md").exists())
         self.assertEqual(self.format_calls(), [])
 
+    def test_a_format_file_saved_while_the_tool_answers_is_kept(self) -> None:
+        # (missing when Edit Format… looks, there when the tool's text is to be written: the user's comes first)
+        path = self.f.config / "summary-format.md"
+        mine = "## Мой формат\n"
+        self.mode(format_text="## Result\n\n## Topics\n", format_meanwhile=[str(path), mine])
+        out = self.f.act("summary:claude", "summary-format:custom", "summary-edit-format")
+        self.assertEqual(len(self.format_calls()), 1)
+        self.assertEqual(path.read_bytes(), mine.encode())
+        self.assertEqual(out["edited"], [{"file": "summary-format.md", "created": False}])
+        self.assertNotIn("✗", out["summary"]["format_note"])                    # (no error either)
+        self.assertEqual([p.name for p in self.f.config.iterdir() if p.name.startswith(".")], [])   # (no temporary left)
+
     def test_when_the_tool_gives_no_format_nothing_is_written_or_opened(self) -> None:
         self.mode(format_fail=True)
         out = self.f.act("summary:claude", "summary-format:custom", "summary-edit-format")
@@ -688,9 +703,15 @@ class Summaries(Base):
     def test_edit_format_is_only_there_with_custom(self) -> None:
         for choice in ("brief", "detailed"):
             with self.subTest(choice=choice):
-                self.assertEqual(self.f.run("--settings-act", "summary:claude", f"summary-format:{choice}", "summary-edit-format",
-                                            check=False).returncode, 2)
+                out = self.f.act("summary:claude", f"summary-format:{choice}")["summary"]   # (chosen, and read back)
+                self.assertEqual((self.f.get("summary-format"), out["format"]), (choice, choice))
+                self.assertFalse(out["edit_format_shown"])
+                p = self.f.run("--settings-act", "summary-edit-format", check=False)
+                self.assertEqual((p.returncode, p.stderr), (2, "BMeet: Edit Format… is not shown\n"))
         self.assertFalse((self.f.config / "summary-format.md").exists())
+        out = self.f.act("summary-format:custom", "summary-edit-format")
+        self.assertTrue(out["summary"]["edit_format_shown"])
+        self.assertEqual(out["edited"], [{"file": "summary-format.md", "created": True}])
 
     def test_your_name(self) -> None:
         out = self.f.act("summary:claude", "summary-name:  Anna Petrova  ")
@@ -982,7 +1003,13 @@ class Sharing(Base):
         self.assertEqual(out["edited"], [{"file": "slack-people", "created": True}])
         lines = people.read_text().splitlines()
         self.assertEqual(len(lines), 2)
-        self.assertTrue(all(line.startswith("#") and "=" in line for line in lines))   # (examples: nobody is mentioned yet)
+        for line in lines:   # (examples, so nobody is mentioned yet; each one works once its # is taken away)
+            self.assertTrue(line.startswith("#"), line)
+            m = re.fullmatch(r"([^=]*?)\s*=\s*(\S+)", line[1:].strip())   # (bmeet-slack's `Name = MEMBERID`)
+            if m is None:
+                self.fail(f"not Name = MEMBERID: {line}")
+            self.assertTrue(m[1], line)
+            self.assertRegex(m[2], r"^[UW][A-Z0-9]{6,20}$")
         for mine in ("Anna = U0123ANNA01\n", ""):
             people.write_text(mine)
             out = self.f.act("page:sharing", "slack-people")

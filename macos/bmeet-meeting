@@ -450,34 +450,46 @@ def busy() -> int:
 # --------------------------------------------------------------------------- the reservation
 
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+LOOKUP_SECONDS = 2   # for ps to say when a process started (the installers give a whole reserve 5 s)
 
 
 def started_at(pid: int) -> int | None:
     """When the process PID started (seconds since 1970), or None when there is no such process.
     A process ID is given to another process once its own has ended; with its start time it names
     one process. (ps says the time to the second: an ID taken again within the second in which its
-    first process started is the one case this does not tell apart.)"""
+    first process started is the one case this does not tell apart.) OSError when ps cannot say:
+    it could not run, did not answer within LOOKUP_SECONDS, or said something else. Then it is not
+    known whether PID runs."""
     if pid <= 0:
         return None
     try:
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                             env=dict(os.environ, LC_ALL="C", TZ="UTC0")).stdout
-        _, month, day, clock, year = out.split()   # (Tue Dec 15 16:38:00 2026)
+        ps = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                            env=dict(os.environ, LC_ALL="C", TZ="UTC0"), timeout=LOOKUP_SECONDS)
+    except (subprocess.SubprocessError, ValueError) as e:
+        raise OSError(f"ps did not answer: {e}") from e
+    if ps.returncode == 1 and not ps.stdout.strip():
+        return None   # (no such process)
+    try:
+        _, month, day, clock, year = ps.stdout.split()   # (Tue Dec 15 16:38:00 2026)
         hour, minute, second = (int(n) for n in clock.split(":"))
         return calendar.timegm((int(year), MONTHS.index(month) + 1, int(day), hour, minute, second))
-    except (OSError, ValueError):
-        return None
+    except ValueError as e:
+        raise OSError(f"ps said {ps.stdout.strip()!r} (status {ps.returncode})") from e
 
 
 def reservation() -> int | None:
     """The process that holds the reservation (an installer or the uninstaller), or None. A line
     left by a process that has ended reserves nothing, nor does one whose ID another process has
-    now (its start time is not the one written)."""
+    now (its start time is not the one written). When ps cannot say, the reservation holds."""
     try:
         pid, start = (int(n) for n in read_first_line(RESERVED).split()[:2])
     except ValueError:
         return None
-    return pid if started_at(pid) == start else None
+    try:
+        return pid if started_at(pid) == start else None
+    except OSError as e:
+        log(f"process {pid}, which reserved BMeet, could not be looked up ({e}): the reservation holds")
+        return pid
 
 
 def reserve(args: list[str]) -> int:
@@ -487,7 +499,11 @@ def reserve(args: list[str]) -> int:
     another process holds the reservation. It is written in the runtime folder, so it holds while
     the program files are replaced."""
     pid = int(args[0]) if args and args[0].isdigit() else 0
-    start = started_at(pid)
+    try:
+        start = started_at(pid)
+    except OSError as e:
+        log(f"not reserved: process {pid} could not be looked up ({e})")
+        return 2
     if start is None:
         print(__doc__, file=sys.stderr)
         return 2

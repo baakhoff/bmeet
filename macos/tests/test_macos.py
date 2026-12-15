@@ -1702,6 +1702,52 @@ class MeetingStandIns(unittest.TestCase):
         self.assertEqual(self.run_cmd("stop").returncode, 0)
         self.assertFalse(folder.exists())
 
+    def test_a_reservation_holds_while_its_process_cannot_be_looked_up(self) -> None:
+        # (ps, which says when the process that reserved BMeet started, is a stand-in here that
+        # writes down what it is asked: it cannot be run, does not answer in time, says there is no
+        # such process, says another start time. Only the last two let a start in.)
+        (self.tmp / "config/bmeet/speakers").write_text("off\n")
+        me = os.getpid()
+        self.assertEqual(self.reserve(me), 0)
+        normal, asked = self.env, self.tmp / "ps-asked"
+        bin_dir, empty = self.tmp / "ps-bin", self.tmp / "no-ps"
+        bin_dir.mkdir()
+        empty.mkdir()
+
+        def lookup(answer: str) -> dict:
+            ps = bin_dir / "ps"
+            ps.write_text(f'#!/bin/bash\ncase " $* " in *" lstart= "*) printf "%s\\n" "$*" >> "{asked}"; {answer} ;; esac\n'
+                          'exec /bin/ps "$@"\n')
+            ps.chmod(0o755)
+            asked.unlink(missing_ok=True)
+            return dict(normal, PATH=f"{bin_dir}{os.pathsep}{normal['PATH']}")
+
+        for name, env in (("cannot be run", dict(normal, PATH=str(empty))),
+                          ("no answer in time", lookup("exec /bin/sleep 30"))):
+            with self.subTest(ps=name):
+                told = len(self.notes())
+                began = time.monotonic()
+                r = subprocess.run(self.cmd("start"), env=env, capture_output=True, text=True, timeout=120)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertLess(time.monotonic() - began, 15)    # (and meeting.lock no longer than that)
+                self.assertIn("could not be looked up", r.stderr)
+                self.assertEqual(self.notes()[told:], [("Meeting NOT started", False)])
+                self.nothing_started()
+        self.assertEqual(asked.read_text().splitlines(), [f"-o lstart= -p {me}"])
+        self.assertEqual(self.bodies("Meeting NOT started"), ["BMeet is being updated or removed. Try again when that is done."] * 2)
+        for name, answer in (("no such process", "exit 1"), ("another start time", 'echo "Sat Jan  1 00:00:00 2000"; exit 0')):
+            with self.subTest(ps=name):
+                self.env = lookup(answer)
+                try:
+                    folder = self.started()
+                finally:
+                    self.env = normal
+                self.assertEqual(asked.read_text().splitlines(), [f"-o lstart= -p {me}"])
+                self.assertEqual(self.run_cmd("stop").returncode, 0)
+                self.assertFalse(folder.exists())
+        self.assertEqual(self.release(me), 0)
+        self.assertEqual(self.reserved_lines(), [])
+
     def test_a_reservation_holds_while_the_program_files_are_replaced(self) -> None:
         def program_files(at: Path) -> Path:
             (at / "macos").mkdir(parents=True)

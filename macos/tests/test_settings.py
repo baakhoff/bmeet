@@ -767,6 +767,9 @@ open(os.path.join(here, "calls.jsonl"), "a").write(json.dumps({{"tool": tool, "a
 mode = json.load(open(os.path.join(here, "mode.json")))
 saved = os.path.join(here, "token-saved")
 if "--set-token" in args:
+    if mode.get("token_echo"):   # (a tool that repeats what it was given in its error)
+        print(f"bmeet-slack: the Keychain refused {{stdin.strip()}} twice, {{stdin.strip()}}", file=sys.stderr)
+        sys.exit(1)
     if mode.get("token_fail") or not stdin.strip():
         print("bmeet-slack: the token could not be saved in the Keychain", file=sys.stderr)
         sys.exit(1)
@@ -992,6 +995,16 @@ class Sharing(Base):
         self.assertTrue(out["token_empty"])
         self.assertTrue(self.sharing("slack-token:   ")["token_empty"])   # (an empty one is not sent)
         self.assertEqual(len([c for c in self.calls("slack") if "--set-token" in c["argv"]]), 1)
+
+    def test_a_failed_save_never_shows_what_was_typed(self) -> None:
+        # (the tool's error repeats its standard input: what was submitted is taken out, the rest stays)
+        self.f.set("slack", "on")
+        self.mode(token_echo=True)
+        p = self.f.run("--settings-act", "page:sharing", f"slack-token:{self.TOKEN}")
+        self.assertNotIn(self.TOKEN, p.stdout + p.stderr)
+        self.assertEqual(json.loads(p.stdout)["sharing"]["test"], "✗ the Keychain refused … twice, …")
+        short = self.sharing("slack-token:abc1234")   # (fewer than 8 characters: no token, the message stays whole)
+        self.assertEqual(short["test"], "✗ the Keychain refused abc1234 twice, abc1234")
 
     def test_remove_takes_the_token_away(self) -> None:
         self.f.set("slack", "on")

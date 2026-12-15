@@ -130,10 +130,14 @@ enum SlackTool {
         }
     }
 
-    /// Saves the bot token, given on the tool's standard input (`done`: nil, or why not).
+    /// Saves the bot token, given on the tool's standard input (`done`: nil, or why not). What was
+    /// submitted is taken out of that answer before it is shown (a tool that repeats its input must
+    /// not put the token on the page); fewer than 8 characters are left alone (no token is that
+    /// short, and taking out a letter would garble the message).
     static func setToken(_ token: String, done: @escaping (String?) -> Void) {
         ToolProcess.run(command(), ["--set-token", "--localized"], stdin: token + "\n") { code, _, err in
-            done(code == 0 ? nil : ToolProcess.reason(err, tool: "bmeet-slack") ?? L("The token could not be saved"))
+            let problem = code == 0 ? nil : ToolProcess.reason(err, tool: "bmeet-slack") ?? L("The token could not be saved")
+            done(token.count < 8 ? problem : problem?.replacingOccurrences(of: token, with: "…"))
         }
     }
 

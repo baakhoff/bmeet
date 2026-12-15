@@ -26,6 +26,7 @@ npu-transcribe --help
 - **Read-only input folders:** output goes to `~/Transcripts`.
 - **History:** every finished file is appended to `~/.local/share/npu-transcribe/history.jsonl`, which the BMeet app and the widget list.
 - **One at a time, if asked:** with `--queue`, a run waits until the other runs started with `--queue` are done (a lock on `$XDG_RUNTIME_DIR/bmeet/file-queue.lock`, which a run that crashes lets go of too). Files started while another one is being transcribed then do not each load the models. Without it, runs go side by side as before.
+- **Desktop notifications:** `--notify` reports the result of file transcription or a meeting's speaker pass in BMeet's interface language (`interface-language`), or in English if the translation table is unavailable. CLI output and transcripts are unchanged.
 - **Exit status:** 0 all done, 1 some file failed, 2 usage error, 130 Ctrl+C.
 
 **Other ways to start it:**

@@ -176,6 +176,13 @@ def gigaam_installed() -> bool:
     return all((MODELS_DIR / "gigaam-v3-ctc-ru" / f).exists() for f in files)
 
 
+def file_whisper_model() -> str:
+    """Use the same encoder check as npu-transcribe's default model selection."""
+    encoder = ("whisperkit/openai_whisper-large-v3-v20240930_626MB/AudioEncoder.mlmodelc" if MAC else
+               "whisper-large-v3-turbo-int8-ov/openvino_encoder_model.xml")
+    return "turbo" if (MODELS_DIR / encoder).exists() else "small"
+
+
 # ============================================================================ bmeet-ctl
 
 def load_ctl():
@@ -2644,9 +2651,9 @@ class FilesPage(ListDetailPage):
 
 # The engines of "Transcribe a file", and what each passes to npu-transcribe: --engine and --model.
 # Automatic is npu-transcribe's own choice (GigaAM v3 for Russian when it is installed and nothing
-# is translated, Whisper otherwise); with Automatic and GigaAM, turbo is the Whisper that redoes
+# is translated, Whisper otherwise); with Automatic and GigaAM, the installed Whisper redoes
 # the Russian sentences with English terms in them (docs/npu-transcribe.md).
-ENGINES = {"auto": ("auto", "turbo"), "gigaam": ("gigaam", "turbo"), "turbo": ("whisper", "turbo"),
+ENGINES = {"auto": ("auto", None), "gigaam": ("gigaam", None), "turbo": ("whisper", "turbo"),
            "small": ("whisper", "small")}
 ENGINE_TITLES = {"auto": N_("Automatic"), "gigaam": N_("GigaAM v3 (Russian)"), "turbo": "Whisper large-v3 turbo",
                  "small": "Whisper small"}
@@ -2695,7 +2702,7 @@ class Job:
 
     def args(self) -> list[str]:
         engine, model = ENGINES.get(self.engine, ENGINES["auto"])
-        return (["--engine", engine, "--model", model, "--language", self.language]
+        return (["--engine", engine, "--model", model or file_whisper_model(), "--language", self.language]
                 + (["--translate"] if self.translate else []) + ["--", self.path])
 
     def runs(self) -> str:
@@ -2709,7 +2716,8 @@ class Job:
             return "GigaAM v3"
         if self.engine == "auto" and language == "auto":
             return tr("Automatic")
-        return "Whisper small" if self.engine == "small" else "Whisper turbo"
+        _, model = ENGINES.get(self.engine, ENGINES["auto"])
+        return engine_name(model or file_whisper_model())
 
     def options_text(self) -> str:
         """The Options column: what will run or ran, its language, and → English when translated."""
@@ -2751,7 +2759,7 @@ class TranscribePage(QWidget):
                                   "fast; small needs less memory and is faster on the CPU."))
         self.language = QComboBox()
         self.language.setToolTip(tr("Spoken language. Auto-detection listens to the first ~2 minutes."))
-        self._choices: tuple | None = None   # (languages, GigaAM offered) the lists were made for
+        self._choices: tuple | None = None   # (languages, GigaAM offered, default Whisper model)
         self.translate = QCheckBox(tr("Translate to English"))
         self.translate.setToolTip(tr("Write English text whatever the spoken language"))
         self.translate.toggled.connect(self._translate_toggled)
@@ -2862,7 +2870,7 @@ class TranscribePage(QWidget):
         (~/.config/bmeet/languages), and GigaAM v3 only while it is installed and Russian is on.
         Called on every status poll: the lists change only when one of those did."""
         gigaam = gigaam_installed() and "ru" in languages
-        key = (tuple(languages), gigaam)
+        key = (tuple(languages), gigaam, file_whisper_model())
         if key == self._choices:
             return
         self._choices = key
@@ -2916,17 +2924,18 @@ class TranscribePage(QWidget):
     def _update_hint(self) -> None:
         """The caption under the options: what the engine choice means, and where the files go."""
         engine, parts = self.engine.currentData(), []
+        model = engine_name(file_whisper_model())
         if self.translate.isChecked():
             parts.append(tr("Translation works best with the small model (turbo was not trained to translate).")
                          if engine != "small" else
                          tr("Translation uses the small model (turbo was not trained to translate)."))
         elif engine == "gigaam":
-            parts.append(tr("GigaAM v3 transcribes the Russian speech, and Whisper turbo redoes the sentences "
-                            "with English terms in them."))
+            parts.append(tr("GigaAM v3 transcribes the Russian speech, and {model} redoes the sentences "
+                            "with English terms in them.", model=model))
         elif engine == "auto":
-            parts.append(tr("Automatic: GigaAM v3 for Russian, with Whisper turbo redoing the sentences with "
-                            "English terms in them; Whisper turbo for other languages.") if gigaam_installed()
-                         else tr("Automatic: Whisper turbo (GigaAM v3 for Russian is not installed)."))
+            parts.append(tr("Automatic: GigaAM v3 for Russian, with {model} redoing the sentences with "
+                            "English terms in them; {model} for other languages.", model=model) if gigaam_installed()
+                         else tr("Automatic: {model} (GigaAM v3 for Russian is not installed).", model=model))
         parts.append(tr("Transcripts are saved next to each file: NAME.srt (subtitles) and NAME.md (notes)."))
         self.hint.setText(" ".join(parts))
 

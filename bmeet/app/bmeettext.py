@@ -413,15 +413,15 @@ RU: dict[str, str | tuple[str, str, str]] = {
         "Перевод лучше всего работает с моделью small (turbo не обучали переводить).",
     "Translation uses the small model (turbo was not trained to translate).":
         "Переводит модель small (turbo не обучали переводить).",
-    "GigaAM v3 transcribes the Russian speech, and Whisper turbo redoes the sentences with English terms in them.":
+    "GigaAM v3 transcribes the Russian speech, and {model} redoes the sentences with English terms in them.":
         "GigaAM v3 расшифровывает русскую речь, а предложения с английскими терминами заново расшифровывает "
-        "Whisper turbo.",
-    "Automatic: GigaAM v3 for Russian, with Whisper turbo redoing the sentences with English terms in them; "
-    "Whisper turbo for other languages.":
+        "{model}.",
+    "Automatic: GigaAM v3 for Russian, with {model} redoing the sentences with English terms in them; "
+    "{model} for other languages.":
         "Автоматически: GigaAM v3 для русского (предложения с английскими терминами заново расшифровывает "
-        "Whisper turbo), Whisper turbo для других языков.",
-    "Automatic: Whisper turbo (GigaAM v3 for Russian is not installed).":
-        "Автоматически: Whisper turbo (GigaAM v3 для русского не установлен).",
+        "{model}), {model} для других языков.",
+    "Automatic: {model} (GigaAM v3 for Russian is not installed).":
+        "Автоматически: {model} (GigaAM v3 для русского не установлен).",
     "Transcripts are saved next to each file: NAME.srt (subtitles) and NAME.md (notes).":
         "Расшифровки сохраняются рядом с каждым файлом: NAME.srt (субтитры) и NAME.md (заметки).",
     "Choose audio or video files": "Выберите аудио- или видеофайлы",

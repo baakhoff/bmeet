@@ -692,6 +692,28 @@ class A_DataTests(unittest.TestCase):
                 self.assertEqual(current.read_bytes(), b"auto\n")
                 send.assert_called_once_with({"op": "language", "language": "auto"}, start=False)
 
+    def test_file_engine_uses_installed_whisper(self):
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+            models = Path(tmp)
+            for mac, turbo, small in (
+                (True, "whisperkit/openai_whisper-large-v3-v20240930_626MB/AudioEncoder.mlmodelc",
+                 "whisperkit/openai_whisper-small_216MB/AudioEncoder.mlmodelc"),
+                (False, "whisper-large-v3-turbo-int8-ov/openvino_encoder_model.xml",
+                 "whisper-small-int8-ov/openvino_encoder_model.xml"),
+            ):
+                for path in (models / small, models / turbo):
+                    path.parent.mkdir(parents=True)
+                (models / small).touch()    # a model folder alone is not an installation
+                with mock.patch.multiple(vn, MAC=mac, MODELS_DIR=models):
+                    for model in ("small", "turbo"):
+                        if model == "turbo":
+                            (models / turbo).touch()
+                        for engine, lang in (("auto", "de"), ("gigaam", "ru")):
+                            with self.subTest(mac=mac, model=model, engine=engine):
+                                job = vn.Job("/x.ogg", engine=engine, language=lang)
+                                self.assertEqual(job.args(), ["--engine", engine, "--model", model,
+                                                              "--language", lang, "--", "/x.ogg"])
+
     SPEAKER_MD = ("# Meeting\n\n## Meeting Info\n\n- **Speakers:** You, Person 1, Person 2, Person 3\n\n"
                   "## Transcript\n\n### Person 1\n\n*[00:00]* Hello, Person 2 here is late.\n\n"
                   "### You\n\n*[00:04]* Hi.\n\n### Person 2\n\n*[00:06]* Sorry.\n\n"
@@ -2533,6 +2555,10 @@ class F_EngineTests(unittest.TestCase):
         cls.patch.start()
         os.environ["NPU_MODELS_DIR"] = str(cls.models)   # (the fake npu-transcribe's GigaAM)
         cls.gigaam(True)
+        for encoder in (cls.models / "whisperkit/openai_whisper-large-v3-v20240930_626MB/AudioEncoder.mlmodelc",
+                        cls.models / "whisper-large-v3-turbo-int8-ov/openvino_encoder_model.xml"):
+            encoder.parent.mkdir(parents=True, exist_ok=True)
+            encoder.touch()
         cls.win = new_window()
 
     @classmethod

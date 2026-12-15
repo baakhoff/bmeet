@@ -2264,17 +2264,21 @@ class InstallerGuard(unittest.TestCase):
 
     # ------------------------------------------------------------ the keys, with --purge
 
-    def keychain(self, script: str, missing: str = "") -> tuple[subprocess.CompletedProcess, list[str]]:
+    def keychain(self, script: str, missing: str = "", failing: str = "") -> tuple[subprocess.CompletedProcess, list[str]]:
         """`script` after sourcing meeting-busy.sh, with a stand-in `security` first on PATH that
         writes down each call and has no item for the accounts in `missing` (exit 44, as the real
-        one: "could not be found"). Nothing runs unless `security` is that stand-in."""
+        one: "could not be found") and cannot delete the ones in `failing` (exit 36, as the real one
+        when it may not ask for the Keychain's password). Nothing runs unless `security` is that
+        stand-in."""
         bin_dir = self.tmp / "keychain-bin"
         bin_dir.mkdir(exist_ok=True)
         calls = self.tmp / "security-calls"
         calls.unlink(missing_ok=True)
         stand_in = bin_dir / "security"
         stand_in.write_text(f'#!/bin/bash\necho "$*" >> "{calls}"\n'
-                            f'case " {missing} " in *" ${{@: -1}} "*) exit 44 ;; esac\nexit 0\n')
+                            f'case " {missing} " in *" ${{@: -1}} "*) exit 44 ;; esac\n'
+                            f'case " {failing} " in *" ${{@: -1}} "*) echo "User interaction is not allowed." >&2; exit 36 ;; esac\n'
+                            'exit 0\n')
         stand_in.chmod(0o755)
         r = subprocess.run(["bash", "-c", f'set -euo pipefail; . "$1"; PATH="$2:$PATH"; '
                             f'[ "$(command -v security)" = "$2/security" ] || exit 9; {script}', "sh",
@@ -2304,6 +2308,29 @@ class InstallerGuard(unittest.TestCase):
                                                ("com.bmeet.bmeet.summary", "openai"),
                                                ("com.bmeet.bmeet.slack", "bot")) if a not in missing.split()])
                 self.assertEqual(r.stdout.splitlines()[-1], "done")
+
+    def test_purge_names_a_key_it_could_not_remove(self) -> None:
+        # (missing: no error and not a word; any other failure: one line naming the item, never a
+        # value, the others still tried, and the last lines say how to remove it by hand; mixed)
+        items = (("com.bmeet.bmeet.summary", "anthropic"), ("com.bmeet.bmeet.summary", "openai"),
+                 ("com.bmeet.bmeet.slack", "bot"))
+        for missing, failing in (("anthropic openai bot", ""), ("", "openai"), ("anthropic", "bot"),
+                                 ("", "anthropic openai bot")):
+            with self.subTest(missing=missing, failing=failing):
+                r, calls = self.keychain('forget_keys 1; echo done; kept_keys 1', missing, failing)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(calls, [f"delete-generic-password -s {s} -a {a}" for s, a in items])
+                self.assertEqual(r.stderr.splitlines(),
+                                 [f"  could not remove {s} ({a}) from the login Keychain (security: status 36)"
+                                  for s, a in items if a in failing.split()])
+                out = r.stdout.splitlines()
+                done = out.index("done")
+                self.assertEqual(out[:done], [f"  removed {s} ({a}) from the login Keychain"
+                                              for s, a in items if a not in f"{missing} {failing}".split()])
+                left = [f"    security delete-generic-password -s {s} -a {a}" for s, a in items if a in failing.split()]
+                self.assertEqual(out[done + 1:], [
+                    "  Still in your login Keychain, as they could not be removed: delete them in Keychain Access",
+                    "  (search for com.bmeet.bmeet), or in Terminal:", *left] if left else [])
 
     def test_without_purge_the_keys_are_kept_and_security_is_not_asked(self) -> None:
         r, calls = self.keychain('forget_keys ""; kept_keys ""')

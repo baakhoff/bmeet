@@ -130,14 +130,23 @@ reserve_when_idle() {
 # forget_keys PURGE: with PURGE not empty (uninstall.sh --purge), deletes BMeet's secrets from the
 # login Keychain: the summary keys (service com.bmeet.bmeet.summary, accounts anthropic and openai)
 # and the Slack token (com.bmeet.bmeet.slack, bot), and says which it removed. One that is not
-# there is no error. Without PURGE it asks `security` nothing.
+# there is no error: for it `security` exits with 44, the low byte of errSecItemNotFound (-25300,
+# in the Security framework's SecBase.h). Any other failure is named by service and account (never
+# a value), the other items are still tried, and kept_keys names it again at the end (keys_left).
+# Without PURGE it asks `security` nothing.
 forget_keys() {
-    local service account
+    local service account status
+    keys_left=''
     [ -n "$1" ] || return 0
     while read -r service account; do
-        if security delete-generic-password -s "$service" -a "$account" >/dev/null 2>&1; then
-            echo "  removed $service ($account) from the login Keychain"
-        fi
+        status=0
+        security delete-generic-password -s "$service" -a "$account" >/dev/null 2>&1 || status=$?
+        case "$status" in
+            0) echo "  removed $service ($account) from the login Keychain" ;;
+            44) ;;
+            *) echo "  could not remove $service ($account) from the login Keychain (security: status $status)" >&2
+               keys_left="$keys_left    security delete-generic-password -s $service -a $account"$'\n' ;;
+        esac
     done <<'ITEMS'
 com.bmeet.bmeet.summary anthropic
 com.bmeet.bmeet.summary openai
@@ -146,9 +155,16 @@ ITEMS
 }
 
 # kept_keys PURGE: without PURGE, says that the keys stay in the login Keychain and how they go
-# (the uninstaller's last lines). It does not look whether there are any: no `security`.
+# (the uninstaller's last lines). It does not look whether there are any: no `security`. With
+# PURGE, names the ones forget_keys could not remove, and how to remove them by hand.
 kept_keys() {
-    [ -z "$1" ] || return 0
+    if [ -n "$1" ]; then
+        [ -n "${keys_left:-}" ] || return 0
+        echo "  Still in your login Keychain, as they could not be removed: delete them in Keychain Access"
+        echo "  (search for com.bmeet.bmeet), or in Terminal:"
+        printf '%s' "$keys_left"
+        return 0
+    fi
     echo "  Kept in your login Keychain: the summary keys and the Slack token, if you saved any"
     echo "  (com.bmeet.bmeet.summary, com.bmeet.bmeet.slack). An uninstall with --purge deletes them;"
     echo "  with BMeet gone, delete them in Keychain Access (search for com.bmeet.bmeet)."

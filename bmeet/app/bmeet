@@ -2758,7 +2758,8 @@ class TranscribePage(QWidget):
         self.engine.setToolTip(tr("The speech model. Whisper turbo is more accurate and on the NPU about as "
                                   "fast; small needs less memory and is faster on the CPU."))
         self.language = QComboBox()
-        self.language.setToolTip(tr("Spoken language. Auto-detection listens to the first ~2 minutes."))
+        self.language.setToolTip(tr("Spoken language. Auto-detection listens to the first 30 seconds with sound. "
+                                   "If the guess is not one of your languages, it checks the next 30 seconds with sound."))
         self._choices: tuple | None = None   # (languages, GigaAM offered, default Whisper model)
         self.translate = QCheckBox(tr("Translate to English"))
         self.translate.setToolTip(tr("Write English text whatever the spoken language"))

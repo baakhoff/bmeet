@@ -393,8 +393,10 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "and is faster on the CPU.":
         "Модель распознавания речи. Whisper turbo точнее и на NPU почти так же быстр; small занимает меньше "
         "памяти и быстрее на CPU.",
-    "Spoken language. Auto-detection listens to the first ~2 minutes.":
-        "Язык речи. Автоопределение слушает первые ~2 минуты.",
+    "Spoken language. Auto-detection listens to the first 30 seconds with sound. "
+    "If the guess is not one of your languages, it checks the next 30 seconds with sound.":
+        "Язык речи. Автоопределение слушает первые 30 секунд со звуком. "
+        "Если определенный язык не входит в ваш список, оно проверяет следующие 30 секунд со звуком.",
     "Translate to English": "Перевести на английский",
     "Write English text whatever the spoken language": "Писать текст на английском, на каком бы языке ни говорили",
     "Engine:": "Движок:",

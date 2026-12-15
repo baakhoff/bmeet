@@ -714,6 +714,17 @@ class A_DataTests(unittest.TestCase):
                                 self.assertEqual(job.args(), ["--engine", engine, "--model", model,
                                                               "--language", lang, "--", "/x.ogg"])
 
+    def test_file_language_tooltip_describes_detection(self):
+        text = ("Spoken language. Auto-detection listens to the first 30 seconds with sound. "
+                "If the guess is not one of your languages, it checks the next 30 seconds with sound.")
+        page = next(node for node in ast.parse(APP_PATH.read_bytes()).body
+                    if isinstance(node, ast.ClassDef) and node.name == "TranscribePage")
+        tooltips = [literal(node.args[0].args[0]) for node in ast.walk(page)
+                    if isinstance(node, ast.Call) and ast.unparse(node.func) == "self.language.setToolTip"
+                    and node.args and isinstance(node.args[0], ast.Call) and node.args[0].args]
+        self.assertEqual(tooltips, [text])
+        self.assertIn(text, vn.texts.RU)
+
     SPEAKER_MD = ("# Meeting\n\n## Meeting Info\n\n- **Speakers:** You, Person 1, Person 2, Person 3\n\n"
                   "## Transcript\n\n### Person 1\n\n*[00:00]* Hello, Person 2 here is late.\n\n"
                   "### You\n\n*[00:04]* Hi.\n\n### Person 2\n\n*[00:06]* Sorry.\n\n"

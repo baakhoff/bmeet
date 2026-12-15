@@ -255,7 +255,8 @@ an item it made would ask before any other program read it, and a rebuilt app wo
 What this lets in: any program that runs `/usr/bin/security` as you can read the key without a dialog,
 as it can read any item made that way. Test runs use a stand-in program for `security`
 (`BMEET_SECURITY`, honoured only in a test's own folders). An uninstall keeps the keys, and says so,
-unless it runs with `--purge`, which deletes them from the Keychain ([macos.md](macos.md#install)).
+unless it runs with `--purge`, which deletes them from the Keychain, or names any it could not and
+how to remove it by hand ([macos.md](macos.md#install)).
 
 ## Data and dependencies
 

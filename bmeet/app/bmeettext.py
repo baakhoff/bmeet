@@ -635,6 +635,8 @@ RU: dict[str, str | tuple[str, str, str]] = {
         "Различение собеседников завершилось, но не записало расшифровку.",
     "The meeting recording is kept in {folder}, in memory only: a restart of the Mac deletes it.":
         "Запись встречи сохранена в {folder}, только в памяти: после перезапуска Mac ее не будет.",
+    "BMeet is being updated or removed. Try again when that is done.":
+        "BMeet сейчас обновляется или удаляется. Попробуйте снова, когда это закончится.",
     # -- Slack (bmeet-slack: its reasons, details and notification)
     "Settings → Sharing": "Настройки → Выгрузка",
     "the settings files (docs/slack.md)": "файлы настроек (docs/slack.md)",
@@ -825,4 +827,14 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "The new title could not be saved: {why}": "Не удалось сохранить новое название: {why}",
     "{file} changed while you were renaming. Nothing was changed.":
         "{file} изменился, пока вы переименовывали. Ничего не изменено.",
+    # -- npu-transcribe notifications
+    "FAILED {file}: {reason}": "Ошибка: {file}: {reason}",
+    "{file} → {outputs} ({duration} in {seconds:.0f} s, {device})":
+        "{file} → {outputs} ({duration} за {seconds:.0f} с, {device})",
+    "Meeting speakers failed": "Не удалось различить собеседников встречи",
+    "The transcript without speakers stays in {path}": "Расшифровка без собеседников осталась в {path}",
+    "Meeting speakers identified": "Собеседники встречи определены",
+    "no other voices": "Других собеседников нет",
+    "{n} other voice(s): {who}": ("{n} другой собеседник: {who}", "{n} других собеседника: {who}",
+                                 "{n} других собеседников: {who}"),
 }

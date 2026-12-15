@@ -1361,5 +1361,130 @@ class Live(unittest.TestCase):
         self.assertEqual([s.text for s in m.mic.final], ["Echo foxtrot golf."])
 
 
+class Notifications(unittest.TestCase):
+    """The real notification text at the sender, with no models, recorder or desktop."""
+
+    def setUp(self):
+        import os
+        import tempfile
+        from types import SimpleNamespace as NS
+        from unittest import mock
+
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = self.tmp / "config/bmeet"
+        config.mkdir(parents=True)
+        self.setting = config / "interface-language"
+        self.enterContext(mock.patch.dict(os.environ, XDG_CONFIG_HOME=str(config.parent)))
+        self.enterContext(mock.patch.object(sys, "path", sys.path.copy()))
+        self.sender = mock.Mock()
+        self.enterContext(mock.patch.object(nt, "MAC", True))
+        self.enterContext(mock.patch.object(nt, "bmeetmac", NS(notify=self.sender), create=True))
+        self.enterContext(mock.patch.object(nt.subprocess, "run", side_effect=AssertionError("unexpected process")))
+        self.enterContext(mock.patch.object(nt.shutil, "which", return_value="unused"))
+        self.model = self.tmp / "fake-whisper"
+        self.model.mkdir()
+        (self.model / nt.MODEL_FILE).touch()
+        engines = mock.Mock()
+        engines.choose.return_value = (NS(model_dir=self.model, device="test"), "en")
+        self.enterContext(mock.patch.object(nt, "Engines", return_value=engines))
+        self.enterContext(mock.patch.object(nt, "pick_devices", return_value=["test"]))
+        self.enterContext(mock.patch.object(nt, "speaker_models_missing", return_value=[]))
+        self.enterContext(mock.patch.object(nt, "record_history"))
+        self.enterContext(mock.patch.object(nt, "probe_duration", return_value=4.0))
+        self.speech = self.enterContext(mock.patch.object(
+            nt, "transcribe", return_value=nt.Transcript([Seg(0, 1, "Hello.")], 4.0, 2.0, "en", 0)))
+        self.src = self.tmp / "Тест & {clip}.wav"
+        self.src.touch()
+        self.dest = self.tmp / "Встреча & {transcript}.md"
+        self.reason = "bad input: <sample & {label}>"
+
+    def run_cli(self, language, *args, table=True):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from unittest import mock
+
+        self.setting.write_text(language, encoding="utf-8")
+        self.sender.reset_mock()
+        out, err = StringIO(), StringIO()
+        modules = {} if table else {"bmeettext": None}
+        with mock.patch.dict(sys.modules, modules), redirect_stdout(out), redirect_stderr(err):
+            # Each run starts with a fresh language choice, as when launched by the desktop.
+            if table:
+                sys.modules.pop("bmeettext", None)
+            code = nt.main(["--model", str(self.model), "--engine", "whisper", "--language", "en",
+                            "--notify", *args])
+        self.assertEqual(self.sender.call_count, 1)
+        return self.sender.call_args.args, code, out.getvalue(), err.getvalue()
+
+    def test_file_success(self):
+        args = ("--format", "txt", "--overwrite", str(self.src))
+        path = self.src.with_suffix(".txt")
+        en, code, out, log = self.run_cli("en", *args)
+        self.assertEqual(en, ("Transcription finished",
+                              f"{self.src.name} → {path.with_suffix('')}.{{txt}} (00:00:04 in 2 s, test)", True))
+        self.assertEqual((code, out, path.read_text()), (0, f"{path}\n", "Hello.\n"))
+        ru, *cli = self.run_cli("ru", *args)
+        self.assertEqual(cli, [code, out, log])
+        self.assertEqual(ru, ("Расшифровка готова",
+                              f"{self.src.name} → {path.with_suffix('')}.{{txt}} (00:00:04 за 2 с, test)", True))
+
+    def test_file_failure(self):
+        self.speech.side_effect = RuntimeError(self.reason)
+        en, code, out, log = self.run_cli("en", str(self.src))
+        self.assertEqual(en, ("Transcription failed", f"FAILED {self.src.name}: {self.reason}", False))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"ERROR: {self.src.name}: {self.reason}", log)
+        ru, *cli = self.run_cli("ru", str(self.src))
+        self.assertEqual(cli, [code, out, log])
+        self.assertEqual(ru, ("Расшифровка не удалась", f"Ошибка: {self.src.name}: {self.reason}", False))
+
+    def test_speaker_success(self):
+        from unittest import mock
+
+        audio = np.full(RATE, 0.1, np.float32)
+        self.enterContext(mock.patch.object(nt, "read_meeting", return_value=(np.zeros(0), audio, [])))
+        args = ("--meeting", str(self.tmp), "--output", str(self.dest))
+        names = ["Zoë {Z}", "Mina & Co", "Саша", "Lee", "Ana"]
+        counts = {0: "Других собеседников нет", 1: "1 другой собеседник",
+                  2: "2 других собеседника", 5: "5 других собеседников"}
+        for count, words in counts.items():
+            labels = dict(enumerate(names[:count]))
+            who = ", ".join(labels.values())
+            with self.subTest(count=count), \
+                    mock.patch.object(nt, "diarize", return_value=([], {}, labels)), \
+                    mock.patch.object(nt, "number_speakers", return_value=([], labels)):
+                for language, title, line in (
+                    ("en", "Meeting speakers identified", f"{count} other voice(s): {who}" if count else
+                     "no other voices"),
+                    ("ru", "Собеседники встречи определены", f"{words}: {who}" if count else words),
+                ):
+                    notice, code, out, log = self.run_cli(language, *args)
+                    self.assertEqual((code, out), (0, f"{self.dest}\n"))
+                    self.assertIn(f"{count} other voice(s)", log)
+                    self.assertEqual(notice, (title, f"{line}\n{self.dest}", True))
+
+    def test_speaker_failure(self):
+        from unittest import mock
+
+        self.enterContext(mock.patch.object(nt, "read_meeting", side_effect=RuntimeError(self.reason)))
+        args = ("--meeting", str(self.tmp), "--output", str(self.dest))
+        en, code, out, log = self.run_cli("en", *args)
+        self.assertEqual(en, ("Meeting speakers failed",
+                              f"{self.reason}\nThe transcript without speakers stays in {self.dest}", False))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"ERROR: {self.reason}", log)
+        ru, *cli = self.run_cli("ru", *args)
+        self.assertEqual(cli, [code, out, log])
+        self.assertEqual(ru, ("Не удалось различить собеседников встречи",
+                              f"{self.reason}\nРасшифровка без собеседников осталась в {self.dest}", False))
+
+    def test_missing_table_keeps_english(self):
+        self.speech.side_effect = RuntimeError(self.reason)
+        args = (str(self.src),)
+        self.assertEqual(self.run_cli("ru", *args, table=False), self.run_cli("en", *args))
+        notice, *_ = self.run_cli("ru", *args)
+        self.assertEqual(notice[0], "Расшифровка не удалась")
+
+
 if __name__ == "__main__":
     unittest.main()

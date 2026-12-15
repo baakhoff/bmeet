@@ -252,8 +252,11 @@ they are. It holds no text of the meeting, only its file name, as it is. The rec
 after Slack accepted the message: if BMeet stops in between, the same meeting can be sent by
 itself again.
 
-**Uninstalling.** On a Mac, the uninstaller leaves the token in the Keychain (as it leaves the
-summary keys) and `slack.json` in `~/.local/share/bmeet`. Remove the token first with
+**Uninstalling.** On a Mac, the uninstaller keeps the token in the Keychain and says so, unless
+it runs with `--purge`, which deletes it with the summary keys (when `security` reports a failure,
+it names the item as not removed or confirmed and says how to remove it by hand; a failed search
+that `security` reports as "not found" goes unmentioned); `slack.json` stays in
+`~/.local/share/bmeet` either way. Remove the token first with
 `bmeet-slack --remove-token` or in Settings → Sharing (later: in Keychain Access,
 `com.bmeet.bmeet.slack`), and delete `slack.json` yourself if you want it gone. On Linux, the
 uninstaller of an installed BMeet removes everything in `~/.local/share/bmeet`

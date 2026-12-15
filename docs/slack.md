@@ -121,8 +121,9 @@ file only your user can read.
 2. **Install it** (*Install to Workspace*; your workspace may ask an admin to approve) and copy
    the **Bot User OAuth Token** under *OAuth & Permissions*. It starts with `xoxb-`. A token that
    starts with `xoxp-` is your own user's and would write as you: BMeet refuses it.
-3. **Give BMeet the token**, on standard input only (a command line is visible to every program;
-   on a Mac, Settings → Sharing → *Bot token* does it for you):
+3. **Give BMeet the token**, on standard input only (a command line is visible to every program).
+   On a Mac, to do this in Settings → Sharing, first turn on *Send follow-ups to Slack*, then
+   paste the token and press Return or *Save*.
 
    ```bash
    alias bmeet-slack='~/.local/share/bmeet/venv/bin/python -I ~/.local/share/bmeet/src/bmeet/slack/bmeet-slack'

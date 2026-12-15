@@ -129,7 +129,7 @@ The two dictation shortcuts work two ways on the same key. A press starts a dict
 
 ![The Settings window: Features](macos-settings.png)
 
-**Settings… ⌘,** in BMeet's menu opens BMeet's Settings window; *About BMeet* opens it on the About page, and `bmeet-ctl settings [general|features|languages|shortcuts|summaries|about]` on the page it names (the control socket's `{"op": "settings"}` takes `sharing` as well). Each control saves at once, into its file in `~/.config/bmeet` (the same files as on Linux, one value per file, a missing file meaning the default), and BMeet follows it at once: a shortcut is registered again, a menu item comes or goes, without a restart. BMeet also follows changes made to those files by hand, within two seconds. The BMeet window and `bmeet-ctl` read the same files.
+**Settings… ⌘,** opens BMeet's Settings window, *About BMeet* opens its About page, and `bmeet-ctl settings [general|features|languages|shortcuts|about|summaries|sharing]` opens the page it names. Each control saves at once, into its file in `~/.config/bmeet` (the same files as on Linux, one value per file, a missing file meaning the default), and BMeet follows it at once: a shortcut is registered again, a menu item comes or goes, without a restart. BMeet also follows changes made to those files by hand, within two seconds. The BMeet window and `bmeet-ctl` read the same files.
 
 | Page | What is on it |
 |---|---|

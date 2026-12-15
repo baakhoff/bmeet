@@ -23,10 +23,16 @@ enum Checks {
                BMeet --settings-act ACT... [--lang en|ru]
                      works the Settings window's controls, then prints the settings files and the
                      shortcuts (JSON). ACT: page:P feature:F live speakers voices answer:yes|no
-                     language:CODE dictation-language:CODE hold search:TEXT shortcut:ACTION=KEYS|delete|esc
+                     language:CODE dictation-language:CODE meeting-language:CODE hold search:TEXT
+                     shortcut:ACTION=KEYS|delete|esc
                      restore-shortcuts interface:system|en|ru unload:MINUTES login update-check
                      summary:off|claude|codex|anthropic|openai summary-model:TEXT summary-auto
                      summary-key:TEXT summary-remove summary-test summary-sign-in summary-get
+                     summary-format:brief|detailed|custom summary-name:TEXT summary-edit-format
+                     notes-folder:PATH (what the chooser answers) notes-clear notes-auto notes-transcript
+                     notes-tasks slack slack-token:TEXT slack-token-return:TEXT slack-remove slack-me:TEXT
+                     slack-auto slack-people slack-test slack-guide
+                     set:FILE=VALUE (a settings file written by another program while the window is open)
                BMeet --talk-check EVENT...
                      push to talk without keys: presses and releases of the dictation shortcuts
                      as BMeet handles them, then one JSON line per event (needs BMEET_PYTHON, a
@@ -153,7 +159,7 @@ enum Checks {
         } else if let p = SettingsWindow.Page(rawValue: which) {
             pages = [p]
         } else {
-            complain("no page \(which): general, features, languages, shortcuts, summaries, about or all")
+            complain("no page \(which): general, features, languages, shortcuts, summaries, sharing, about or all")
             return 2
         }
         let app = AppDelegate(checking: true)
@@ -178,6 +184,7 @@ enum Checks {
                            account: String? = nil, model: String = "default", detail: String = "") -> () -> Void {
                     {
                         Settings.set("summary", route)
+                        for file in ["summary-format", "name"] { try? FileManager.default.removeItem(at: Settings.file(file)) }
                         var s = SummaryState(route: route)
                         (s.program, s.signedIn, s.key, s.ready, s.account, s.model, s.detail) = (program, signedIn, key, ready, account, model, detail)
                         window.summaryForCheck = s
@@ -194,7 +201,39 @@ enum Checks {
                             ("codex failing", state("codex", program: "/usr/local/bin/codex", signedIn: true, detail: long)),
                             ("anthropic key saved", state("anthropic", key: true, ready: true, model: "claude-opus-5-5")),
                             ("openai no key", state("openai", key: false, model: "gpt-6.2-astra")),
-                            ("openai failing", state("openai", key: true, model: "gpt-6.2-astra", detail: long))]
+                            ("openai failing", state("openai", key: true, model: "gpt-6.2-astra", detail: long)),
+                            ("openai failing, custom format", {
+                                state("openai", key: true, model: "gpt-6.2-astra", detail: long)()
+                                Settings.set("summary-format", "custom")
+                                Settings.set("name", "Анна-Мария Константинопольская")
+                            })]
+            } else if page == .sharing {
+                func state(folder: String?, notes: NotesState?, slack: SlackState?, test: String? = nil) -> () -> Void {
+                    {
+                        Settings.set("notes-folder", folder ?? "")
+                        Settings.set("slack", slack == nil ? "off" : "on")
+                        Settings.set("slack-me", slack == nil ? "" : "U0123ABCDEF")
+                        (window.notesStateForCheck, window.slackStateForCheck, window.slackTestForCheck) = (notes, slack, test)
+                    }
+                }
+                let folder = "/Users/anna-maria.konstantinopolskaya/Library/Mobile Documents/iCloud~md~obsidian/Documents/Рабочие заметки/Встречи"
+                let ru = Interface.language == "ru"
+                var notesReady = NotesState(), notesFailing = NotesState(), slackReady = SlackState(), slackFailing = SlackState()
+                (notesReady.ready, notesReady.folder) = (true, folder)
+                notesReady.detail = ru ? "Папка заметок готова." : "The notes folder is ready."
+                notesFailing.detail = ru ? "Нет доступа к \(folder): разрешите BMeet доступ в Системных настройках → Конфиденциальность"
+                    : "No access to \(folder): allow BMeet in System Settings → Privacy & Security"
+                (slackReady.ready, slackReady.token, slackReady.me) = (true, true, "U0123ABCDEF")
+                slackReady.detail = ru ? "Связь работает: тестовое сообщение ушло U0123ABCDEF" : "The connection works: a test message went to U0123ABCDEF"
+                slackFailing.token = true
+                slackFailing.detail = ru ? "Slack не принял токен (invalid_auth): сохраните новый токен бота со страницы OAuth & Permissions"
+                    : "Slack refused the token (invalid_auth): save a new bot token, from the Slack app's OAuth & Permissions page"
+                let tested = ru ? "✗ Токен работает в Konstantinopolskaya Consulting, но тестовая строка не отправлена: slack-me пуст"
+                    : "✗ The token works in Konstantinopolskaya Consulting, but no test line was sent: slack-me is empty"
+                variants = [("off", state(folder: nil, notes: nil, slack: nil)),
+                            ("notes ready, slack ready", state(folder: folder, notes: notesReady, slack: slackReady)),
+                            ("notes failing, slack failing, tested", state(folder: folder, notes: notesFailing, slack: slackFailing, test: tested)),
+                            ("no folder, slack without token", state(folder: nil, notes: nil, slack: SlackState()))]
             } else if page == .shortcuts {
                 variants = [("", { window.notesForCheck = nil }),
                             ("off", { window.notesForCheck = L("Off on the Features page") }),
@@ -235,6 +274,15 @@ enum Checks {
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
     }
 
+    /// The open page's height in the window, as the page check measures it: what its content needs,
+    /// with the window's margins.
+    static func pageHeight(_ window: SettingsWindow) -> Int {
+        guard let view = window.pages[window.page], let content = window.window.contentView else { return 0 }
+        content.layoutSubtreeIfNeeded()
+        let insets = SettingsWindow.insets
+        return Int(ceil(view.fittingSize.height) + insets.top + insets.bottom)
+    }
+
     /// The labels, buttons and menus under `view` whose text does not fit their frame. (Table rows
     /// are left out: a long name may be cut there, and the row says it in full when it is wider.)
     static func cutOffTexts(in view: NSView) -> [String] {
@@ -250,7 +298,10 @@ enum Checks {
                 let wide = label.intrinsicContentSize.width > label.frame.width + 0.5
                 let tall = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: label.frame.width, height: 10_000)).height
                     > label.frame.height + 0.5
-                if cell.wraps ? tall : wide { found.append(label.stringValue) }
+                // (a path cut in the middle on purpose, the whole of it in its tooltip, is not cut off)
+                let whole = label.lineBreakMode == .byTruncatingMiddle
+                    && label.toolTip.map { ($0 as NSString).abbreviatingWithTildeInPath == label.stringValue } == true
+                if !whole, cell.wraps ? tall : wide { found.append(label.stringValue) }
             }
         } else if let popup = view as? NSPopUpButton {
             if popup.intrinsicContentSize.width > popup.frame.width + 0.5 { found.append(popup.titleOfSelectedItem ?? "pop-up menu") }
@@ -270,7 +321,8 @@ enum Checks {
         if let popup = view as? NSPopUpButton {
             found += popup.itemTitles
         } else if let label = view as? NSTextField {
-            if !label.stringValue.isEmpty { found.append(label.stringValue) }
+            // (a secure field's contents are a secret, not a text of the page: only its placeholder)
+            if !label.stringValue.isEmpty, !(label is NSSecureTextField) { found.append(label.stringValue) }
             if let hint = label.placeholderString { found.append(hint) }
         } else if let button = view as? NSButton, !button.title.isEmpty {
             found.append(button.title)
@@ -457,6 +509,47 @@ enum Checks {
             case "summary-auto":
                 window.select(.summaries)
                 window.summaryAutoBox.performClick(nil)
+            case "summary-format":
+                window.select(.summaries)
+                guard let item = window.summaryFormatPopup.itemArray.first(where: { $0.representedObject as? String == arg }) else {
+                    complain("no summary format \(arg)")
+                    return 2
+                }
+                window.summaryFormatPopup.select(item)
+                window.summaryFormatPopup.sendAction(window.summaryFormatPopup.action, to: window.summaryFormatPopup.target)
+            case "summary-name":
+                window.select(.summaries)
+                window.summaryNameField.stringValue = arg
+                window.summaryNameField.sendAction(window.summaryNameField.action, to: window.summaryNameField.target)
+            case "summary-edit-format":
+                window.select(.summaries)
+                guard !window.summaryEditFormat.isHidden else { complain("Edit Format… is not shown"); return 2 }
+                window.summaryEditFormat.performClick(nil)
+            case "notes-folder":   // (the folder chooser's answer: a check opens none)
+                window.select(.sharing)
+                window.folderForCheck = arg
+                window.notesChoose.performClick(nil)
+            case "notes-clear", "notes-auto", "notes-transcript", "notes-tasks":
+                window.select(.sharing)
+                (name == "notes-clear" ? window.notesClear : name == "notes-auto" ? window.notesAutoBox
+                    : name == "notes-transcript" ? window.notesTranscriptBox : window.notesTasksBox).performClick(nil)
+            case "slack", "slack-auto", "slack-remove", "slack-test", "slack-people", "slack-guide":
+                window.select(.sharing)
+                (name == "slack" ? window.slackBox : name == "slack-auto" ? window.slackAutoBox
+                    : name == "slack-remove" ? window.slackRemove : name == "slack-test" ? window.slackTest
+                    : name == "slack-people" ? window.slackPeople : window.slackGuide).performClick(nil)
+            case "slack-token":
+                window.select(.sharing)
+                window.slackTokenField.stringValue = arg
+                window.slackSave.performClick(nil)
+            case "slack-token-return":   // (Return in the token field)
+                window.select(.sharing)
+                window.slackTokenField.stringValue = arg
+                window.slackTokenField.sendAction(window.slackTokenField.action, to: window.slackTokenField.target)
+            case "slack-me":
+                window.select(.sharing)
+                window.slackMeField.stringValue = arg
+                window.slackMeField.sendAction(window.slackMeField.action, to: window.slackMeField.target)
             case "summary-key":
                 window.select(.summaries)
                 window.summaryKeyField.stringValue = arg
@@ -506,6 +599,23 @@ enum Checks {
                 }
                 window.dictationPopup.select(item)
                 window.dictationPopup.sendAction(window.dictationPopup.action, to: window.dictationPopup.target)
+            case "meeting-language":
+                window.select(.languages)
+                guard let item = window.meetingPopup.itemArray.first(where: { $0.representedObject as? String == arg }) else {
+                    complain("\(arg) is not in the meeting language's pop-up")
+                    return 2
+                }
+                window.meetingPopup.select(item)
+                window.meetingPopup.sendAction(window.meetingPopup.action, to: window.meetingPopup.target)
+            case "set":
+                // (another program writes a settings file while the window is open; BMeet looks every 2 s)
+                let parts = arg.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                guard parts.count == 2, !parts[0].isEmpty, !parts[0].hasPrefix("."), !parts[0].contains("/") else {
+                    complain("set:FILE=VALUE")
+                    return 2
+                }
+                Settings.set(parts[0], parts[1])
+                app.settingsChanged()
             case "shortcut":
                 let parts = arg.split(separator: "=", maxSplits: 1).map(String.init)
                 guard parts.count == 2, let recorder = window.recorders[parts[0]] else { complain("shortcut:ACTION=KEYS"); return 2 }
@@ -526,10 +636,14 @@ enum Checks {
         for name in (try? FileManager.default.contentsOfDirectory(atPath: Paths.config.path)) ?? [] {
             files[name] = (try? String(contentsOf: Paths.config.appendingPathComponent(name), encoding: .utf8)) ?? ""
         }
-        out(["files": files, "shortcuts": app.hotKeys.labels, "page": window.page.rawValue, "title": window.window.title,
+        out(["files": files, "shortcuts": app.hotKeys.labels, "page": window.page.rawValue, "page_height": pageHeight(window),
+             "title": window.window.title,
              "toolbar": (window.window.toolbar?.items ?? []).map(\.label), "message": window.shortcutMessage.stringValue,
              "rows": Array(window.rows.prefix(6)), "lang": Interface.language, "recording": window.recorders.values.contains(where: \.isRecording),
              "unload": window.unloadPopup.titleOfSelectedItem ?? "", "dictation_language": Settings.language,
+             "dictation_popup": window.dictationPopup.itemTitles,
+             "meeting_language": ["chosen": window.meetingPopup.selectedItem?.representedObject as? String ?? "",
+                                  "popup": window.meetingPopup.itemTitles],
              "hold": window.holdBox.state == .on,
              "summary": ["route": window.summaryPopup.selectedItem?.representedObject as? String ?? "",
                          "status": window.summaryStatus.stringValue, "test": window.summaryTestResult.stringValue,
@@ -538,7 +652,22 @@ enum Checks {
                          "auto": window.summaryAutoBox.state == .on, "sign_in": SettingsWindow.signIns,
                          "opened": SettingsWindow.opened, "popup": window.summaryPopup.itemTitles,
                          "sign_in_shown": !window.summarySignIn.isHidden, "get_shown": !window.summaryGet.isHidden,
-                         "get_title": window.summaryGet.title, "key_shown": !window.summaryKeyField.isHiddenOrHasHiddenAncestor],
+                         "get_title": window.summaryGet.title, "key_shown": !window.summaryKeyField.isHiddenOrHasHiddenAncestor,
+                         "format": window.summaryFormatPopup.selectedItem?.representedObject as? String ?? "",
+                         "format_popup": window.summaryFormatPopup.itemTitles, "format_note": window.summaryFormatNote.stringValue,
+                         "edit_format_shown": !window.summaryEditFormat.isHiddenOrHasHiddenAncestor,
+                         "name": window.summaryNameField.stringValue,
+                         "name_shown": !window.summaryNameField.isHiddenOrHasHiddenAncestor],
+             "sharing": ["folder": window.notesFolderText.stringValue, "folder_tooltip": window.notesFolderText.toolTip ?? "",
+                         "notes_status": window.notesStatus.stringValue,
+                         "notes_auto": window.notesAutoBox.state == .on, "notes_transcript": window.notesTranscriptBox.state == .on,
+                         "notes_tasks": window.notesTasksBox.state == .on, "notes_switches": window.notesAutoBox.isEnabled,
+                         "slack": window.slackBox.state == .on, "slack_status": window.slackStatus.stringValue,
+                         "token_empty": window.slackTokenField.stringValue.isEmpty,   // (never what is in it)
+                         "token_placeholder": window.slackTokenField.placeholderString ?? "",
+                         "me": window.slackMeField.stringValue, "slack_auto": window.slackAutoBox.state == .on,
+                         "slack_controls": window.slackMeField.isEnabled, "test": window.slackTestResult.stringValue],
+             "edited": SettingsWindow.edited,
              "texts": texts(in: window.window.contentView ?? NSView()),
              "disabled": disabledButtons(in: window.window.contentView ?? NSView())])
         return 0

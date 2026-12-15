@@ -36,49 +36,17 @@ struct SummaryState: Equatable {
 enum SummaryTool {
     /// The program and its first arguments. A check may name a stand-in (BMEET_SUMMARIZE, honoured
     /// only while a check runs: those need folders of their own), which runs instead of BMeet's Python.
-    static func command() -> (URL, [String]) {
-        if Checks.active, let stand = Paths.env["BMEET_SUMMARIZE"], !stand.isEmpty { return (URL(fileURLWithPath: stand), []) }
-        return (Paths.python, ["-I", Paths.summarize.path])
-    }
+    static func command() -> (URL, [String]) { ToolProcess.command(Paths.summarize, standIn: "BMEET_SUMMARIZE") }
 
     /// Runs bmeet-summarize with `args` (and `stdin` on its standard input): exit status, stdout, stderr.
     static func runSync(_ args: [String], stdin: String? = nil) -> (Int32, String, String) {
-        let (exe, first) = command()
-        let p = Process()
-        p.executableURL = exe
-        p.arguments = first + args
-        let out = Pipe(), err = Pipe(), input = Pipe()
-        p.standardOutput = out
-        p.standardError = err
-        p.standardInput = stdin == nil ? FileHandle.nullDevice : input
-        do { try p.run() } catch { return (127, "", error.localizedDescription) }
-        var outData = Data(), errData = Data()
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global().async { outData = out.fileHandleForReading.readDataToEndOfFile(); group.leave() }
-        group.enter()
-        DispatchQueue.global().async { errData = err.fileHandleForReading.readDataToEndOfFile(); group.leave() }
-        if let stdin {
-            input.fileHandleForWriting.write(Data(stdin.utf8))
-            try? input.fileHandleForWriting.close()
-        }
-        p.waitUntilExit()
-        group.wait()
-        return (p.terminationStatus, String(decoding: outData, as: UTF8.self), String(decoding: errData, as: UTF8.self))
+        ToolProcess.runSync(command(), args, stdin: stdin)
     }
 
     /// Runs it off the main thread (in a check: at once, so what a test asks is there when it looks);
     /// `done` is called on the main thread.
     static func run(_ args: [String], stdin: String? = nil, done: @escaping (Int32, String, String) -> Void) {
-        if SettingsWindow.offScreen {
-            let (code, out, err) = runSync(args, stdin: stdin)
-            done(code, out, err)
-            return
-        }
-        DispatchQueue.global().async {
-            let (code, out, err) = runSync(args, stdin: stdin)
-            DispatchQueue.main.async { done(code, out, err) }
-        }
+        ToolProcess.run(command(), args, stdin: stdin, done: done)
     }
 
     /// Is `route` ready? (`test`: one tiny made-up prompt is sent, to see an answer come back.)

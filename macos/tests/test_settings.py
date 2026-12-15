@@ -148,13 +148,14 @@ class Pages(Base):
                 self.assertFalse(line["too_wide"])
                 self.assertEqual(line["untranslated"], [], "texts without their Russian line")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual({line["page"] for line in lines}, {"general", "features", "languages", "shortcuts", "summaries", "about"})
+        self.assertEqual({line["page"] for line in lines},
+                         {"general", "features", "languages", "shortcuts", "summaries", "sharing", "about"})
         return lines
 
     def test_every_page_fits_in_english(self) -> None:
         lines = self.check("en")
         general = next(line for line in lines if line["page"] == "general")
-        self.assertEqual(general["toolbar"], ["General", "Features", "Languages", "Shortcuts", "Summaries", "About"])
+        self.assertEqual(general["toolbar"], ["General", "Features", "Languages", "Shortcuts", "Summaries", "Sharing", "About"])
         self.assertIn("Start BMeet at login", general["texts"])
         about = [line for line in lines if line["page"] == "about"]
         self.assertTrue(any("BMeet 10.10.10 is available." in line["texts"] for line in about))
@@ -164,7 +165,7 @@ class Pages(Base):
     def test_every_page_fits_in_russian(self) -> None:
         lines = self.check("ru")
         general = next(line for line in lines if line["page"] == "general")
-        self.assertEqual(general["toolbar"], ["Основные", "Функции", "Языки", "Сочетания клавиш", "Резюме", "О программе"])
+        self.assertEqual(general["toolbar"], ["Основные", "Функции", "Языки", "Сочетания клавиш", "Резюме", "Выгрузка", "О программе"])
         self.assertEqual(general["title"], "Основные")
         for line in lines:
             # every text but names (BMeet, the models, the licences, keys) is in Russian
@@ -434,6 +435,15 @@ if "--check" in args:
             answer.update(ready=False, detail="no key is saved")
     print(json.dumps(answer))
     sys.exit(0)
+if "--format-text" in args:
+    if mode.get("format_fail"):
+        print("bmeet-summarize: something went wrong", file=sys.stderr)
+        sys.exit(1)
+    if mode.get("format_meanwhile"):   # (the user saves a format file of their own while the tool answers)
+        path, text = mode["format_meanwhile"]
+        open(path, "w", encoding="utf-8").write(text)
+    print(mode.get("format_text", "## Result\n\n## Topics\n"), end="")
+    sys.exit(0)
 sys.exit(2)
 '''
 
@@ -599,6 +609,482 @@ class Summaries(Base):
             code = "\n".join(line for line in path.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("//"))
             self.assertNotRegex(code, r"import Security|SecItem|SecKeychain|kSecClass", path.name)
 
+    # The format and the name (summary-format, summary-format.md, name: bmeet-summarize reads them)
+
+    def format_calls(self) -> list[dict]:
+        return [c for c in self.calls() if "--format-text" in c["argv"]]
+
+    def test_the_format_writes_its_file_for_each_choice(self) -> None:
+        out = self.f.act("summary:claude")["summary"]
+        self.assertEqual((out["format"], out["format_popup"]), ("brief", ["Brief", "Detailed", "Custom"]))
+        self.assertIsNone(self.f.get("summary-format"))                       # (shown, never written)
+        self.assertFalse(out["edit_format_shown"])
+        for choice in ("detailed", "custom", "brief"):
+            with self.subTest(choice=choice):
+                out = self.f.act(f"summary-format:{choice}")["summary"]
+                self.assertEqual(self.f.get("summary-format"), choice)
+                self.assertEqual(out["format"], choice)
+                self.assertEqual(out["edit_format_shown"], choice == "custom")
+        self.assertEqual(self.f.run("--settings-act", "summary-format:verbose", check=False).returncode, 2)
+        self.assertEqual(self.format_calls(), [])                              # (a choice asks the tool for nothing)
+
+    def test_the_file_is_read_as_the_tool_reads_it(self) -> None:
+        self.f.set("summary", "claude")
+        for content, shown in (("Detailed", "detailed"), ("CUSTOM", "custom"), ("verbose", "brief"), ("", "brief")):
+            with self.subTest(content=content):
+                self.f.set("summary-format", content)
+                self.assertEqual(self.f.act("page:summaries")["summary"]["format"], shown)
+                self.assertEqual(self.f.get("summary-format"), content)        # (left as it is)
+
+    def test_the_format_and_the_name_are_their_first_line_as_bmeet_summarize_reads_it(self) -> None:
+        # (Windows line ends, or an empty first line: the tool reads the first line, whatever ends it)
+        self.f.set("summary", "claude")
+        for name, content, shown in (("format", b"detailed\r\n", "detailed"), ("format", b"\ndetailed\n", "brief"),
+                                     ("format", b"Custom\r", "custom"), ("name", b"Anna Petrova\r\n", "Anna Petrova"),
+                                     ("name", b"\nAnna\n", "")):
+            with self.subTest(name=name, content=content):
+                path = self.f.config / ("summary-format" if name == "format" else "name")
+                path.write_bytes(content)
+                self.assertEqual(self.f.act("page:summaries")["summary"][name], shown)
+                self.assertEqual(path.read_bytes(), content)                   # (left as it is)
+                path.unlink()
+
+    def test_edit_format_makes_the_file_once_from_the_detailed_format(self) -> None:
+        text = "## Result\n\nOne line.\n\n## Тема\n- [ ] Task\n"
+        self.mode(format_text=text)
+        out = self.f.act("summary:claude", "summary-format:custom", "summary-edit-format")
+        path = self.f.config / "summary-format.md"
+        self.assertEqual(path.read_text(encoding="utf-8"), text)
+        self.assertEqual(out["edited"], [{"file": "summary-format.md", "created": True}])
+        self.assertEqual([c["argv"] for c in self.format_calls()], [["--format-text", "detailed"]])
+        self.assertEqual([p.name for p in self.f.config.iterdir() if p.name.startswith(".")], [])   # (no temporary left)
+        # once there, it is the user's: opened again, never written, and the tool is not asked again
+        path.write_text("my own\n", encoding="utf-8")
+        out = self.f.act("summary-edit-format")
+        self.assertEqual(path.read_text(encoding="utf-8"), "my own\n")
+        self.assertEqual(out["edited"], [{"file": "summary-format.md", "created": False}])
+        self.assertEqual(len(self.format_calls()), 1)
+
+    def test_an_existing_format_file_is_never_written_not_even_an_empty_one(self) -> None:
+        path = self.f.config / "summary-format.md"
+        for name, content in (("empty", b""), ("blank", b"\n\n"), ("own", "Свой формат\n".encode()), ("not UTF-8", b"\xff\xfe")):
+            with self.subTest(file=name):
+                path.write_bytes(content)
+                out = self.f.act("summary:claude", "summary-format:custom", "summary-edit-format")
+                self.assertEqual(path.read_bytes(), content)
+                self.assertEqual(out["edited"], [{"file": "summary-format.md", "created": False}])
+        path.unlink()
+        path.symlink_to(self.f.root / "nowhere.md")                              # (a link that leads nowhere is there too)
+        self.f.act("summary-edit-format")
+        self.assertTrue(path.is_symlink())
+        self.assertFalse((self.f.root / "nowhere.md").exists())
+        self.assertEqual(self.format_calls(), [])
+
+    def test_a_format_file_saved_while_the_tool_answers_is_kept(self) -> None:
+        # (missing when Edit Format… looks, there when the tool's text is to be written: the user's comes first)
+        path = self.f.config / "summary-format.md"
+        mine = "## Мой формат\n"
+        self.mode(format_text="## Result\n\n## Topics\n", format_meanwhile=[str(path), mine])
+        out = self.f.act("summary:claude", "summary-format:custom", "summary-edit-format")
+        self.assertEqual(len(self.format_calls()), 1)
+        self.assertEqual(path.read_bytes(), mine.encode())
+        self.assertEqual(out["edited"], [{"file": "summary-format.md", "created": False}])
+        self.assertNotIn("✗", out["summary"]["format_note"])                    # (no error either)
+        self.assertEqual([p.name for p in self.f.config.iterdir() if p.name.startswith(".")], [])   # (no temporary left)
+
+    def test_when_the_tool_gives_no_format_nothing_is_written_or_opened(self) -> None:
+        self.mode(format_fail=True)
+        out = self.f.act("summary:claude", "summary-format:custom", "summary-edit-format")
+        self.assertFalse((self.f.config / "summary-format.md").exists())
+        self.assertEqual(out["edited"], [])
+        self.assertEqual(out["summary"]["format_note"], "✗ BMeet could not run its summary tool: run the installer again")
+        self.assertEqual([p.name for p in self.f.config.iterdir() if p.name.startswith(".")], [])   # (no temporary left)
+
+    def test_edit_format_is_only_there_with_custom(self) -> None:
+        for choice in ("brief", "detailed"):
+            with self.subTest(choice=choice):
+                out = self.f.act("summary:claude", f"summary-format:{choice}")["summary"]   # (chosen, and read back)
+                self.assertEqual((self.f.get("summary-format"), out["format"]), (choice, choice))
+                self.assertFalse(out["edit_format_shown"])
+                p = self.f.run("--settings-act", "summary-edit-format", check=False)
+                self.assertEqual((p.returncode, p.stderr), (2, "BMeet: Edit Format… is not shown\n"))
+        self.assertFalse((self.f.config / "summary-format.md").exists())
+        out = self.f.act("summary-format:custom", "summary-edit-format")
+        self.assertTrue(out["summary"]["edit_format_shown"])
+        self.assertEqual(out["edited"], [{"file": "summary-format.md", "created": True}])
+
+    def test_your_name(self) -> None:
+        out = self.f.act("summary:claude", "summary-name:  Anna Petrova  ")
+        self.assertEqual(self.f.get("name"), "Anna Petrova")
+        self.assertEqual(out["summary"]["name"], "Anna Petrova")
+        self.assertIn("A summary then calls you by it instead of “You”.", out["texts"])
+        self.assertIn("Your name:", out["texts"])
+        self.f.set("name", "Иван")
+        self.assertEqual(self.f.act("page:summaries")["summary"]["name"], "Иван")
+        self.f.act("summary-name:")
+        self.assertEqual(self.f.get("name"), "")
+        self.assertEqual(self.format_calls(), [])
+
+    def test_the_format_and_the_name_hide_with_summaries_off(self) -> None:
+        out = self.f.act("summary:off")
+        self.assertFalse(out["summary"]["name_shown"])
+        self.assertFalse(out["summary"]["edit_format_shown"])
+        for text in ("Format:", "Your name:", "Brief", "An overview, decisions, action items and open questions."):
+            self.assertNotIn(text, out["texts"])
+        self.f.set("summary-format", "custom")
+        out = self.f.act("summary:codex")
+        self.assertTrue(out["summary"]["name_shown"])
+        self.assertTrue(out["summary"]["edit_format_shown"])
+        for text in ("Format:", "Your name:", "Edit Format…",
+                     "Your own format, in summary-format.md. Edit Format… makes it from Detailed when it is missing."):
+            self.assertIn(text, out["texts"])
+
+    def test_the_page_follows_the_format_and_the_name(self) -> None:
+        out = self.f.act("summary:claude", "set:summary-format=detailed", "set:name=Bob")["summary"]
+        self.assertEqual((out["format"], out["name"]), ("detailed", "Bob"))
+        self.assertEqual(out["format_note"], "By topic, with time ranges, a task list and a short version for a chat.")
+
+    def test_the_format_and_the_name_in_russian(self) -> None:
+        self.f.set("summary", "claude")
+        self.f.set("summary-format", "custom")
+        out = self.f.json("--settings-act", "page:summaries", "--lang", "ru")
+        self.assertEqual(out["summary"]["format_popup"], ["Краткий", "Подробный", "Свой"])
+        for text in ("Формат:", "Ваше имя:", "Изменить формат…", "Тогда резюме называет вас так, а не «You».",
+                     "Ваш собственный формат в файле summary-format.md. Если файла нет, «Изменить формат…» создаст его из подробного."):
+            self.assertIn(text, out["texts"])
+
+
+FAKE_SHARING = r'''#!{python}
+# bmeet-notes and bmeet-slack as Settings → Sharing asks them, in a check (BMEET_NOTES, BMEET_SLACK): they
+# answer from mode.json and write down each call (tool, argv, stdin) in calls.jsonl. A saved token is only
+# a mark that one was given: no Keychain, no Slack and no network is ever near them.
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+tool = os.path.basename(__file__)
+args = sys.argv[1:]
+stdin = "" if sys.stdin.isatty() else sys.stdin.read()
+open(os.path.join(here, "calls.jsonl"), "a").write(json.dumps({{"tool": tool, "argv": args, "stdin": stdin}}) + "\n")
+mode = json.load(open(os.path.join(here, "mode.json")))
+saved = os.path.join(here, "token-saved")
+if "--set-token" in args:
+    if mode.get("token_echo"):   # (a tool that repeats what it was given in its error)
+        print(f"bmeet-slack: the Keychain refused {{stdin.strip()}} twice, {{stdin.strip()}}", file=sys.stderr)
+        sys.exit(1)
+    if mode.get("token_fail") or not stdin.strip():
+        print("bmeet-slack: the token could not be saved in the Keychain", file=sys.stderr)
+        sys.exit(1)
+    open(saved, "w").write("yes")
+    sys.exit(0)
+if "--remove-token" in args:
+    if os.path.exists(saved):
+        os.remove(saved)
+    sys.exit(0)
+if "--check" in args:
+    answer = dict(mode.get(tool + ("-test" if "--test" in args else ""), mode[tool]))
+    if tool == "slack":
+        answer["token"] = os.path.exists(saved)
+        if not answer["token"]:
+            answer.update(ready=False, detail="no Slack token is saved")
+    print(json.dumps(answer, ensure_ascii=False))
+    sys.exit(0)
+sys.exit(2)
+'''
+
+NOTES_READY = {"ready": True, "folder": "/x", "detail": "The notes folder is ready."}
+SLACK_READY = {"ready": True, "token": True, "workspace": None, "me": "U0123ABCDEF", "detail": "Ready"}
+
+
+class Sharing(Base):
+    """Settings → Sharing, worked as clicks do: the files it writes, what it shows of bmeet-notes and
+    bmeet-slack (stand-ins), where a Slack token goes (the tool's standard input, and nowhere else),
+    and what it never does: start the Slack tool while sending to Slack is off, write a file of the
+    user's that is there."""
+
+    TOKEN = "xoxb-1111-2222-SECRETsecret"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.stand = Path(tempfile.mkdtemp(prefix="bm-"))   # (outside the settings folders: what a token could leak into)
+        self.addCleanup(shutil.rmtree, self.stand, True)
+        for name in ("notes", "slack"):
+            tool = self.stand / name
+            tool.write_text(FAKE_SHARING.format(python=sys.executable))
+            tool.chmod(0o755)
+            self.f.env["BMEET_" + name.upper()] = str(tool)
+        self.mode()
+        self.folder = self.f.root / "Notes"
+        self.folder.mkdir()
+
+    def mode(self, **tools) -> None:
+        state = {"notes": NOTES_READY, "slack": SLACK_READY,
+                 "slack-test": dict(SLACK_READY, workspace="Acme", detail="The connection works: a test message went to U0123ABCDEF")}
+        state.update(tools)
+        (self.stand / "mode.json").write_text(json.dumps(state))
+
+    def calls(self, tool: str | None = None) -> list[dict]:
+        try:
+            lines = [json.loads(x) for x in (self.stand / "calls.jsonl").read_text().splitlines()]
+        except OSError:
+            return []
+        return [c for c in lines if tool is None or c["tool"] == tool]
+
+    def sharing(self, *acts: str) -> dict:
+        return self.f.act("page:sharing", *acts)["sharing"]
+
+    def test_the_page_sits_between_summaries_and_about(self) -> None:
+        out = self.f.act("page:sharing")
+        self.assertEqual((out["page"], out["title"]), ("sharing", "Sharing"))
+        self.assertEqual(out["toolbar"][-3:], ["Summaries", "Sharing", "About"])
+        for text in ("Notes folder:", "Save each follow-up there by itself", "Include the transcript", "Keep a tasks note",
+                     "Send follow-ups to Slack", "Bot token:", "Your member ID:", "Send each follow-up to me by itself",
+                     "Edit People…", "Test Connection", "How to set up Slack"):
+            self.assertIn(text, out["texts"])
+
+    def test_with_no_files_notes_are_off_and_slack_is_off_and_no_tool_runs(self) -> None:
+        out = self.sharing()
+        self.assertEqual(out["folder"], "No folder is chosen: notes are off.")
+        self.assertEqual((out["notes_auto"], out["notes_transcript"], out["notes_tasks"]), (True, True, True))   # (the tools' defaults)
+        self.assertFalse(out["notes_switches"])
+        self.assertFalse(out["slack"])
+        self.assertFalse(out["slack_controls"])
+        self.assertEqual(out["slack_status"], "Off: BMeet sends nothing to Slack.")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(list(self.f.config.iterdir()), [])   # (opening the page writes nothing)
+
+    def test_choosing_and_clearing_the_folder(self) -> None:
+        out = self.sharing(f"notes-folder:{self.folder}")
+        self.assertEqual(self.f.get("notes-folder"), str(self.folder))
+        self.assertEqual(out["notes_status"], "✓ The notes folder is ready.")
+        self.assertTrue(out["notes_switches"])
+        self.assertEqual(self.calls("notes")[-1]["argv"], ["--check", "--json", "--localized"])
+        self.assertEqual(self.f.get("notes-auto"), None)   # (choosing a folder changes no switch)
+        out = self.sharing("notes-clear")
+        self.assertEqual(self.f.get("notes-folder"), "")   # (empty: notes are off, as bmeet-notes reads it)
+        self.assertEqual(out["folder"], "No folder is chosen: notes are off.")
+        self.assertFalse(out["notes_switches"])
+
+    def test_the_three_switches_write_their_files_only_with_a_folder(self) -> None:
+        self.sharing("notes-auto", "notes-transcript", "notes-tasks")
+        self.assertEqual([self.f.get(n) for n in ("notes-auto", "notes-transcript", "notes-tasks")], [None, None, None])
+        self.f.set("notes-folder", str(self.folder))
+        out = self.sharing("notes-auto", "notes-transcript", "notes-tasks")
+        self.assertEqual([self.f.get(n) for n in ("notes-auto", "notes-transcript", "notes-tasks")], ["off", "off", "off"])
+        self.assertEqual((out["notes_auto"], out["notes_transcript"], out["notes_tasks"]), (False, False, False))
+        self.sharing("notes-transcript")
+        self.assertEqual(self.f.get("notes-transcript"), "on")
+
+    def test_the_switches_show_their_files_as_bmeet_notes_reads_them(self) -> None:
+        self.f.set("notes-folder", "~/Notes")
+        self.f.set("notes-auto", "OFF")
+        self.f.set("notes-transcript", "")     # (empty: the default, on)
+        self.f.set("notes-tasks", "maybe")     # (only "on" is on)
+        out = self.sharing()
+        self.assertEqual(out["folder"], "~/Notes")
+        self.assertEqual((out["notes_auto"], out["notes_transcript"], out["notes_tasks"]), (False, True, False))
+        self.assertEqual((self.f.get("notes-auto"), self.f.get("notes-tasks")), ("OFF", "maybe"))   # (never rewritten)
+
+    def test_a_long_notes_folder_is_one_line_and_the_page_keeps_its_height(self) -> None:
+        # (an Obsidian vault in iCloud Drive: cut in the middle on the page, the whole path in its tooltip)
+        long = (self.f.root / "Library" / "Mobile Documents" / "iCloud~md~obsidian" / "Documents"
+                / "Рабочие заметки по проектам" / "Встречи и созвоны")
+        long.mkdir(parents=True)
+        self.assertGreater(len(str(long)), 100)
+        short = self.f.act("page:sharing", f"notes-folder:{self.folder}")
+        out = self.f.act("page:sharing", f"notes-folder:{long}")
+        self.assertEqual(out["page_height"], short["page_height"])
+        self.assertEqual((out["sharing"]["folder"], out["sharing"]["folder_tooltip"]), (str(long), str(long)))
+        self.assertEqual(self.f.get("notes-folder"), str(long))
+        self.assertEqual(short["sharing"]["folder_tooltip"], str(self.folder))
+        self.assertEqual(self.sharing("notes-clear")["folder_tooltip"], "")   # (no folder, no tooltip)
+        # (under HOME the page shortens the path with ~; the tooltip is the value as written)
+        home = self.f.root / "home"
+        vault = home / "Library" / "Mobile Documents" / "iCloud~md~obsidian" / "Documents" / "Встречи и созвоны"
+        vault.mkdir(parents=True)
+        self.f.env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))   # (the second is the one AppKit reads)
+        out = self.f.act("page:sharing", f"notes-folder:{vault}")
+        self.assertEqual(self.f.get("notes-folder"), str(vault))
+        self.assertEqual(out["sharing"]["folder_tooltip"], str(vault))
+        self.assertEqual(out["sharing"]["folder"], "~/" + str(vault.relative_to(home)))
+        self.assertEqual(out["page_height"], short["page_height"])
+
+    def test_a_notes_folder_with_windows_line_ends_is_read_as_bmeet_notes_reads_it(self) -> None:
+        (self.f.config / "notes-folder").write_bytes(f"{self.folder}\r\n".encode())
+        (self.f.config / "notes-tasks").write_bytes(b"\noff\n")   # (an empty first line: the default, on)
+        out = self.sharing()
+        self.assertEqual(out["folder"], str(self.folder))
+        self.assertTrue(out["notes_switches"])
+        self.assertTrue(out["notes_tasks"])
+        self.assertEqual(self.calls("notes")[-1]["argv"], ["--check", "--json", "--localized"])
+        self.assertEqual(out["notes_status"], "✓ The notes folder is ready.")
+        self.assertEqual((self.f.config / "notes-folder").read_bytes(), f"{self.folder}\r\n".encode())   # (left as it is)
+
+    def test_slack_is_on_exactly_when_bmeet_slack_reads_it_so(self) -> None:
+        # (its first line, whatever ends it: "on" with Windows line ends is on, an empty first line is off)
+        (self.f.config / "slack-me").write_bytes(b"U0123ABCDEF\r\n")
+        for content, on in ((b"on\r\n", True), (b"\non\n", False), (b"ON\r", True)):
+            with self.subTest(content=content):
+                (self.f.config / "slack").write_bytes(content)
+                asked = len(self.calls("slack"))
+                out = self.sharing()
+                self.assertEqual((out["slack"], out["slack_controls"]), (on, on))
+                self.assertEqual(len(self.calls("slack")) > asked, on)   # (the tool is started only while it is on)
+                self.assertEqual(out["me"], "U0123ABCDEF")
+                self.assertEqual((self.f.config / "slack").read_bytes(), content)
+
+    def test_what_the_notes_tool_says(self) -> None:
+        self.f.set("notes-folder", str(self.folder))
+        self.mode(notes={"ready": False, "folder": str(self.folder), "detail": "BMeet cannot write to the notes folder"})
+        self.assertEqual(self.sharing()["notes_status"], "✗ BMeet cannot write to the notes folder")
+        self.f.env["BMEET_NOTES"] = str(self.stand / "missing")
+        self.assertEqual(self.sharing()["notes_status"], "✗ BMeet could not run its notes tool: run the installer again")
+
+    def test_with_slack_off_its_controls_do_nothing_and_its_tool_never_starts(self) -> None:
+        out = self.sharing(f"slack-token:{self.TOKEN}", f"slack-token-return:{self.TOKEN}", "slack-remove", "slack-me:U0123ABCDEF",
+                           "slack-auto", "slack-people", "slack-test")
+        self.assertEqual(self.calls("slack"), [])
+        self.assertEqual(list(self.f.config.iterdir()), [])
+        self.assertTrue(out["token_empty"])
+        self.f.set("slack", "maybe")   # (only "on" is on, as bmeet-slack reads it)
+        self.assertFalse(self.sharing()["slack"])
+        self.assertEqual(self.calls("slack"), [])
+
+    def last_token_act(self, act: str, slack: str) -> dict:
+        """The check's output when `act` with the token is its last act: it says whether the field is
+        empty, and never what is in it (not in `sharing`, not in the page's texts, not on stderr)."""
+        self.f.set("slack", slack)
+        p = self.f.run("--settings-act", "page:sharing", f"{act}:{self.TOKEN}")
+        self.assertNotIn(self.TOKEN, p.stdout + p.stderr)
+        out = json.loads(p.stdout)
+        self.assertNotIn("token_field", out["sharing"])
+        self.assertNotIn(self.TOKEN, out["texts"])
+        return out["sharing"]
+
+    def test_the_check_never_shows_the_token_when_save_is_its_last_act(self) -> None:
+        # (with Slack off, Save cannot be clicked: the field keeps what the act put in it, unsaid)
+        self.assertFalse(self.last_token_act("slack-token", "off")["token_empty"])
+        self.assertEqual(self.calls("slack"), [])
+        self.assertTrue(self.last_token_act("slack-token", "on")["token_empty"])
+
+    def test_the_check_never_shows_the_token_when_return_is_its_last_act(self) -> None:
+        self.assertTrue(self.last_token_act("slack-token-return", "off")["token_empty"])
+        self.assertEqual(self.calls("slack"), [])
+        self.assertTrue(self.last_token_act("slack-token-return", "on")["token_empty"])
+
+    def test_the_switch_writes_its_file_and_asks_the_tool(self) -> None:
+        out = self.sharing("slack")
+        self.assertEqual(self.f.get("slack"), "on")
+        self.assertTrue(out["slack_controls"])
+        self.assertEqual(self.calls("slack")[-1]["argv"], ["--check", "--json", "--localized"])
+        self.assertEqual(out["slack_status"], "✗ no Slack token is saved")
+        self.assertEqual(out["token_placeholder"], "Paste the bot token")
+        self.assertFalse(self.sharing("slack")["slack"])
+        self.assertEqual(self.f.get("slack"), "off")
+
+    def test_the_token_goes_to_the_tool_on_its_standard_input_and_nowhere_else(self) -> None:
+        self.f.set("slack", "on")
+        for act in ("slack-token", "slack-token-return"):
+            with self.subTest(act=act):
+                p = self.f.run("--settings-act", "page:sharing", f"{act}:  {self.TOKEN}\n")
+                out = json.loads(p.stdout)["sharing"]
+                saves = [c for c in self.calls("slack") if "--set-token" in c["argv"]]
+                self.assertEqual(saves[-1], {"tool": "slack", "argv": ["--set-token", "--localized"], "stdin": self.TOKEN + "\n"})
+                self.assertTrue(out["token_empty"])                   # (the field is emptied at once)
+                self.assertEqual(out["token_placeholder"], "Token saved")
+                self.assertEqual(out["slack_status"], "✓ Ready")
+                self.assertNotIn(self.TOKEN, p.stdout + p.stderr)
+        self.assertFalse(any(self.TOKEN in " ".join(c["argv"]) for c in self.calls()))
+        for path in [*self.f.root.rglob("*"), *self.stand.rglob("*")]:
+            if path.is_file() and path.name != "calls.jsonl":   # (the stand-in's own record of its stdin)
+                self.assertNotIn(self.TOKEN.encode(), path.read_bytes(), path)
+
+    def test_a_token_that_cannot_be_saved_says_why(self) -> None:
+        self.f.set("slack", "on")
+        self.mode(token_fail=True)
+        out = self.sharing(f"slack-token:{self.TOKEN}")
+        self.assertEqual(out["test"], "✗ the token could not be saved in the Keychain")
+        self.assertTrue(out["token_empty"])
+        self.assertTrue(self.sharing("slack-token:   ")["token_empty"])   # (an empty one is not sent)
+        self.assertEqual(len([c for c in self.calls("slack") if "--set-token" in c["argv"]]), 1)
+
+    def test_a_failed_save_never_shows_what_was_typed(self) -> None:
+        # (the tool's error repeats its standard input: what was submitted is taken out, the rest stays)
+        self.f.set("slack", "on")
+        self.mode(token_echo=True)
+        p = self.f.run("--settings-act", "page:sharing", f"slack-token:{self.TOKEN}")
+        self.assertNotIn(self.TOKEN, p.stdout + p.stderr)
+        self.assertEqual(json.loads(p.stdout)["sharing"]["test"], "✗ the Keychain refused … twice, …")
+        short = self.sharing("slack-token:abc1234")   # (fewer than 8 characters: no token, the message stays whole)
+        self.assertEqual(short["test"], "✗ the Keychain refused abc1234 twice, abc1234")
+
+    def test_remove_takes_the_token_away(self) -> None:
+        self.f.set("slack", "on")
+        self.sharing(f"slack-token:{self.TOKEN}")
+        out = self.sharing("slack-remove")
+        self.assertIn(["--remove-token", "--localized"], [c["argv"] for c in self.calls("slack")])
+        self.assertEqual(out["slack_status"], "✗ no Slack token is saved")
+        self.assertEqual(out["token_placeholder"], "Paste the bot token")
+
+    def test_the_member_id_and_the_automatic_send_write_their_files(self) -> None:
+        out = self.sharing("slack", "slack-me:  U0123ABCDEF ", "slack-auto")
+        self.assertEqual((self.f.get("slack-me"), self.f.get("slack-auto")), ("U0123ABCDEF", "on"))
+        self.assertEqual((out["me"], out["slack_auto"]), ("U0123ABCDEF", True))
+        self.assertIn("It goes to your own direct message only, never to a channel or anyone else.",
+                      self.f.act("page:sharing")["texts"])
+        self.assertFalse(self.sharing("slack-auto")["slack_auto"])
+        self.assertEqual(self.f.get("slack-auto"), "off")
+
+    def test_edit_people_makes_the_file_only_when_it_is_missing(self) -> None:
+        self.f.set("slack", "on")
+        people = self.f.config / "slack-people"
+        out = self.f.act("page:sharing", "slack-people")
+        self.assertEqual(out["edited"], [{"file": "slack-people", "created": True}])
+        lines = people.read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        for line in lines:   # (examples, so nobody is mentioned yet; each one works once its # is taken away)
+            self.assertTrue(line.startswith("#"), line)
+            m = re.fullmatch(r"([^=]*?)\s*=\s*(\S+)", line[1:].strip())   # (bmeet-slack's `Name = MEMBERID`)
+            if m is None:
+                self.fail(f"not Name = MEMBERID: {line}")
+            self.assertTrue(m[1], line)
+            self.assertRegex(m[2], r"^[UW][A-Z0-9]{6,20}$")
+        for mine in ("Anna = U0123ANNA01\n", ""):
+            people.write_text(mine)
+            out = self.f.act("page:sharing", "slack-people")
+            self.assertEqual(out["edited"], [{"file": "slack-people", "created": False}])
+            self.assertEqual(people.read_text(), mine)
+        people.unlink()
+        people.symlink_to(self.f.root / "nowhere")   # (a link that leads nowhere is not replaced either)
+        self.assertEqual(self.f.act("page:sharing", "slack-people")["edited"], [{"file": "slack-people", "created": False}])
+        self.assertTrue(people.is_symlink())
+        self.assertFalse((self.f.root / "nowhere").exists())
+        self.assertEqual([p.name for p in self.f.config.iterdir() if p.name.startswith(".")], [])
+
+    def test_the_test_button_and_the_guide(self) -> None:
+        self.f.set("slack", "on")
+        self.sharing(f"slack-token:{self.TOKEN}")
+        out = self.f.act("page:sharing", "slack-guide", "slack-test")
+        self.assertEqual(self.calls("slack")[-1]["argv"], ["--check", "--test", "--json", "--localized"])
+        self.assertEqual(out["sharing"]["test"], "✓ The connection works: a test message went to U0123ABCDEF")
+        self.assertEqual(out["summary"]["opened"], ["https://github.com/baakhoff/bmeet/blob/main/docs/slack.md"])
+        self.mode(**{"slack-test": dict(SLACK_READY, ready=False, detail="Slack refused the token (invalid_auth)")})
+        self.assertEqual(self.sharing("slack-test")["test"], "✗ Slack refused the token (invalid_auth)")
+
+    def test_the_page_follows_the_files_while_it_is_open(self) -> None:
+        out = self.sharing(f"set:notes-folder={self.folder}", "set:notes-tasks=off", "set:slack=on", "set:slack-me=U0123ABCDEF")
+        self.assertEqual(out["folder"], str(self.folder))
+        self.assertTrue(out["notes_switches"])
+        self.assertFalse(out["notes_tasks"])
+        self.assertTrue(out["slack"])
+        self.assertEqual(out["me"], "U0123ABCDEF")
+        self.assertTrue(self.calls("slack"))
+
+    def test_russian(self) -> None:
+        out = self.f.act("page:sharing", "--lang", "ru")
+        self.assertEqual(out["title"], "Выгрузка")
+        for text in ("Папка заметок:", "Отправлять резюме в Slack", "Токен бота:"):
+            self.assertIn(text, out["texts"])
+        self.assertEqual(out["sharing"]["folder"], "Папка не выбрана: заметки выключены.")
+
 
 class Languages(Base):
     def test_at_least_one_stays_on(self) -> None:
@@ -651,7 +1137,7 @@ class Languages(Base):
         self.f.set("languages", "ru")
         out = self.f.act("page:languages")
         self.assertEqual(out["dictation_language"], "ru")
-        self.assertNotIn("Automatic", out["texts"])
+        self.assertNotIn("Automatic", out["dictation_popup"])   # (the meeting language's pop-up has its own)
         self.assertNotIn(self.NOTE, out["texts"])
 
     def test_choosing_automatic_writes_auto(self) -> None:
@@ -682,6 +1168,89 @@ class Languages(Base):
         self.assertEqual(self.f.act("search:haw")["rows"], ["haw"])
         # a language that is not Whisper's cannot be found
         self.assertEqual(self.f.run("--settings-act", "language:xx", check=False).returncode, 2)
+
+
+class MeetingLanguage(Base):
+    """Settings → Languages: the language of a meeting's transcript (meeting-language, which
+    npu-transcribe reads at each meeting pass), beside the dictation language and apart from it."""
+
+    NOTE = ("Automatic listens to several parts of the recording and picks one language for the whole meeting. "
+            "Choose a language when BMeet picks the wrong one.")
+
+    def test_automatic_first_then_the_languages_that_are_on(self) -> None:
+        for on, names in (("en", ["Automatic", "English"]), ("ru en", ["Automatic", "Russian", "English"]),
+                          ("de en ru", ["Automatic", "German", "English", "Russian"])):
+            with self.subTest(on=on):
+                self.f.set("languages", on)
+                out = self.f.act("page:languages")
+                self.assertEqual(out["meeting_language"], {"chosen": "auto", "popup": names})
+                self.assertIn(self.NOTE, out["texts"])
+                self.assertIn("Meeting language:", out["texts"])
+        self.assertNotIn("meeting-language", self.f.act("page:languages")["files"])   # (shown, never written)
+
+    def test_each_choice_writes_its_word_and_nothing_else(self) -> None:
+        self.f.set("languages", "en ru")
+        self.f.set("language", "ru")
+        for choice in ("ru", "en", "auto"):
+            with self.subTest(choice=choice):
+                out = self.f.act(f"meeting-language:{choice}")
+                self.assertEqual(self.f.get("meeting-language"), choice)
+                self.assertEqual(out["meeting_language"]["chosen"], choice)
+                self.assertEqual((self.f.get("languages"), self.f.get("language")), ("en ru", "ru"))   # (dictation's own)
+        self.assertEqual(self.f.run("--settings-act", "meeting-language:de", check=False).returncode, 2)   # (not offered)
+
+    def test_auto_missing_empty_unreadable_and_garbage_show_automatic_and_stay(self) -> None:
+        self.f.set("languages", "en ru")
+        path = self.f.config / "meeting-language"
+        for name, content in (("auto", b"auto\n"), ("empty", b""), ("blank", b"  \n"), ("garbage", b"klingon please\n"),
+                              ("not UTF-8", b"\xff\xfe\xfa\n"), ("missing", None)):
+            with self.subTest(file=name):
+                if content is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(content)
+                out = self.f.act("page:languages", "language:de", "language:de")   # (and a language on and off again)
+                self.assertEqual(out["meeting_language"]["chosen"], "auto")
+                if content is None:
+                    self.assertFalse(path.exists())
+                else:
+                    self.assertEqual(path.read_bytes(), content)
+
+    def test_a_code_that_is_off_is_shown_chosen_and_kept(self) -> None:
+        self.f.set("languages", "en ru")
+        self.f.set("meeting-language", "De")                     # (written by hand; the engine takes it in small letters)
+        out = self.f.act("page:languages")
+        self.assertEqual(out["meeting_language"], {"chosen": "de", "popup": ["Automatic", "English", "Russian", "German"]})
+        self.assertEqual(self.f.get("meeting-language"), "De")
+        ru = self.f.json("--settings-act", "page:languages", "--lang", "ru")["meeting_language"]
+        self.assertEqual(ru["popup"], ["Автоматически", "Английский", "Русский", "Немецкий"])
+        # its language turned on and off again: still the meeting's, and the file is not touched
+        out = self.f.act("language:de", "language:de")
+        self.assertEqual(self.f.get("languages"), "en ru")
+        self.assertEqual(self.f.get("meeting-language"), "De")
+        self.assertEqual(out["meeting_language"]["chosen"], "de")
+
+    def test_turning_the_chosen_language_off_keeps_the_file(self) -> None:
+        self.f.set("languages", "en ru")
+        self.f.act("meeting-language:ru")
+        out = self.f.act("language:ru")
+        self.assertEqual(self.f.get("languages"), "en")
+        self.assertEqual(self.f.get("meeting-language"), "ru")
+        self.assertEqual(out["meeting_language"], {"chosen": "ru", "popup": ["Automatic", "English", "Russian"]})
+
+    def test_the_row_follows_the_file_while_the_page_is_open(self) -> None:
+        self.f.set("languages", "en ru")
+        out = self.f.act("page:languages", "set:meeting-language=ru")
+        self.assertEqual(out["meeting_language"]["chosen"], "ru")
+        out = self.f.act("page:languages", "set:meeting-language=auto")
+        self.assertEqual(out["meeting_language"]["chosen"], "auto")
+
+    def test_in_russian(self) -> None:
+        self.f.set("languages", "en ru")
+        texts = self.f.json("--settings-act", "page:languages", "--lang", "ru")["texts"]
+        self.assertIn("Язык встречи:", texts)
+        self.assertIn("«Автоматически»: BMeet слушает несколько частей записи и выбирает один язык для всей встречи. "
+                      "Выберите язык, если BMeet ошибается.", texts)
 
 
 class Shortcuts(Base):
@@ -1166,7 +1735,7 @@ class ControlSocket(Base):
 
     def test_settings_opens_the_page(self) -> None:
         for page, shown in (("languages", "languages"), ("about", "about"), ("nope", "general"), (None, "general"),
-                            ("shortcuts", "shortcuts"), ("summaries", "summaries")):
+                            ("shortcuts", "shortcuts"), ("summaries", "summaries"), ("sharing", "sharing")):
             answer, line = self.send({"op": "settings"} | ({"page": page} if page else {}))
             with self.subTest(page=page):
                 self.assertEqual(answer, {"ok": True})

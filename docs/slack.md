@@ -121,18 +121,21 @@ file only your user can read.
 2. **Install it** (*Install to Workspace*; your workspace may ask an admin to approve) and copy
    the **Bot User OAuth Token** under *OAuth & Permissions*. It starts with `xoxb-`. A token that
    starts with `xoxp-` is your own user's and would write as you: BMeet refuses it.
-3. **Give BMeet the token**, on standard input only (a command line is visible to every program):
+3. **Give BMeet the token**, on standard input only (a command line is visible to every program).
+   On a Mac, to do this in Settings → Sharing, first turn on *Send follow-ups to Slack*, then
+   paste the token and press Return or *Save*.
 
    ```bash
    alias bmeet-slack='~/.local/share/bmeet/venv/bin/python -I ~/.local/share/bmeet/src/bmeet/slack/bmeet-slack'
    bmeet-slack --set-token          # paste the token (it is not shown), then Return
    ```
-4. **Turn it on:** `echo on > ~/.config/bmeet/slack`.
+4. **Turn it on:** `echo on > ~/.config/bmeet/slack` (on a Mac: Settings → Sharing → *Send follow-ups to Slack*).
 5. **Your member ID** in `~/.config/bmeet/slack-me`: where `--check --test` sends its test line
-   and where automatic follow-ups go. For those, also `echo on > ~/.config/bmeet/slack-auto`.
+   and where automatic follow-ups go. For those, also `echo on > ~/.config/bmeet/slack-auto`
+   (on a Mac: *Your member ID* and *Send each follow-up to me by itself* in Settings → Sharing).
 6. **Check:** `bmeet-slack --check --test` asks Slack who the token belongs to and sends one line,
    "BMeet can send meeting follow-ups here.", to `slack-me`. With no member ID there, it sends
-   nothing and says so.
+   nothing and says so. On a Mac, *Test Connection* in Settings → Sharing runs it.
 7. **For a channel:** invite the app there once (`/invite @BMeet` in the channel). A private
    channel can only be reached that way.
 
@@ -198,7 +201,8 @@ bmeet-slack --set-token | --remove-token            the token from standard inpu
 ## Settings
 
 One value on the first line of a file in `~/.config/bmeet/` (`$XDG_CONFIG_HOME/bmeet` when set);
-a missing file means the default.
+a missing file means the default. On a Mac, Settings → Sharing writes them (*Edit People…* opens
+`slack-people`, made with two commented examples when it is missing).
 
 | File | Values | Default |
 |---|---|---|

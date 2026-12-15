@@ -21,7 +21,7 @@ will have permission to save there.
 ## Settings
 
 Write the value on the first line of each file under `~/.config/bmeet/` on macOS or Linux
-(`$XDG_CONFIG_HOME/bmeet/` if set). Missing files use these defaults:
+(`$XDG_CONFIG_HOME/bmeet/` if set); on a Mac, Settings → Sharing writes all four. Missing files use these defaults:
 
 | File | Values | Default |
 |---|---|---|

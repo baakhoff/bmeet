@@ -502,6 +502,84 @@ class A_DataTests(unittest.TestCase):
         finally:
             vn.MAC, vn.ctl.MAC, vn.ctl.MEETING_MD_DIR, vn.ctl.MEETING_DB, vn.ctl.FILE_HISTORY = saved
 
+    @contextlib.contextmanager
+    def kept_meeting(self):
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+            d = Path(tmp)
+            db, md = d / "index.db", d / "Meetings"
+            md.mkdir()
+            started = epoch(2026, 10, 23, 19, 27, 25)
+            recording = f"{minute_stamp(started)}-2"
+            kept = d / f"{recording}-recording"
+            kept.mkdir()
+            with contextlib.closing(sqlite3.connect(db)) as con:
+                with con:
+                    con.executescript(MEETINGS_SCHEMA)
+                    con.execute("ALTER TABLE meetings ADD COLUMN recording TEXT")
+                    con.execute("ALTER TABLE meetings ADD COLUMN md_path TEXT")
+                    con.execute("INSERT INTO meetings (id, title, started_at, ended_at, status, "
+                                "storage_path, recording) VALUES ('kept', 'Review', ?, ?, 'failed', ?, ?)",
+                                (started, started + 10, str(kept), recording))
+            with mock.patch.object(vn, "MAC", True), mock.patch.multiple(
+                    vn.ctl, MAC=True, MEETING_DB=db, MEETING_MD_DIR=md, FILE_HISTORY=d / "none.jsonl"):
+                yield db, md, started, kept
+
+    def test_kept_recording_never_borrows_a_transcript(self):
+        with self.kept_meeting() as (db, md, started, kept):
+            for offset in (-60, 0, 60):
+                for title in ("Review", "Another meeting"):
+                    copy = md / f"{minute_stamp(started + offset)}-meeting.md"
+                    copy.write_text(f"# {title}\n")
+                    # A planned path was written before publication; it does not identify the file now there.
+                    (kept / "transcript").write_text(f"{copy}\n")
+                    with self.subTest(offset=offset, title=title, reader="window"):
+                        self.assertIsNone(vn.load_meetings(db, md)[0].md_path)
+                    with self.subTest(offset=offset, title=title, reader="recent"):
+                        self.assertIsNone(vn.ctl.recent(1)[0]["path"])
+                    with self.subTest(offset=offset, title=title, reader="summarize"):
+                        with mock.patch.object(vn.ctl, "run_summarizer") as summarize, \
+                                contextlib.redirect_stderr(io.StringIO()) as err:
+                            self.assertEqual(vn.ctl.main(["summarize", "kept"]), 1)
+                            self.assertIn("no meeting kept with a transcript", err.getvalue())
+                            summarize.assert_not_called()
+                    copy.unlink()
+
+    def test_kept_recording_can_have_its_indexed_transcript(self):
+        with self.kept_meeting() as (db, md, started, kept):
+            stamp = minute_stamp(started)
+            other = md / f"{stamp}-meeting.md"
+            own = md / f"{stamp}-meeting-{started + 10}.md"
+            for copy in (own, other):
+                copy.write_text("# Review\n")
+            with contextlib.closing(sqlite3.connect(db)) as con, con:
+                con.execute("UPDATE meetings SET md_path = ? WHERE id = 'kept'", (str(own),))
+                con.execute("INSERT INTO meetings (id, title, started_at, ended_at, status, recording, md_path) "
+                            "VALUES ('other', 'Review', ?, ?, 'completed', ?, ?)",
+                            (started + 1, started + 13, stamp, str(other)))
+            want = {"kept": str(own), "other": str(other)}
+            self.assertEqual({m.id: m.md_path for m in vn.load_meetings(db, md)}, want)
+            self.assertEqual({r["id"]: r["path"] for r in vn.ctl.recent(2)}, want)
+            self.assertEqual(vn.ctl.transcript_file("kept"), own)
+
+    def test_trashing_kept_meeting_leaves_other_transcript(self):
+        from types import SimpleNamespace
+
+        with self.kept_meeting() as (db, md, started, kept):
+            other = md / f"{minute_stamp(started)}-meeting.md"
+            other.write_bytes(b"# Review\n\nAnother meeting's words.\n")
+            meeting = vn.load_meetings(db, md)[0]
+            page = SimpleNamespace(current=lambda: meeting, is_live=lambda m: False,
+                                   ask_delete=lambda m: (True, bool(m.md_path)), export_cache={},
+                                   main=mock.Mock(), reload=mock.Mock())
+            with mock.patch.object(vn, "open_path") as open_path, mock.patch.object(vn, "show_in_folder") as reveal:
+                vn.MeetingsPage.open_folder(page)
+            with mock.patch.object(vn, "run_command", side_effect=lambda page, cmd, done, **kw: done(0, "", "")), \
+                    mock.patch.object(vn, "move_to_trash", side_effect=lambda path: Path(path).unlink() is None):
+                vn.MeetingsPage.delete(page)
+            self.assertEqual(other.read_bytes() if other.exists() else None, b"# Review\n\nAnother meeting's words.\n")
+            open_path.assert_called_once_with(str(kept))
+            reveal.assert_not_called()
+
     def test_history_load_and_remove(self):
         path = WORK / "hist-copy.jsonl"
         shutil.copy(WORK / "history.jsonl", path)
@@ -760,6 +838,7 @@ class A_DataTests(unittest.TestCase):
         self.assertIn("--timestamps", cmd)
 
 
+class A_MarkdownViewTests(unittest.TestCase):
     def test_paragraphs_redo_only_the_end(self):
         """MarkdownView.show_paragraphs: the same page as a full render, without one."""
         para = lambda i: f"*[00:{i:02d}]* Line {i} of the meeting."

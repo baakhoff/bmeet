@@ -130,10 +130,12 @@ reserve_when_idle() {
 # forget_keys PURGE: with PURGE not empty (uninstall.sh --purge), deletes BMeet's secrets from the
 # login Keychain: the summary keys (service com.bmeet.bmeet.summary, accounts anthropic and openai)
 # and the Slack token (com.bmeet.bmeet.slack, bot), and says which it removed. One that is not
-# there is no error: for it `security` exits with 44, the low byte of errSecItemNotFound (-25300,
-# in the Security framework's SecBase.h). Any other failure is named by service and account (never
-# a value), the other items are still tried, and kept_keys names it again at the end (keys_left).
-# Without PURGE it asks `security` nothing.
+# there is no error and is not mentioned: for it `security` exits with 44, the low byte of
+# errSecItemNotFound (-25300). The tool can give 44 when its search fails, too, so a quiet 44 does
+# not prove the item was absent. Any other failure is named by service and account (never a
+# value), the other items are still tried, and kept_keys names it again at the end (keys_left) as
+# one that could not be removed or confirmed: a failure does not prove the item is still there.
+# The status stays 0. Without PURGE it asks `security` nothing.
 forget_keys() {
     local service account status
     keys_left=''
@@ -156,12 +158,12 @@ ITEMS
 
 # kept_keys PURGE: without PURGE, says that the keys stay in the login Keychain and how they go
 # (the uninstaller's last lines). It does not look whether there are any: no `security`. With
-# PURGE, names the ones forget_keys could not remove, and how to remove them by hand.
+# PURGE, names the ones forget_keys could not remove or confirm, and how to remove them by hand.
 kept_keys() {
     if [ -n "$1" ]; then
         [ -n "${keys_left:-}" ] || return 0
-        echo "  Still in your login Keychain, as they could not be removed: delete them in Keychain Access"
-        echo "  (search for com.bmeet.bmeet), or in Terminal:"
+        echo "  These could not be removed or confirmed in your login Keychain: delete any that are there"
+        echo "  in Keychain Access (search for com.bmeet.bmeet), or in Terminal:"
         printf '%s' "$keys_left"
         return 0
     fi

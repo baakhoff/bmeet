@@ -2336,8 +2336,8 @@ class InstallerGuard(unittest.TestCase):
                                               for s, a in items if a not in f"{missing} {failing}".split()])
                 left = [f"    security delete-generic-password -s {s} -a {a}" for s, a in items if a in failing.split()]
                 self.assertEqual(out[done + 1:], [
-                    "  Still in your login Keychain, as they could not be removed: delete them in Keychain Access",
-                    "  (search for com.bmeet.bmeet), or in Terminal:", *left] if left else [])
+                    "  These could not be removed or confirmed in your login Keychain: delete any that are there",
+                    "  in Keychain Access (search for com.bmeet.bmeet), or in Terminal:", *left] if left else [])
 
     def test_without_purge_the_keys_are_kept_and_security_is_not_asked(self) -> None:
         r, calls = self.keychain('forget_keys ""; kept_keys ""')

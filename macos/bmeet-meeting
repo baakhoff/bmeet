@@ -72,6 +72,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -93,7 +94,7 @@ STAMP_FILE = RUN / "meeting-toggle.started"
 POINTER = RUN / "recording"
 UNITS = RUN / "units"
 LOCK = RUN / "meeting.lock"
-HOLDER = RUN / "meeting.holder"   # "PID WHAT" of the process that holds meeting.lock: busy reads it
+HOLDER = RUN / "meeting.holder"   # "PID WHAT" of the process that holds meeting.lock (for the log)
 RESERVED = RUN / "meeting.reserved"   # "PID START" of an installer that reserved the meetings: reserve()
 KEPT = "kept"                     # in a recording left on the RAM disk because nothing else holds its text
 TRANSCRIPT = "transcript"         # in a recording: the file its stop chose for the transcript
@@ -388,9 +389,8 @@ def cleanup() -> int:
 
 @contextlib.contextmanager
 def holding(what: str):
-    """Says in HOLDER that this process holds meeting.lock (for a start, stop, cleanup...), for as
-    long as it does. busy() reads that and never takes the lock itself: a start pressed in the
-    moment it held it would be refused as "already running"."""
+    """Says in HOLDER which process holds meeting.lock (for a start, stop, cleanup...), for as long
+    as it does: for the log of a reservation it refuses. busy() asks the lock itself."""
     tmp = HOLDER.with_name(f".{HOLDER.name}.{os.getpid()}")
     with contextlib.suppress(OSError):
         tmp.write_text(f"{os.getpid()} {what}\n")
@@ -402,13 +402,23 @@ def holding(what: str):
             HOLDER.unlink(missing_ok=True)
 
 
-def holder_alive() -> bool:
-    """Is the process HOLDER names still a bmeet-meeting (one that was killed leaves its line)?"""
-    pid = read_first_line(HOLDER).split(" ")[0]
-    if not pid.isdigit():
+def lock_held() -> bool:
+    """Does a start, stop or cleanup hold meeting.lock now? Asked without taking it (a start pressed
+    in that moment would be refused as "already running"): F_GETLK names a lock that would block
+    one, and on macOS that includes a lock taken with flock(), from the moment it is taken until
+    its process lets go or ends. HOLDER is written only after the lock is taken, and a line left
+    by a process that was killed can name another process by then: it is not asked."""
+    try:
+        fd = os.open(LOCK, os.O_RDWR)
+    except OSError:
         return False
-    command = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout
-    return "bmeet-meeting" in command
+    try:
+        got = fcntl.fcntl(fd, fcntl.F_GETLK, struct.pack("qqihh", 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET))
+        return struct.unpack("qqihh", got)[3] != fcntl.F_UNLCK
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def would_lose() -> bool:
@@ -431,10 +441,10 @@ def would_lose() -> bool:
 
 def busy() -> int:
     """busy: 0 when tearing BMeet down now would lose a meeting (would_lose), or while a start, stop
-    or cleanup holds meeting.lock (HOLDER: this never takes the lock); 1 when not. For the
-    installers, as macOS has no flock(1). A reservation is not busy: it only keeps meetings from
-    starting, and the installer that holds one must not wait for itself."""
-    return 0 if holder_alive() or would_lose() else 1
+    or cleanup holds meeting.lock (lock_held: this never takes it); 1 when not. For the installers,
+    as macOS has no flock(1). A reservation is not busy: it only keeps meetings from starting, and
+    the installer that holds one must not wait for itself."""
+    return 0 if lock_held() or would_lose() else 1
 
 
 # --------------------------------------------------------------------------- the reservation

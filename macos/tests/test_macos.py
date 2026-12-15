@@ -1528,6 +1528,34 @@ class MeetingStandIns(unittest.TestCase):
         self.settled()
         self.assertFalse(folder.exists())
 
+    def test_busy_from_the_moment_the_lock_is_taken(self) -> None:
+        # a start, stop or cleanup that holds meeting.lock and has not written meeting.holder yet:
+        # here this test's own process holds it, as a runner does
+        import fcntl
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.run_dir / "meeting.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse((self.run_dir / "meeting.holder").exists())
+            self.assertEqual(self.busy(), 0)
+            self.assertEqual(self.reserve(os.getpid()), 3)    # (nor is BMeet reserved in that moment)
+        self.assertEqual(self.busy(), 1)
+        self.assertEqual(self.reserve(os.getpid()), 0)
+        self.assertEqual(self.release(os.getpid()), 0)
+
+    def test_busy_is_not_held_by_a_process_that_only_looks_like_the_runner(self) -> None:
+        # the holder line of a runner that was killed, whose process ID another program has now, one
+        # whose command line names bmeet-meeting too: a process of this test's own, which ends by
+        # itself when its input is closed
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        with subprocess.Popen([PY, "-I", "-c", "import sys; sys.stdin.read()", "bmeet-meeting", "stop"],
+                              stdin=subprocess.PIPE) as other:
+            (self.run_dir / "meeting.holder").write_text(f"{other.pid} stop\n")
+            self.assertEqual(self.busy(), 1)
+            self.assertEqual(self.reserve(os.getpid()), 0)
+            self.assertEqual(self.release(os.getpid()), 0)
+            other.stdin.close()
+            other.wait(timeout=30)
+
     def test_a_stop_cut_short_is_finished_by_the_next_start(self) -> None:
         self.stop_cut_short()
         self.assertEqual(self.run_cmd("start").returncode, 0)

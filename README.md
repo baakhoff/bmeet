@@ -150,6 +150,7 @@ npu-transcribe --language de --translate a.ogg  # German speech -> English text
 bmeet-ctl status                                # JSON state (what the widget shows)
 bmeet-ctl lang CODE                             # set dictation language (Mac: status 4 if it is not on)
 bmeet-ctl settings                              # the settings (on Linux: the folder ~/.config/bmeet)
+bmeet-ctl settings sharing                      # open Settings → Sharing on macOS
 bmeet-ctl summary [--test]                      # is the meeting summary route ready? (docs/summaries.md)
 bmeet-ctl summarize ID_OR_FILE                  # summarise a meeting now (a Summary section in its .md)
 voxtype meeting list                            # all meetings

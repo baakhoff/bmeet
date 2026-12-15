@@ -661,6 +661,16 @@ class A_DataTests(unittest.TestCase):
             self.assertTrue(out.getvalue().startswith(f"bmeet {ctl.__version__}\nBMeet - "), out.getvalue()[:80])
             self.assertIn("unknown option or missing value: --nope", err.getvalue())
 
+    def test_ctl_settings_sharing_reaches_the_app(self):
+        ctl = vn.ctl
+        agent = mock.Mock(return_value={"ok": True})
+        with mock.patch.object(ctl, "MAC", True), \
+                mock.patch.object(ctl, "bmeetmac", mock.Mock(agent=agent), create=True), \
+                mock.patch.object(ctl.subprocess, "call", side_effect=AssertionError("must not open Finder")):
+            self.assertEqual(ctl.main(["settings", "sharing"]), 0)
+        agent.assert_called_once_with({"op": "settings", "page": "sharing"})
+        self.assertIn("|sharing]", ctl.__doc__)
+
     def test_ctl_lang_requires_a_language_that_is_on(self):
         ctl = vn.ctl
         with tempfile.TemporaryDirectory(dir=WORK) as tmp:

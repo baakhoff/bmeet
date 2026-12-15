@@ -14,7 +14,7 @@ panel widget and app. Stdlib only, runs on the system python3.
   bmeet-ctl meeting start|stop|toggle|pause|resume [--in-person]
                                        (--in-person: microphone only, split by voice)
   bmeet-ctl open [meetings|files|transcribe] [--id ID] [--file PATH]   open the app
-  bmeet-ctl settings [general|features|languages|shortcuts|about|summaries]
+  bmeet-ctl settings [general|features|languages|shortcuts|about|summaries|sharing]
                                        BMeet's Settings window on that page (BMeet.app's, on a Mac);
                                        on Linux, or when BMeet.app does not answer: ~/.config/bmeet
   bmeet-ctl summarize ID|FILE [--route R] [--model M]
@@ -133,7 +133,7 @@ INSTALL_OPTIONS = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
 FEATURES = {"dictation": "dictation", "meetings": "meetings", "in_person_meetings": "in-person-meetings",
             "file_transcription": "file-transcription"}
 TURNED_OFF = 3   # the exit status of a command refused because its feature is off
-SETTINGS_PAGES = ("general", "features", "languages", "shortcuts", "about", "summaries")   # BMeet.app's Settings window
+SETTINGS_PAGES = ("general", "features", "languages", "shortcuts", "about", "summaries", "sharing")
 # Summaries (bmeet/summarize/bmeet-summarize): run with BMeet's venv Python, which has the SDKs of the API routes
 # (bmeet-ctl itself runs on the system's Python on Linux, without them).
 SUMMARIZE = Path(os.environ.get("BMEET_SUMMARIZE") or Path(__file__).resolve().parent / "summarize/bmeet-summarize")

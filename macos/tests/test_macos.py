@@ -1704,8 +1704,10 @@ class MeetingStandIns(unittest.TestCase):
 
     def test_a_reservation_holds_while_its_process_cannot_be_looked_up(self) -> None:
         # (ps, which says when the process that reserved BMeet started, is a stand-in here that
-        # writes down what it is asked: it cannot be run, does not answer in time, says there is no
-        # such process, says another start time. Only the last two let a start in.)
+        # writes down what it is asked: it cannot be run, does not answer in time, exits 1 with a
+        # message of its own, prints a start time with a status other than 0, says there is no such
+        # process (exit 1, nothing on either output, as ps does), says another start time (exit 0).
+        # Only the last two let a start in.)
         (self.tmp / "config/bmeet/speakers").write_text("off\n")
         me = os.getpid()
         self.assertEqual(self.reserve(me), 0)
@@ -1722,9 +1724,12 @@ class MeetingStandIns(unittest.TestCase):
             asked.unlink(missing_ok=True)
             return dict(normal, PATH=f"{bin_dir}{os.pathsep}{normal['PATH']}")
 
-        for name, env in (("cannot be run", dict(normal, PATH=str(empty))),
-                          ("no answer in time", lookup("exec /bin/sleep 30"))):
+        refused = (("cannot be run", ""), ("no answer in time", "exec /bin/sleep 30"),
+                   ("exit 1 with a message", 'echo "ps: malloc failed" >&2; exit 1'),
+                   ("a start time with status 1", 'echo "Sat Jan  1 00:00:00 2000"; exit 1'))
+        for name, answer in refused:
             with self.subTest(ps=name):
+                env = lookup(answer) if answer else dict(normal, PATH=str(empty))
                 told = len(self.notes())
                 began = time.monotonic()
                 r = subprocess.run(self.cmd("start"), env=env, capture_output=True, text=True, timeout=120)
@@ -1733,8 +1738,10 @@ class MeetingStandIns(unittest.TestCase):
                 self.assertIn("could not be looked up", r.stderr)
                 self.assertEqual(self.notes()[told:], [("Meeting NOT started", False)])
                 self.nothing_started()
-        self.assertEqual(asked.read_text().splitlines(), [f"-o lstart= -p {me}"])
-        self.assertEqual(self.bodies("Meeting NOT started"), ["BMeet is being updated or removed. Try again when that is done."] * 2)
+                if answer:
+                    self.assertEqual(asked.read_text().splitlines(), [f"-o lstart= -p {me}"])
+        self.assertEqual(self.bodies("Meeting NOT started"),
+                         ["BMeet is being updated or removed. Try again when that is done."] * len(refused))
         for name, answer in (("no such process", "exit 1"), ("another start time", 'echo "Sat Jan  1 00:00:00 2000"; exit 0')):
             with self.subTest(ps=name):
                 self.env = lookup(answer)

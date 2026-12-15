@@ -457,9 +457,11 @@ def started_at(pid: int) -> int | None:
     """When the process PID started (seconds since 1970), or None when there is no such process.
     A process ID is given to another process once its own has ended; with its start time it names
     one process. (ps says the time to the second: an ID taken again within the second in which its
-    first process started is the one case this does not tell apart.) OSError when ps cannot say:
-    it could not run, did not answer within LOOKUP_SECONDS, or said something else. Then it is not
-    known whether PID runs."""
+    first process started is the one case this does not tell apart.) Only a clean answer counts:
+    a start time when ps exits 0, and no such process when it exits 1 with nothing on standard
+    output and nothing on standard error (ps exits 1 for a failure of its own too, with a message).
+    OSError for anything else: ps could not run, did not answer within LOOKUP_SECONDS, wrote an
+    error, or said something else. Then it is not known whether PID runs."""
     if pid <= 0:
         return None
     try:
@@ -467,14 +469,17 @@ def started_at(pid: int) -> int | None:
                             env=dict(os.environ, LC_ALL="C", TZ="UTC0"), timeout=LOOKUP_SECONDS)
     except (subprocess.SubprocessError, ValueError) as e:
         raise OSError(f"ps did not answer: {e}") from e
-    if ps.returncode == 1 and not ps.stdout.strip():
+    said = f"ps said {ps.stdout.strip()!r}, {ps.stderr.strip()!r} (status {ps.returncode})"
+    if ps.returncode == 1 and not ps.stdout.strip() and not ps.stderr.strip():
         return None   # (no such process)
+    if ps.returncode != 0:
+        raise OSError(said)
     try:
         _, month, day, clock, year = ps.stdout.split()   # (Tue Dec 15 16:38:00 2026)
         hour, minute, second = (int(n) for n in clock.split(":"))
         return calendar.timegm((int(year), MONTHS.index(month) + 1, int(day), hour, minute, second))
     except ValueError as e:
-        raise OSError(f"ps said {ps.stdout.strip()!r} (status {ps.returncode})") from e
+        raise OSError(said) from e
 
 
 def reservation() -> int | None:

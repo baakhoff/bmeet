@@ -1791,6 +1791,24 @@ class InstallerGuard(unittest.TestCase):
                 shutil.rmtree(stamped)
                 pid_file.unlink()
 
+    def test_a_marker_left_by_a_crash_does_not_count_for_ever(self) -> None:
+        # (when the runner cannot say: a speaker-pass marker whose unit wrote no pid file counts for
+        # as long as the runner's PASS_GRACE, and no longer)
+        marker = self.run_dir / "meeting-audio/2026-01-01_1000/speaker-pass"
+        marker.parent.mkdir()
+        marker.write_text("x.md\n")
+        for age, said in ((0, "busy"), (50, "busy"), (61, "idle"), (3600, "idle")):
+            then = time.time() - age
+            os.utime(marker, (then, then))
+            for python in ("exit 2", "exit 127"):
+                with self.subTest(age=age, python=python):
+                    self.assertEqual(self.busy(python), said)
+        (self.run_dir / "units/bmeet-speakers-2026-01-01_1000.pid").write_text("")   # (an empty one: the same)
+        self.assertEqual(self.busy("exit 2"), "idle")
+        grace = re.search(r"^PASS_GRACE = (\d+)", (MACOS / "bmeet-meeting").read_text(), re.M)
+        here = re.search(r"\bpass_grace=(\d+)", (MACOS / "meeting-busy.sh").read_text())
+        self.assertEqual((grace and grace[1], here and here[1]), ("60", "60"))
+
     def test_no_python_at_all_looks_at_what_a_runner_leaves(self) -> None:
         stamped = self.run_dir / "meeting-audio/2026-01-01_1000"
         stamped.mkdir()

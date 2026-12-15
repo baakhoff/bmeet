@@ -8,9 +8,10 @@
 # speakers), 1 when not. RUNNER (bmeet-meeting) knows: its `busy` answers 0 or 1. Any other
 # answer (2: a runner older than `busy`; 126 or 127: no Python; 128+N: a signal) means "do not
 # know", and then what a runner leaves behind decides: the meeting state, the recording folder
-# the stamp names, a speaker-pass marker whose pass runs or has no pid file yet.
+# the stamp names, a speaker-pass marker whose pass runs or, for a minute, one with no pid file
+# yet (the runner's PASS_GRACE: a marker that a crash left behind does not count for ever).
 meeting_busy() {
-    local py="$1" runner="$2" run_dir="$3" status=0 name marker pid
+    local py="$1" runner="$2" run_dir="$3" status=0 name marker pid changed pass_grace=60
     if [ -x "$py" ] && [ -r "$runner" ]; then
         # A stuck interpreter or filesystem must not prevent the wait from giving up.
         /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 126' 5 "$py" -I "$runner" busy >/dev/null 2>&1 || status=$?
@@ -32,7 +33,11 @@ meeting_busy() {
         [ -f "$marker" ] || continue
         name="$(basename "$(dirname "$marker")")"
         pid="$(head -n1 "$run_dir/units/bmeet-speakers-$name.pid" 2>/dev/null || true)"
-        [ -n "$pid" ] || return 0
+        if [ -z "$pid" ]; then
+            changed="$(stat -f %m "$marker" 2>/dev/null || echo 0)"
+            [ $(($(date +%s) - changed)) -ge "$pass_grace" ] || return 0
+            continue
+        fi
         case "$(ps -ww -o command= -p "$pid" 2>/dev/null || true)" in
             *" run-unit bmeet-speakers-$name "*) return 0 ;;
         esac

@@ -36,6 +36,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import socket
@@ -1820,6 +1821,103 @@ class InstallerGuard(unittest.TestCase):
         self.assertLess(install.index("if meeting_busy"), install.index('pkill -TERM -f "$APP'))
         self.assertLess(install.index('pkill -TERM -f "$APP'), install.index("wait_while_busy"))
         self.assertLess(install.index("wait_while_busy"), install.index('pkill -f "$ROOT/bin/bmeet-whisper serve"'))
+
+    # ------------------------------------------------------------ the reservation, shell side
+
+    def test_the_reservation_helpers_take_only_a_clean_answer(self) -> None:
+        # (meeting_reserve and meeting_release as the scripts call them; the stand-in Python
+        # records what it is asked: the reservation names the script's own process)
+        asked = self.tmp / "asked"
+        record = f'printf "%s\\n" "$@" >> "{asked}"; '
+        for python, status in (("exit 0", 0), ("exit 3", 3), ("exit 4", 4),
+                               ("exit 2", 2),     # (a runner older than the reservation: its usage)
+                               ("exit 1", 2), ("exit 126", 2), ("kill -TERM $$", 2)):
+            with self.subTest(reserve=python):
+                asked.unlink(missing_ok=True)
+                r = self.sh('s=0; meeting_reserve "$PY" runner || s=$?; echo "$s $$"', record + python)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                got, shell = r.stdout.split()
+                self.assertEqual(int(got), status)
+                self.assertEqual(asked.read_text().splitlines(), ["-I", "runner", "reserve", shell])
+        # giving it back: whatever the runner answers, the script goes on
+        for python in ("exit 0", "exit 1", "exit 2", "kill -TERM $$"):
+            with self.subTest(release=python):
+                asked.unlink(missing_ok=True)
+                r = self.sh('meeting_release "$PY" runner; echo "$$"', record + python)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(asked.read_text().splitlines(), ["-I", "runner", "release", r.stdout.strip()])
+
+    def test_no_reservation_from_a_missing_or_stuck_runner(self) -> None:
+        asked = self.tmp / "asked"
+        for script in ('meeting_reserve "$PY" "$RUN/missing"', 'meeting_reserve "$RUN/no-python" runner'):
+            with self.subTest(script=script):
+                r = self.sh(f's=0; {script} || s=$?; echo "$s"', f'touch "{asked}"; exit 0')
+                self.assertEqual((r.returncode, r.stdout), (0, "2\n"), r.stderr)
+        r = self.sh('meeting_release "$PY" "$RUN/missing"; meeting_release "$RUN/no-python" runner; echo ok',
+                    f'touch "{asked}"; exit 0')
+        self.assertEqual((r.returncode, r.stdout), (0, "ok\n"), r.stderr)
+        self.assertFalse(asked.exists())
+        # one that does not answer is given up on after 5 seconds, each time
+        began = time.monotonic()
+        r = self.sh('s=0; meeting_reserve "$PY" runner || s=$?; echo "$s"; meeting_release "$PY" runner; echo ok',
+                    "exec sleep 30")
+        self.assertEqual((r.returncode, r.stdout), (0, "2\nok\n"), r.stderr)
+        self.assertLess(time.monotonic() - began, 25)
+
+    def test_the_reservation_helpers_with_the_runner_itself(self) -> None:
+        rt = self.tmp / "rt"
+        env = sealed(dict(os.environ, BMEET_RUNTIME_ROOT=str(rt), XDG_RUNTIME_DIR=str(rt), HOME=str(self.tmp / "home"),
+                          XDG_CONFIG_HOME=str(self.tmp / "config"), XDG_DATA_HOME=str(self.tmp / "data"),
+                          XDG_CACHE_HOME=str(self.tmp / "cache")), self.tmp / "notes.jsonl")
+        reserved = rt / "bmeet/meeting.reserved"
+        runner = MACOS / "bmeet-meeting"
+
+        def shell(script: str) -> list[str]:
+            r = subprocess.run(["bash", "-c", f'set -euo pipefail; . "$1"; PY="$2"; RUNNER="$3"; {script}', "sh",
+                                str(MACOS / "meeting-busy.sh"), PY, str(runner)],
+                               env=env, cwd=self.tmp, capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.split()
+
+        def runner_says(*args: str) -> int:
+            return subprocess.run([PY, "-I", str(runner), *args], env=env, capture_output=True, timeout=120).returncode
+
+        got = shell(f's=0; meeting_reserve "$PY" "$RUNNER" || s=$?; echo "$s $$"; cut -d" " -f1 "{reserved}"; '
+                    f'meeting_release "$PY" "$RUNNER"; [ -e "{reserved}" ] || echo back')
+        self.assertEqual(got, ["0", got[1], got[1], "back"])
+        # another one holds it (this test's process): refused, and its release leaves it be
+        self.assertEqual(runner_says("reserve", str(os.getpid())), 0)
+        got = shell(f's=0; meeting_reserve "$PY" "$RUNNER" || s=$?; echo "$s"; meeting_release "$PY" "$RUNNER"; '
+                    f'cut -d" " -f1 "{reserved}"')
+        self.assertEqual(got, ["4", str(os.getpid())])
+        self.assertEqual(runner_says("release", str(os.getpid())), 0)
+        # a meeting is being recorded
+        (rt / "bmeet/meeting_state").write_text("recording\n")
+        self.assertEqual(shell('s=0; meeting_reserve "$PY" "$RUNNER" || s=$?; echo "$s"'), ["3"])
+        self.assertFalse(reserved.exists())
+
+    def test_nothing_is_removed_before_the_uninstaller_reserves(self) -> None:
+        # (read, not run: each step that removes something carries the marker [removes] and stands
+        # after the one marked [reserve]; the runtime folder, which holds the reservation, goes last)
+        text = (MACOS / "uninstall.sh").read_text()
+        lines = text.splitlines()
+        reserve = [n for n, line in enumerate(lines) if line.rstrip().endswith("# [reserve]")]
+        removes = [n for n, line in enumerate(lines) if line.rstrip().endswith("[removes]")]
+        self.assertEqual(len(reserve), 1)
+        self.assertGreater(len(removes), 15)
+        self.assertLess(reserve[0], min(removes))
+        unmarked = [line for line in lines if not line.lstrip().startswith("#")
+                    and re.search(r"(^|[\s;{(])(rm|rmdir|pkill|diskutil|hdiutil)\s", line) and "[removes]" not in line]
+        self.assertEqual(unmarked, [])
+        self.assertIn('rm -rf "${run_dir:?}"', lines[max(removes)])
+        self.assertIn("trap 'meeting_release \"$py\" \"$runner\"' EXIT", text)
+        self.assertNotIn("is not covered", text)
+        for message in ("A meeting is being recorded - stop it first (⌃⌥M or bmeet-ctl meeting stop)",
+                        "BMeet is still saving a meeting or telling its speakers apart - run this again in a few minutes",
+                        "it finishes a meeting whose stop was cut short",
+                        "A meeting recording is still on BMeet's RAM disk, which uninstalling would delete",
+                        "after 5 minutes; the app and Chrome helper may already be removed"):
+            self.assertIn(message, text)
 
 
 class RuntimeFolder(unittest.TestCase):

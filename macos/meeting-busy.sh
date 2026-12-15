@@ -1,6 +1,7 @@
 # shellcheck shell=bash
 # Sourced by macos/install.sh and macos/uninstall.sh: may BMeet be taken down now (BMeet.app
-# quit, the Whisper server replaced, the RAM disk detached) without losing a meeting?
+# quit, the Whisper server replaced, the RAM disk detached) without losing a meeting? And, once it
+# may, keeping any meeting from starting until they are done (the reservation).
 
 # meeting_busy PYTHON RUNNER RUN_DIR: status 0 when taking BMeet down now would lose a meeting
 # (one being recorded, saved, finished after a stop that was cut short, or told apart by
@@ -64,4 +65,32 @@ wait_while_busy() {
         if [ "$remaining" -gt 5 ]; then remaining=5; fi
         sleep "$remaining"
     done
+}
+
+# meeting_reserve PYTHON RUNNER: asks RUNNER (bmeet-meeting reserve) to keep any meeting from
+# starting - from BMeet.app, a hotkey, bmeet-ctl - until this script gives it back or ends: the
+# reservation names this script's process. Status 0: reserved; 3: refused, as a meeting is being
+# recorded or saved, or a speaker pass, start or stop runs; 4: refused, as another installer or
+# uninstaller holds it; 2: no reservation to be had - a runner older than it (its usage, status
+# 2), none (no Python, no runner: a fresh install) or one that does not answer. Then the script
+# goes on as before the reservation: its busy checks are all.
+meeting_reserve() {
+    local status=0
+    if [ -x "$1" ] && [ -r "$2" ]; then
+        /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 126' 5 "$1" -I "$2" reserve "$$" >/dev/null 2>&1 || status=$?
+    else
+        status=127
+    fi
+    case "$status" in
+        0|3|4) return "$status" ;;
+    esac
+    return 2
+}
+
+# meeting_release PYTHON RUNNER: gives this script's reservation back (one it does not hold stays
+# as it is). Never fails: a reservation whose process has ended counts for nothing anyway.
+meeting_release() {
+    if [ -x "$1" ] && [ -r "$2" ]; then
+        /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 126' 5 "$1" -I "$2" release "$$" >/dev/null 2>&1 || true
+    fi
 }

@@ -633,6 +633,19 @@ class Summaries(Base):
                 self.assertEqual(self.f.act("page:summaries")["summary"]["format"], shown)
                 self.assertEqual(self.f.get("summary-format"), content)        # (left as it is)
 
+    def test_the_format_and_the_name_are_their_first_line_as_bmeet_summarize_reads_it(self) -> None:
+        # (Windows line ends, or an empty first line: the tool reads the first line, whatever ends it)
+        self.f.set("summary", "claude")
+        for name, content, shown in (("format", b"detailed\r\n", "detailed"), ("format", b"\ndetailed\n", "brief"),
+                                     ("format", b"Custom\r", "custom"), ("name", b"Anna Petrova\r\n", "Anna Petrova"),
+                                     ("name", b"\nAnna\n", "")):
+            with self.subTest(name=name, content=content):
+                path = self.f.config / ("summary-format" if name == "format" else "name")
+                path.write_bytes(content)
+                self.assertEqual(self.f.act("page:summaries")["summary"][name], shown)
+                self.assertEqual(path.read_bytes(), content)                   # (left as it is)
+                path.unlink()
+
     def test_edit_format_makes_the_file_once_from_the_detailed_format(self) -> None:
         text = "## Result\n\nOne line.\n\n## Тема\n- [ ] Task\n"
         self.mode(format_text=text)
@@ -845,6 +858,30 @@ class Sharing(Base):
         self.assertEqual(out["folder"], "~/Notes")
         self.assertEqual((out["notes_auto"], out["notes_transcript"], out["notes_tasks"]), (False, True, False))
         self.assertEqual((self.f.get("notes-auto"), self.f.get("notes-tasks")), ("OFF", "maybe"))   # (never rewritten)
+
+    def test_a_notes_folder_with_windows_line_ends_is_read_as_bmeet_notes_reads_it(self) -> None:
+        (self.f.config / "notes-folder").write_bytes(f"{self.folder}\r\n".encode())
+        (self.f.config / "notes-tasks").write_bytes(b"\noff\n")   # (an empty first line: the default, on)
+        out = self.sharing()
+        self.assertEqual(out["folder"], str(self.folder))
+        self.assertTrue(out["notes_switches"])
+        self.assertTrue(out["notes_tasks"])
+        self.assertEqual(self.calls("notes")[-1]["argv"], ["--check", "--json", "--localized"])
+        self.assertEqual(out["notes_status"], "✓ The notes folder is ready.")
+        self.assertEqual((self.f.config / "notes-folder").read_bytes(), f"{self.folder}\r\n".encode())   # (left as it is)
+
+    def test_slack_is_on_exactly_when_bmeet_slack_reads_it_so(self) -> None:
+        # (its first line, whatever ends it: "on" with Windows line ends is on, an empty first line is off)
+        (self.f.config / "slack-me").write_bytes(b"U0123ABCDEF\r\n")
+        for content, on in ((b"on\r\n", True), (b"\non\n", False), (b"ON\r", True)):
+            with self.subTest(content=content):
+                (self.f.config / "slack").write_bytes(content)
+                asked = len(self.calls("slack"))
+                out = self.sharing()
+                self.assertEqual((out["slack"], out["slack_controls"]), (on, on))
+                self.assertEqual(len(self.calls("slack")) > asked, on)   # (the tool is started only while it is on)
+                self.assertEqual(out["me"], "U0123ABCDEF")
+                self.assertEqual((self.f.config / "slack").read_bytes(), content)
 
     def test_what_the_notes_tool_says(self) -> None:
         self.f.set("notes-folder", str(self.folder))

@@ -86,6 +86,52 @@ enum Settings {
     static func file(_ name: String) -> URL { Paths.config.appendingPathComponent(name) }
     static func word(_ name: String, default value: String) -> String { Paths.read(file(name), default: value) }
 
+    /// A file only a tool reads (bmeet-notes, bmeet-slack, bmeet-summarize's `setting`), read as
+    /// that tool reads it, so the Settings window shows what the tool will do: a regular file (or a
+    /// link to one) in UTF-8, its first line as Python's splitlines() ends it (\n, \r\n, \r and the
+    /// other line ends; an empty first line is empty), without the spaces str.strip() takes away;
+    /// `value` when that is empty or the file is missing, something else or not UTF-8. `word` (the
+    /// settings main shipped, kept as they were) skips empty lines and keeps the \r of a \r\n.
+    /// The other two readers: bmeet-summarize reads `name` up to the first \n or \r and drops
+    /// control and format characters (`name` below); npu-transcribe takes the first word of the
+    /// whole of `meeting-language`, a leading byte-order mark dropped (`meetingLanguage`).
+    static func toolWord(_ name: String, default value: String) -> String {
+        guard let text = toolText(name) else { return value }
+        let line = trimmed(Array(text.unicodeScalars.prefix { !lineEnds.contains($0.value) }))
+        return line.isEmpty ? value : String(String.UnicodeScalarView(line))
+    }
+
+    /// What ends a line for Python's str.splitlines().
+    private static let lineEnds: Set<UInt32> = [0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029]
+
+    /// What Python's str.isspace() calls a space (str.strip() takes these away).
+    private static func pythonSpace(_ c: Unicode.Scalar) -> Bool {
+        switch c.value {
+        case 0x09...0x0D, 0x1C...0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000: return true
+        default: return false
+        }
+    }
+
+    private static func trimmed(_ scalars: [Unicode.Scalar]) -> [Unicode.Scalar] {
+        guard let first = scalars.firstIndex(where: { !pythonSpace($0) }),
+              let last = scalars.lastIndex(where: { !pythonSpace($0) }) else { return [] }
+        return Array(scalars[first...last])
+    }
+
+    /// Settings file `name` as the Python tools open it: a regular file or a link to one, never
+    /// waiting on a FIFO, in strict UTF-8 (a leading byte-order mark stays, as Python's "utf-8"
+    /// keeps it); nil when it is missing, something else or not UTF-8.
+    private static func toolText(_ name: String) -> String? {
+        let fd = open(file(name).path, O_RDONLY | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              let data = try? handle.readToEnd() ?? Data() else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
+        return text.utf8.elementsEqual(data) ? text : nil
+    }
+
     /// What the dictation language file may say besides a language: BMeet picks one of the languages
     /// that are on by itself, for each dictation (offered with two or more on).
     static let automatic = "auto"
@@ -144,21 +190,31 @@ enum Settings {
     /// summary-format.md); anything else counts as "brief", as bmeet-summarize reads it.
     static let summaryFormats = ["brief", "detailed", "custom"]
     static var summaryFormat: String {
-        let value = word("summary-format", default: "brief").lowercased()
+        let value = toolWord("summary-format", default: "brief").lowercased()
         return summaryFormats.contains(value) ? value : "brief"
     }
-    /// The user's own name, which a summary uses instead of "You"; "" for none.
-    static var name: String { word("name", default: "") }
+    /// The user's own name, which a summary uses instead of "You"; "" for none. Read as
+    /// bmeet-summarize reads it: the first line up to a \n or \r, without control and format
+    /// characters (the two joiners stay), trimmed, at most 80 characters.
+    static var name: String {
+        guard let text = toolText("name") else { return "" }
+        let joiners: Set<UInt32> = [0x200C, 0x200D]
+        let dropped: [Unicode.GeneralCategory] = [.control, .format, .lineSeparator, .paragraphSeparator]
+        let line = Array(text.unicodeScalars.prefix { $0 != "\n" && $0 != "\r" })
+            .filter { joiners.contains($0.value) || !dropped.contains($0.properties.generalCategory) }
+        let name = trimmed(Array(trimmed(line).prefix(80)))
+        return name.contains { !joiners.contains($0.value) && !pythonSpace($0) } ? String(String.UnicodeScalarView(name)) : ""
+    }
 
     /// Where follow-ups are saved as notes (bmeet-notes): a folder, absolute or starting with ~/;
     /// "" while notes are off. The three switches count as on unless they say otherwise, and only
     /// "on" is on, as bmeet-notes reads them.
-    static var notesFolder: String { word("notes-folder", default: "") }
-    static func notesOn(_ name: String) -> Bool { word(name, default: "on").lowercased() == "on" }
+    static var notesFolder: String { toolWord("notes-folder", default: "") }
+    static func notesOn(_ name: String) -> Bool { toolWord(name, default: "on").lowercased() == "on" }
     /// Sending to Slack (bmeet-slack): off unless the file says "on".
-    static var slack: Bool { word("slack", default: "off").lowercased() == "on" }
-    static var slackMe: String { word("slack-me", default: "") }
-    static var slackAuto: Bool { word("slack-auto", default: "off").lowercased() == "on" }
+    static var slack: Bool { toolWord("slack", default: "off").lowercased() == "on" }
+    static var slackMe: String { toolWord("slack-me", default: "") }
+    static var slackAuto: Bool { toolWord("slack-auto", default: "off").lowercased() == "on" }
     /// Minutes a process that waits for work keeps a model after its last use (0: none), 5 by default.
     /// A number outside 0-60 counts as the nearest end, as npu-transcribe and bmeet-whisper read it.
     static var unloadAfter: Int {

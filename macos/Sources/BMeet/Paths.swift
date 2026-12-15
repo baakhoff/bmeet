@@ -34,6 +34,8 @@ enum Paths {
     static var meeting: URL { src.appendingPathComponent("macos/bmeet-meeting") }
     static var transcribe: URL { src.appendingPathComponent("transcribe/npu-transcribe") }
     static var summarize: URL { src.appendingPathComponent("bmeet/summarize/bmeet-summarize") }
+    static var notes: URL { src.appendingPathComponent("bmeet/notes/bmeet-notes") }
+    static var slack: URL { src.appendingPathComponent("bmeet/slack/bmeet-slack") }
     static var windowApp: URL {
         Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/BMeet Window.app")
     }
@@ -147,6 +149,16 @@ enum Settings {
     }
     /// The user's own name, which a summary uses instead of "You"; "" for none.
     static var name: String { word("name", default: "") }
+
+    /// Where follow-ups are saved as notes (bmeet-notes): a folder, absolute or starting with ~/;
+    /// "" while notes are off. The three switches count as on unless they say otherwise, and only
+    /// "on" is on, as bmeet-notes reads them.
+    static var notesFolder: String { word("notes-folder", default: "") }
+    static func notesOn(_ name: String) -> Bool { word(name, default: "on").lowercased() == "on" }
+    /// Sending to Slack (bmeet-slack): off unless the file says "on".
+    static var slack: Bool { word("slack", default: "off").lowercased() == "on" }
+    static var slackMe: String { word("slack-me", default: "") }
+    static var slackAuto: Bool { word("slack-auto", default: "off").lowercased() == "on" }
     /// Minutes a process that waits for work keeps a model after its last use (0: none), 5 by default.
     /// A number outside 0-60 counts as the nearest end, as npu-transcribe and bmeet-whisper read it.
     static var unloadAfter: Int {
@@ -182,7 +194,8 @@ enum Settings {
         var summary = "off", summaryModel = "", summaryAuto = true
         /// Files only the Settings window shows (the tools read them themselves): it shows them again when they change.
         var shown: [String] = []
-        static let shownFiles = ["meeting-language", "summary-format", "name"]
+        static let shownFiles = ["meeting-language", "summary-format", "name", "notes-folder", "notes-auto", "notes-transcript",
+                                 "notes-tasks", "slack", "slack-me", "slack-auto", "slack-people"]
 
         static func read() -> Snapshot {
             var s = Snapshot()

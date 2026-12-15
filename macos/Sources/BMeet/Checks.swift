@@ -29,6 +29,9 @@ enum Checks {
                      summary:off|claude|codex|anthropic|openai summary-model:TEXT summary-auto
                      summary-key:TEXT summary-remove summary-test summary-sign-in summary-get
                      summary-format:brief|detailed|custom summary-name:TEXT summary-edit-format
+                     notes-folder:PATH (what the chooser answers) notes-clear notes-auto notes-transcript
+                     notes-tasks slack slack-token:TEXT slack-token-return:TEXT slack-remove slack-me:TEXT
+                     slack-auto slack-people slack-test slack-guide
                      set:FILE=VALUE (a settings file written by another program while the window is open)
                BMeet --talk-check EVENT...
                      push to talk without keys: presses and releases of the dictation shortcuts
@@ -156,7 +159,7 @@ enum Checks {
         } else if let p = SettingsWindow.Page(rawValue: which) {
             pages = [p]
         } else {
-            complain("no page \(which): general, features, languages, shortcuts, summaries, about or all")
+            complain("no page \(which): general, features, languages, shortcuts, summaries, sharing, about or all")
             return 2
         }
         let app = AppDelegate(checking: true)
@@ -204,6 +207,33 @@ enum Checks {
                                 Settings.set("summary-format", "custom")
                                 Settings.set("name", "Анна-Мария Константинопольская")
                             })]
+            } else if page == .sharing {
+                func state(folder: String?, notes: NotesState?, slack: SlackState?, test: String? = nil) -> () -> Void {
+                    {
+                        Settings.set("notes-folder", folder ?? "")
+                        Settings.set("slack", slack == nil ? "off" : "on")
+                        Settings.set("slack-me", slack == nil ? "" : "U0123ABCDEF")
+                        (window.notesStateForCheck, window.slackStateForCheck, window.slackTestForCheck) = (notes, slack, test)
+                    }
+                }
+                let folder = "/Users/anna-maria.konstantinopolskaya/Library/Mobile Documents/iCloud~md~obsidian/Documents/Рабочие заметки/Встречи"
+                let ru = Interface.language == "ru"
+                var notesReady = NotesState(), notesFailing = NotesState(), slackReady = SlackState(), slackFailing = SlackState()
+                (notesReady.ready, notesReady.folder) = (true, folder)
+                notesReady.detail = ru ? "Папка заметок готова." : "The notes folder is ready."
+                notesFailing.detail = ru ? "Нет доступа к \(folder): разрешите BMeet доступ в Системных настройках → Конфиденциальность"
+                    : "No access to \(folder): allow BMeet in System Settings → Privacy & Security"
+                (slackReady.ready, slackReady.token, slackReady.me) = (true, true, "U0123ABCDEF")
+                slackReady.detail = ru ? "Связь работает: тестовое сообщение ушло U0123ABCDEF" : "The connection works: a test message went to U0123ABCDEF"
+                slackFailing.token = true
+                slackFailing.detail = ru ? "Slack не принял токен (invalid_auth): сохраните новый токен бота со страницы OAuth & Permissions"
+                    : "Slack refused the token (invalid_auth): save a new bot token, from the Slack app's OAuth & Permissions page"
+                let tested = ru ? "✗ Токен работает в Konstantinopolskaya Consulting, но тестовая строка не отправлена: slack-me пуст"
+                    : "✗ The token works in Konstantinopolskaya Consulting, but no test line was sent: slack-me is empty"
+                variants = [("off", state(folder: nil, notes: nil, slack: nil)),
+                            ("notes ready, slack ready", state(folder: folder, notes: notesReady, slack: slackReady)),
+                            ("notes failing, slack failing, tested", state(folder: folder, notes: notesFailing, slack: slackFailing, test: tested)),
+                            ("no folder, slack without token", state(folder: nil, notes: nil, slack: SlackState()))]
             } else if page == .shortcuts {
                 variants = [("", { window.notesForCheck = nil }),
                             ("off", { window.notesForCheck = L("Off on the Features page") }),
@@ -482,6 +512,31 @@ enum Checks {
                 window.select(.summaries)
                 guard !window.summaryEditFormat.isHidden else { complain("Edit Format… is not shown"); return 2 }
                 window.summaryEditFormat.performClick(nil)
+            case "notes-folder":   // (the folder chooser's answer: a check opens none)
+                window.select(.sharing)
+                window.folderForCheck = arg
+                window.notesChoose.performClick(nil)
+            case "notes-clear", "notes-auto", "notes-transcript", "notes-tasks":
+                window.select(.sharing)
+                (name == "notes-clear" ? window.notesClear : name == "notes-auto" ? window.notesAutoBox
+                    : name == "notes-transcript" ? window.notesTranscriptBox : window.notesTasksBox).performClick(nil)
+            case "slack", "slack-auto", "slack-remove", "slack-test", "slack-people", "slack-guide":
+                window.select(.sharing)
+                (name == "slack" ? window.slackBox : name == "slack-auto" ? window.slackAutoBox
+                    : name == "slack-remove" ? window.slackRemove : name == "slack-test" ? window.slackTest
+                    : name == "slack-people" ? window.slackPeople : window.slackGuide).performClick(nil)
+            case "slack-token":
+                window.select(.sharing)
+                window.slackTokenField.stringValue = arg
+                window.slackSave.performClick(nil)
+            case "slack-token-return":   // (Return in the token field)
+                window.select(.sharing)
+                window.slackTokenField.stringValue = arg
+                window.slackTokenField.sendAction(window.slackTokenField.action, to: window.slackTokenField.target)
+            case "slack-me":
+                window.select(.sharing)
+                window.slackMeField.stringValue = arg
+                window.slackMeField.sendAction(window.slackMeField.action, to: window.slackMeField.target)
             case "summary-key":
                 window.select(.summaries)
                 window.summaryKeyField.stringValue = arg
@@ -589,6 +644,14 @@ enum Checks {
                          "edit_format_shown": !window.summaryEditFormat.isHiddenOrHasHiddenAncestor,
                          "name": window.summaryNameField.stringValue,
                          "name_shown": !window.summaryNameField.isHiddenOrHasHiddenAncestor],
+             "sharing": ["folder": window.notesFolderText.stringValue, "notes_status": window.notesStatus.stringValue,
+                         "notes_auto": window.notesAutoBox.state == .on, "notes_transcript": window.notesTranscriptBox.state == .on,
+                         "notes_tasks": window.notesTasksBox.state == .on, "notes_switches": window.notesAutoBox.isEnabled,
+                         "slack": window.slackBox.state == .on, "slack_status": window.slackStatus.stringValue,
+                         "token_field": window.slackTokenField.stringValue,
+                         "token_placeholder": window.slackTokenField.placeholderString ?? "",
+                         "me": window.slackMeField.stringValue, "slack_auto": window.slackAutoBox.state == .on,
+                         "slack_controls": window.slackMeField.isEnabled, "test": window.slackTestResult.stringValue],
              "edited": SettingsWindow.edited,
              "texts": texts(in: window.window.contentView ?? NSView()),
              "disabled": disabledButtons(in: window.window.contentView ?? NSView())])

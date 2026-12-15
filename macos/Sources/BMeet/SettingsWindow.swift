@@ -11,7 +11,7 @@ import UniformTypeIdentifiers
 final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate,
                             NSSearchFieldDelegate {
     enum Page: String, CaseIterable {
-        case general, features, languages, shortcuts, summaries, about
+        case general, features, languages, shortcuts, summaries, sharing, about
 
         var title: String {
             switch self {
@@ -20,6 +20,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
             case .languages: return L("Languages")
             case .shortcuts: return L("Shortcuts")
             case .summaries: return L("Summaries")
+            case .sharing: return L("Sharing")
             case .about: return L("About")
             }
         }
@@ -31,6 +32,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
             case .languages: return "globe"
             case .shortcuts: return "keyboard"
             case .summaries: return "text.alignleft"
+            case .sharing: return "square.and.arrow.up"
             case .about: return "info.circle"
             }
         }
@@ -109,6 +111,35 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     /// A check: the Terminal windows Sign In… would have opened, and the pages Get … would have shown.
     static var signIns: [String] = []
     static var opened: [String] = []
+    // Sharing
+    private(set) var notesFolderText = NSTextField()
+    private(set) var notesStatus = NSTextField()
+    private(set) var notesChoose = NSButton()
+    private(set) var notesClear = NSButton()
+    private(set) var notesAutoBox = NSButton()
+    private(set) var notesTranscriptBox = NSButton()
+    private(set) var notesTasksBox = NSButton()
+    private(set) var slackBox = NSButton()
+    private(set) var slackStatus = NSTextField()
+    private(set) var slackTokenField = NSSecureTextField()
+    private(set) var slackSave = NSButton()
+    private(set) var slackRemove = NSButton()
+    private(set) var slackMeField = NSTextField()
+    private(set) var slackAutoBox = NSButton()
+    private(set) var slackPeople = NSButton()
+    private(set) var slackTest = NSButton()
+    private(set) var slackTestResult = NSTextField()
+    private(set) var slackGuide = NSButton()
+    /// What the tools last said, and a check's own stand-ins for them (and for the folder chooser).
+    private(set) var notesState = NotesState()
+    private(set) var slackState = SlackState()
+    var notesStateForCheck: NotesState?
+    var slackStateForCheck: SlackState?
+    var slackTestForCheck: String?
+    var folderForCheck: String?
+    private var notesAsked = 0
+    private var slackAsked = 0
+    static let slackGuideURL = "https://github.com/baakhoff/bmeet/blob/main/docs/slack.md"
     // About
     private var updateText = NSTextField()
     private var updateButton = NSButton()
@@ -198,6 +229,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         case .languages: fillLanguages()
         case .shortcuts: fillShortcuts()
         case .summaries: fillSummaries()
+        case .sharing: fillSharing()
         case .about: fillAboutPage()
         }
     }
@@ -239,7 +271,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
 
     private func build() {
         pages = [.general: buildGeneral(), .features: buildFeatures(), .languages: buildLanguages(),
-                 .shortcuts: buildShortcuts(), .summaries: buildSummaries(), .about: buildAbout()]
+                 .shortcuts: buildShortcuts(), .summaries: buildSummaries(), .sharing: buildSharing(), .about: buildAbout()]
     }
 
     private func stack(_ views: [NSView], spacing: CGFloat = 8) -> NSStackView {
@@ -1198,6 +1230,274 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     }
 
     private func shellQuoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+    // MARK: Sharing
+
+    /// What Edit People… starts slack-people with: two examples, both comments, so nobody is mentioned yet.
+    static let peopleExample = "# Anna = U0123ANNA01\n# Anna Smith = U0123ANNA01\n"
+
+    private func buildSharing() -> NSView {
+        let labels = [L("Notes folder:"), L("Status:"), L("Bot token:"), L("Your member ID:"), L("Mentions:")]
+        let first = ceil(labels.map { rowLabel($0).intrinsicContentSize.width }.max() ?? 0)
+        let second = SettingsWindow.width - first - 10
+
+        notesFolderText = NSTextField(wrappingLabelWithString: "")
+        notesFolderText.preferredMaxLayoutWidth = second
+        notesFolderText.translatesAutoresizingMaskIntoConstraints = false
+        notesFolderText.widthAnchor.constraint(equalToConstant: second).isActive = true
+        notesFolderText.isSelectable = true
+        notesStatus = caption("", width: second)
+        notesStatus.isSelectable = true
+        notesChoose = button(L("Choose…"), #selector(notesChooseClicked))
+        notesClear = button(L("Clear"), #selector(notesClearClicked))
+        let folderButtons = NSStackView(views: [notesChoose, notesClear])
+        folderButtons.spacing = 8
+        let folderBox = NSStackView(views: [notesFolderText, notesStatus, folderButtons])
+        folderBox.orientation = .vertical
+        folderBox.alignment = .leading
+        folderBox.spacing = 4
+        folderBox.setCustomSpacing(6, after: notesStatus)
+        notesAutoBox = checkbox(L("Save each follow-up there by itself"), #selector(notesSwitchChanged(_:)))
+        notesTranscriptBox = checkbox(L("Include the transcript"), #selector(notesSwitchChanged(_:)))
+        notesTasksBox = checkbox(L("Keep a tasks note"), #selector(notesSwitchChanged(_:)))
+        let tasksNote = indent(caption(L("The tasks of each follow-up are collected in Meeting tasks.md."), width: second - 20))
+
+        slackBox = checkbox(L("Send follow-ups to Slack"), #selector(slackChanged))
+        slackStatus = NSTextField(wrappingLabelWithString: "")
+        slackStatus.preferredMaxLayoutWidth = second
+        slackStatus.translatesAutoresizingMaskIntoConstraints = false
+        slackStatus.widthAnchor.constraint(equalToConstant: second).isActive = true
+        slackStatus.isSelectable = true
+        slackTokenField = NSSecureTextField()
+        slackTokenField.target = self
+        slackTokenField.action = #selector(slackSaveToken)
+        slackTokenField.translatesAutoresizingMaskIntoConstraints = false
+        slackTokenField.widthAnchor.constraint(equalToConstant: 190).isActive = true
+        slackSave = button(L("Save"), #selector(slackSaveToken))
+        slackRemove = button(L("Remove"), #selector(slackRemoveToken))
+        let tokenRow = NSStackView(views: [slackTokenField, slackSave, slackRemove])
+        tokenRow.spacing = 8
+        let tokenNote = caption(L("Press Return to save it. It is kept in your Keychain and never shown again."), width: second)
+        slackMeField = NSTextField()
+        slackMeField.placeholderString = "U0123ABCDEF"
+        slackMeField.target = self
+        slackMeField.action = #selector(slackMeChanged)
+        slackMeField.translatesAutoresizingMaskIntoConstraints = false
+        slackMeField.widthAnchor.constraint(equalToConstant: 160).isActive = true
+        slackAutoBox = checkbox(L("Send each follow-up to me by itself"), #selector(slackAutoChanged))
+        let autoNote = indent(caption(L("It goes to your own direct message only, never to a channel or anyone else."), width: second - 20))
+        slackPeople = button(L("Edit People…"), #selector(slackPeopleClicked))
+        let peopleNote = caption(L("Only the people listed there are mentioned, where their names stand in a follow-up."), width: second)
+        slackTest = button(L("Test Connection"), #selector(slackTestClicked))
+        slackGuide = NSButton(title: "", target: self, action: #selector(slackGuideClicked))
+        slackGuide.isBordered = false
+        slackGuide.attributedTitle = NSAttributedString(string: L("How to set up Slack"),
+                                                        attributes: [.foregroundColor: NSColor.linkColor, .font: NSFont.systemFont(ofSize: NSFont.systemFontSize)])
+        let testRow = NSStackView(views: [slackTest, slackGuide])
+        testRow.spacing = 12
+        slackTestResult = NSTextField(wrappingLabelWithString: "")
+        slackTestResult.preferredMaxLayoutWidth = second
+        slackTestResult.translatesAutoresizingMaskIntoConstraints = false
+        slackTestResult.widthAnchor.constraint(equalToConstant: second).isActive = true
+        slackTestResult.isSelectable = true
+
+        let (grid, rows) = form([
+            (labels[0], folderBox),
+            (nil, notesAutoBox), (nil, notesTranscriptBox), (nil, notesTasksBox), (nil, tasksNote),
+            (nil, nil),
+            (nil, slackBox),
+            (labels[1], slackStatus),
+            (labels[2], tokenRow), (nil, tokenNote),
+            (labels[3], slackMeField),
+            (nil, slackAutoBox), (nil, autoNote),
+            (labels[4], slackPeople), (nil, peopleNote),
+            (nil, testRow), (nil, slackTestResult),
+        ])
+        rows[1].topPadding = 6
+        rows[7].topPadding = 4
+        rows[11].topPadding = 2
+        rows[15].topPadding = 4
+        return stack([grid])
+    }
+
+    private func fillSharing() {
+        let folder = Settings.notesFolder
+        let hasFolder = !folder.isEmpty
+        notesFolderText.stringValue = hasFolder ? (folder as NSString).abbreviatingWithTildeInPath : L("No folder is chosen: notes are off.")
+        notesFolderText.textColor = hasFolder ? .labelColor : .secondaryLabelColor
+        notesClear.isEnabled = hasFolder
+        for (box, name) in [(notesAutoBox, "notes-auto"), (notesTranscriptBox, "notes-transcript"), (notesTasksBox, "notes-tasks")] {
+            box.state = Settings.notesOn(name) ? .on : .off
+            box.isEnabled = hasFolder
+        }
+        let on = Settings.slack
+        slackBox.state = on ? .on : .off
+        slackMeField.stringValue = Settings.slackMe
+        slackAutoBox.state = Settings.slackAuto ? .on : .off
+        for control in [slackTokenField, slackSave, slackRemove, slackMeField, slackAutoBox, slackPeople, slackTest] as [NSControl] {
+            control.isEnabled = on
+        }
+        if !on { slackTokenField.stringValue = "" }
+        slackTestResult.stringValue = slackTestForCheck ?? ""
+        refreshNotes()
+        refreshSlack()
+    }
+
+    /// Asks bmeet-notes how the folder stands (nothing is written), and shows it.
+    private func refreshNotes() {
+        notesAsked += 1
+        let asked = notesAsked
+        if let forced = notesStateForCheck { return showNotes(forced) }
+        guard !Settings.notesFolder.isEmpty else { return showNotes(nil) }
+        notesStatus.stringValue = L("Checking…")
+        NotesTool.check { [weak self] state in
+            guard let self, asked == self.notesAsked else { return }
+            self.showNotes(state)
+        }
+    }
+
+    private func showNotes(_ state: NotesState?) {
+        notesState = state ?? NotesState()
+        guard let state else {
+            notesStatus.stringValue = L("An Obsidian vault or any folder of Markdown notes: BMeet saves each meeting's follow-up there.")
+            return
+        }
+        notesStatus.stringValue = (state.ready ? "✓ " : "✗ ") + state.detail
+    }
+
+    /// Asks bmeet-slack how sending stands (no network), and shows it. With Slack off the tool is
+    /// not started at all.
+    private func refreshSlack() {
+        slackAsked += 1
+        let asked = slackAsked
+        guard Settings.slack else { return showSlack(nil) }
+        if let forced = slackStateForCheck { return showSlack(forced) }
+        slackStatus.stringValue = L("Checking…")
+        SlackTool.check(test: false) { [weak self] state in
+            guard let self, asked == self.slackAsked else { return }
+            self.showSlack(state)
+        }
+    }
+
+    private func showSlack(_ state: SlackState?) {
+        slackState = state ?? SlackState()
+        guard let state else {
+            slackStatus.stringValue = L("Off: BMeet sends nothing to Slack.")
+            slackTokenField.placeholderString = L("Paste the bot token")
+            return
+        }
+        slackStatus.stringValue = (state.ready ? "✓ " : "✗ ") + state.detail
+        slackTokenField.placeholderString = state.token ? L("Token saved") : L("Paste the bot token")
+        slackRemove.isEnabled = state.token
+        slackTest.isEnabled = state.token
+    }
+
+    @objc private func notesChooseClicked() {
+        if SettingsWindow.offScreen {   // (a check names the folder: no chooser)
+            if let path = folderForCheck { takeNotesFolder(URL(fileURLWithPath: path)) }
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.message = L("Choose the folder where BMeet saves meeting notes")
+        let folder = Settings.notesFolder
+        if !folder.isEmpty { panel.directoryURL = URL(fileURLWithPath: (folder as NSString).expandingTildeInPath) }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            self?.takeNotesFolder(url)
+        }
+    }
+
+    private func takeNotesFolder(_ url: URL) {
+        Settings.set("notes-folder", url.standardizedFileURL.path)
+        app.settingsChanged()
+    }
+
+    @objc private func notesClearClicked() {
+        Settings.set("notes-folder", "")
+        app.settingsChanged()
+    }
+
+    @objc private func notesSwitchChanged(_ sender: NSButton) {
+        guard !Settings.notesFolder.isEmpty else { return fillSharing() }
+        let name = sender === notesAutoBox ? "notes-auto" : sender === notesTranscriptBox ? "notes-transcript" : "notes-tasks"
+        Settings.set(name, sender.state == .on ? "on" : "off")
+        app.settingsChanged()
+    }
+
+    @objc private func slackChanged() {
+        Settings.set("slack", slackBox.state == .on ? "on" : "off")
+        app.settingsChanged()
+    }
+
+    @objc private func slackMeChanged() {
+        guard Settings.slack else { return }
+        Settings.set("slack-me", slackMeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        app.settingsChanged()
+    }
+
+    @objc private func slackAutoChanged() {
+        guard Settings.slack else { return fillSharing() }
+        Settings.set("slack-auto", slackAutoBox.state == .on ? "on" : "off")
+        app.settingsChanged()
+    }
+
+    /// Save: the token goes to bmeet-slack on its standard input, and leaves this field at once.
+    @objc private func slackSaveToken() {
+        let token = slackTokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        slackTokenField.stringValue = ""
+        guard Settings.slack, !token.isEmpty else { return }
+        SlackTool.setToken(token) { [weak self] problem in
+            guard let self else { return }
+            self.slackTestResult.stringValue = problem.map { "✗ " + $0 } ?? ""
+            self.refreshSlack()
+        }
+    }
+
+    @objc private func slackRemoveToken() {
+        guard Settings.slack else { return }
+        SlackTool.removeToken { [weak self] problem in
+            guard let self else { return }
+            self.slackTestResult.stringValue = problem.map { "✗ " + $0 } ?? ""
+            self.refreshSlack()
+        }
+    }
+
+    /// Edit People…: slack-people in the Mac's text editor. A missing file is made first with two
+    /// examples that are comments; one that is there is never written.
+    @objc private func slackPeopleClicked() {
+        guard Settings.slack else { return }
+        let url = Settings.file("slack-people")
+        let created = !exists(url) && Paths.create(SettingsWindow.peopleExample, at: url)
+        guard created || exists(url) else {
+            slackTestResult.stringValue = "✗ " + L("%@ could not be written", url.lastPathComponent)
+            return
+        }
+        openInEditor(url, created: created)
+        app.settingsChanged()
+    }
+
+    @objc private func slackTestClicked() {
+        guard Settings.slack else { return }
+        slackTestResult.stringValue = L("Testing…")
+        slackTest.isEnabled = false
+        SlackTool.check(test: true) { [weak self] state in
+            guard let self else { return }
+            self.slackTestResult.stringValue = (state.ready ? "✓ " : "✗ ") + state.detail
+            self.slackTest.isEnabled = Settings.slack && self.slackState.token
+        }
+    }
+
+    @objc private func slackGuideClicked() {
+        if SettingsWindow.offScreen {
+            SettingsWindow.opened.append(SettingsWindow.slackGuideURL)
+            return
+        }
+        if let url = URL(string: SettingsWindow.slackGuideURL) { NSWorkspace.shared.open(url) }
+    }
 
     // MARK: About
 

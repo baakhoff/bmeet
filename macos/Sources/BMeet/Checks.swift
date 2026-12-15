@@ -274,6 +274,15 @@ enum Checks {
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
     }
 
+    /// The open page's height in the window, as the page check measures it: what its content needs,
+    /// with the window's margins.
+    static func pageHeight(_ window: SettingsWindow) -> Int {
+        guard let view = window.pages[window.page], let content = window.window.contentView else { return 0 }
+        content.layoutSubtreeIfNeeded()
+        let insets = SettingsWindow.insets
+        return Int(ceil(view.fittingSize.height) + insets.top + insets.bottom)
+    }
+
     /// The labels, buttons and menus under `view` whose text does not fit their frame. (Table rows
     /// are left out: a long name may be cut there, and the row says it in full when it is wider.)
     static func cutOffTexts(in view: NSView) -> [String] {
@@ -289,7 +298,9 @@ enum Checks {
                 let wide = label.intrinsicContentSize.width > label.frame.width + 0.5
                 let tall = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: label.frame.width, height: 10_000)).height
                     > label.frame.height + 0.5
-                if cell.wraps ? tall : wide { found.append(label.stringValue) }
+                // (a path cut in the middle on purpose, the whole of it in its tooltip, is not cut off)
+                let whole = label.lineBreakMode == .byTruncatingMiddle && label.toolTip == label.stringValue
+                if !whole, cell.wraps ? tall : wide { found.append(label.stringValue) }
             }
         } else if let popup = view as? NSPopUpButton {
             if popup.intrinsicContentSize.width > popup.frame.width + 0.5 { found.append(popup.titleOfSelectedItem ?? "pop-up menu") }
@@ -624,7 +635,8 @@ enum Checks {
         for name in (try? FileManager.default.contentsOfDirectory(atPath: Paths.config.path)) ?? [] {
             files[name] = (try? String(contentsOf: Paths.config.appendingPathComponent(name), encoding: .utf8)) ?? ""
         }
-        out(["files": files, "shortcuts": app.hotKeys.labels, "page": window.page.rawValue, "title": window.window.title,
+        out(["files": files, "shortcuts": app.hotKeys.labels, "page": window.page.rawValue, "page_height": pageHeight(window),
+             "title": window.window.title,
              "toolbar": (window.window.toolbar?.items ?? []).map(\.label), "message": window.shortcutMessage.stringValue,
              "rows": Array(window.rows.prefix(6)), "lang": Interface.language, "recording": window.recorders.values.contains(where: \.isRecording),
              "unload": window.unloadPopup.titleOfSelectedItem ?? "", "dictation_language": Settings.language,
@@ -645,7 +657,8 @@ enum Checks {
                          "edit_format_shown": !window.summaryEditFormat.isHiddenOrHasHiddenAncestor,
                          "name": window.summaryNameField.stringValue,
                          "name_shown": !window.summaryNameField.isHiddenOrHasHiddenAncestor],
-             "sharing": ["folder": window.notesFolderText.stringValue, "notes_status": window.notesStatus.stringValue,
+             "sharing": ["folder": window.notesFolderText.stringValue, "folder_tooltip": window.notesFolderText.toolTip ?? "",
+                         "notes_status": window.notesStatus.stringValue,
                          "notes_auto": window.notesAutoBox.state == .on, "notes_transcript": window.notesTranscriptBox.state == .on,
                          "notes_tasks": window.notesTasksBox.state == .on, "notes_switches": window.notesAutoBox.isEnabled,
                          "slack": window.slackBox.state == .on, "slack_status": window.slackStatus.stringValue,

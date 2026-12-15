@@ -880,6 +880,20 @@ class Sharing(Base):
         self.assertEqual((out["notes_auto"], out["notes_transcript"], out["notes_tasks"]), (False, True, False))
         self.assertEqual((self.f.get("notes-auto"), self.f.get("notes-tasks")), ("OFF", "maybe"))   # (never rewritten)
 
+    def test_a_long_notes_folder_is_one_line_and_the_page_keeps_its_height(self) -> None:
+        # (an Obsidian vault in iCloud Drive: cut in the middle on the page, the whole path in its tooltip)
+        long = (self.f.root / "Library" / "Mobile Documents" / "iCloud~md~obsidian" / "Documents"
+                / "Рабочие заметки по проектам" / "Встречи и созвоны")
+        long.mkdir(parents=True)
+        self.assertGreater(len(str(long)), 100)
+        short = self.f.act("page:sharing", f"notes-folder:{self.folder}")
+        out = self.f.act("page:sharing", f"notes-folder:{long}")
+        self.assertEqual(out["page_height"], short["page_height"])
+        self.assertEqual((out["sharing"]["folder"], out["sharing"]["folder_tooltip"]), (str(long), str(long)))
+        self.assertEqual(self.f.get("notes-folder"), str(long))
+        self.assertEqual(short["sharing"]["folder_tooltip"], str(self.folder))
+        self.assertEqual(self.sharing("notes-clear")["folder_tooltip"], "")   # (no folder, no tooltip)
+
     def test_a_notes_folder_with_windows_line_ends_is_read_as_bmeet_notes_reads_it(self) -> None:
         (self.f.config / "notes-folder").write_bytes(f"{self.folder}\r\n".encode())
         (self.f.config / "notes-tasks").write_bytes(b"\noff\n")   # (an empty first line: the default, on)

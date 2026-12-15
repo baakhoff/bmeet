@@ -1241,8 +1241,8 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         let first = ceil(labels.map { rowLabel($0).intrinsicContentSize.width }.max() ?? 0)
         let second = SettingsWindow.width - first - 10
 
-        notesFolderText = NSTextField(wrappingLabelWithString: "")
-        notesFolderText.preferredMaxLayoutWidth = second
+        notesFolderText = NSTextField(labelWithString: "")   // (one line however long the path: the tooltip has all of it)
+        notesFolderText.lineBreakMode = .byTruncatingMiddle
         notesFolderText.translatesAutoresizingMaskIntoConstraints = false
         notesFolderText.widthAnchor.constraint(equalToConstant: second).isActive = true
         notesFolderText.isSelectable = true
@@ -1323,7 +1323,9 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     private func fillSharing() {
         let folder = Settings.notesFolder
         let hasFolder = !folder.isEmpty
-        notesFolderText.stringValue = hasFolder ? (folder as NSString).abbreviatingWithTildeInPath : L("No folder is chosen: notes are off.")
+        let shown = hasFolder ? (folder as NSString).abbreviatingWithTildeInPath : L("No folder is chosen: notes are off.")
+        notesFolderText.stringValue = shown
+        notesFolderText.toolTip = hasFolder ? shown : nil
         notesFolderText.textColor = hasFolder ? .labelColor : .secondaryLabelColor
         notesClear.isEnabled = hasFolder
         for (box, name) in [(notesAutoBox, "notes-auto"), (notesTranscriptBox, "notes-transcript"), (notesTasksBox, "notes-tasks")] {

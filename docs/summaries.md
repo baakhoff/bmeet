@@ -254,7 +254,10 @@ program on its access list besides you, is `security`; the tool reads it back wi
 an item it made would ask before any other program read it, and a rebuilt app would lose its access.
 What this lets in: any program that runs `/usr/bin/security` as you can read the key without a dialog,
 as it can read any item made that way. Test runs use a stand-in program for `security`
-(`BMEET_SECURITY`, honoured only in a test's own folders).
+(`BMEET_SECURITY`, honoured only in a test's own folders). An uninstall keeps the keys, and says so,
+unless it runs with `--purge`, which deletes them from the Keychain; one whose removal `security`
+reports as failed is named as not removed or confirmed, with how to remove it by hand (a failed
+search that `security` reports as "not found" goes unmentioned; [macos.md](macos.md#install)).
 
 ## Data and dependencies
 

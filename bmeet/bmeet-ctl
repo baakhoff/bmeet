@@ -33,6 +33,7 @@ Features that are off (~/.config/bmeet/dictation, meetings, in-person-meetings s
 `dictate` and `lang` refuse while dictation is off, and `meeting start` (or a `toggle` that would
 start one) while that kind of meeting is off; stopping, pausing and resuming a meeting still work.
 A refusal says so on stderr and exits with status 3. Other statuses: 0 done, 1 failed, 2 usage.
+On macOS, `lang CODE` exits with status 4 if CODE is not one of the languages that are on.
 
 Data sources (read-only): $XDG_RUNTIME_DIR/voxtype/{state,meeting_state,pid,meeting-toggle.started},
 $XDG_RUNTIME_DIR/bmeet/meeting-audio/*/{speaker-pass,live.md},
@@ -571,9 +572,13 @@ def to_app(command: dict, start: bool = True) -> dict | None:
 
 def set_mac_language(target: str) -> int:
     """macOS `lang`: the dictation language BMeet.app uses from the next dictation on."""
-    if target == AUTO and len(languages()) < 2:
+    enabled = languages()
+    if target == AUTO and len(enabled) < 2:
         print("bmeet-ctl: automatic needs two or more languages on (Settings, Languages)", file=sys.stderr)
         return 1
+    if target not in (AUTO, "toggle") and target not in enabled:
+        print(f"bmeet-ctl: language {target!r} is not on (on: {', '.join(enabled)})", file=sys.stderr)
+        return 4
     language = next_language(mac_language()) if target == "toggle" else target
     if not language:
         return 0

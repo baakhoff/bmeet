@@ -661,6 +661,37 @@ class A_DataTests(unittest.TestCase):
             self.assertTrue(out.getvalue().startswith(f"bmeet {ctl.__version__}\nBMeet - "), out.getvalue()[:80])
             self.assertIn("unknown option or missing value: --nope", err.getvalue())
 
+    def test_ctl_lang_requires_a_language_that_is_on(self):
+        ctl = vn.ctl
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+            langs, current = Path(tmp) / "languages", Path(tmp) / "language"
+            langs.write_text("en de\n")
+            original = b"en\r\n"
+            current.write_bytes(original)
+            with mock.patch.multiple(ctl, MAC=True, LANGUAGES_FILE=langs, MAC_LANGUAGE=current), \
+                    mock.patch.object(ctl, "to_app") as send:
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(ctl.main(["lang", "fr"]), 4)
+                self.assertEqual(err.getvalue().splitlines(), ["bmeet-ctl: language 'fr' is not on (on: en, de)"])
+                self.assertEqual(current.read_bytes(), original)
+                send.assert_not_called()
+
+                self.assertEqual(ctl.main(["lang", "de"]), 0)
+                self.assertEqual(current.read_bytes(), b"de\n")
+                send.assert_called_once_with({"op": "language", "language": "de"}, start=False)
+                send.reset_mock()
+
+                langs.write_text("de\n")
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(ctl.main(["lang", "auto"]), 1)
+                self.assertIn("automatic needs two or more languages on", err.getvalue())
+                self.assertEqual(current.read_bytes(), b"de\n")
+                send.assert_not_called()
+                langs.write_text("en de\n")
+                self.assertEqual(ctl.main(["lang", "auto"]), 0)
+                self.assertEqual(current.read_bytes(), b"auto\n")
+                send.assert_called_once_with({"op": "language", "language": "auto"}, start=False)
+
     SPEAKER_MD = ("# Meeting\n\n## Meeting Info\n\n- **Speakers:** You, Person 1, Person 2, Person 3\n\n"
                   "## Transcript\n\n### Person 1\n\n*[00:00]* Hello, Person 2 here is late.\n\n"
                   "### You\n\n*[00:04]* Hi.\n\n### Person 2\n\n*[00:06]* Sorry.\n\n"

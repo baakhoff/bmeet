@@ -24,6 +24,8 @@ All notable changes to BMeet for Linux are documented here: its releases are the
 - **Fix the language of a meeting:** put a code like `ru` in `~/.config/bmeet/meeting-language` to use it without detection in the live transcript and the speaker pass. With `auto` (the default), the Mac speaker pass now listens across the recording so a few words at the start do not decide the whole transcript ([#59](https://github.com/baakhoff/bmeet/pull/59)).
 - **A kept Mac recording could show another meeting's transcript:** the window and `bmeet-ctl` no longer guess a transcript for a kept recording. *Open folder* opens the recording, and deleting its row leaves the other meeting's transcript alone ([#61](https://github.com/baakhoff/bmeet/issues/61)).
 
+- **`bmeet-ctl lang` could silently ignore a language on macOS:** a code that is not on in Settings → Languages is now refused with status 4, without changing the current language ([#11](https://github.com/baakhoff/bmeet/issues/11)).
+
 ## [0.10.0] - 2026-12-02
 
 ### Added

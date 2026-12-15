@@ -262,7 +262,7 @@ main() {
     # pass, is waited for first, and from then on no meeting starts (BMeet.app, a hotkey,
     # bmeet-ctl) until step 9 or the way out gives it back. A fresh install has nothing to
     # reserve; an installed bmeet-meeting older than the reservation (0.12.0 and before) cannot
-    # take it: then this goes on as those versions did, and checks again in step 4.
+    # take it: then this goes on with the checks of step 1 and step 4 alone, as it did before.
     local reserved=0
     reserve_when_idle "$ROOT/venv/bin/python" "$ROOT/src/macos/bmeet-meeting" "$run_dir" 300 || reserved=$?   # [reserve]
     case "$reserved" in

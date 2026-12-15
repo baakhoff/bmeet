@@ -2062,7 +2062,8 @@ class InstallerGuard(unittest.TestCase):
         for reserved, reopen, end in (("1", "", "exit 1"), ("1", "1", "exit 130"), ("1", "1", "true"), ("", "1", "exit 1")):
             with self.subTest(reserved=reserved, reopen=reopen, end=end):
                 (self.tmp / "opened").unlink(missing_ok=True)
-                body = (f'set -euo pipefail; . "$1"; PATH="$2:$PATH"; BMEET_RESERVED="{root if reserved else ""}"; '
+                body = (f'set -euo pipefail; . "$1"; PATH="$2:$PATH"; [ "$(command -v open)" = "$2/open" ] || exit 9; '
+                        f'BMEET_RESERVED="{root if reserved else ""}"; '
                         f'BMEET_REOPEN="{"/Apps/BMeet.app" if reopen else ""}"; clean=":"; {trap}\necho "$$"; {end}')
                 r = subprocess.run(["bash", "-c", body, "sh", str(MACOS / "meeting-busy.sh"), str(bin_dir)],
                                    cwd=self.tmp, capture_output=True, text=True, timeout=60)

@@ -723,6 +723,7 @@ class A_DataTests(unittest.TestCase):
                                 job = vn.Job("/x.ogg", engine=engine, language=lang)
                                 self.assertEqual(job.args(), ["--engine", engine, "--model", model,
                                                               "--language", lang, "--", "/x.ogg"])
+                                self.assertEqual(job.runs(), "GigaAM v3" if engine == "gigaam" else f"Whisper {model}")
 
     def test_file_language_tooltip_describes_detection(self):
         text = ("Spoken language. Auto-detection listens to the first 30 seconds with sound. "

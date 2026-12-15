@@ -1988,6 +1988,32 @@ class InstallerGuard(unittest.TestCase):
         self.assertEqual(shell('s=0; meeting_reserve "$PY" "$RUNNER" || s=$?; echo "$s"'), ["3"])
         self.assertFalse(reserved.exists())
 
+    def test_the_scripts_own_reservation_does_not_make_bmeet_busy(self) -> None:
+        # (with the runner itself, while the script holds the reservation: `busy` says idle and the
+        # wait for a save returns at once - an installer does not wait for itself; a meeting being
+        # recorded beside the reservation is busy all the same)
+        rt = self.tmp / "rt"
+        env = sealed(dict(os.environ, BMEET_RUNTIME_ROOT=str(rt), XDG_RUNTIME_DIR=str(rt), HOME=str(self.tmp / "home"),
+                          XDG_CONFIG_HOME=str(self.tmp / "config"), XDG_DATA_HOME=str(self.tmp / "data"),
+                          XDG_CACHE_HOME=str(self.tmp / "cache")), self.tmp / "notes.jsonl")
+        script = ('s=0; meeting_reserve "$PY" "$RUNNER" || s=$?; echo "reserve $s"; '
+                  's=0; "$PY" -I "$RUNNER" busy || s=$?; echo "busy $s"; '
+                  's=0; meeting_busy "$PY" "$RUNNER" "$RUN" || s=$?; echo "meeting_busy $s"; '
+                  'began=$SECONDS; s=0; wait_while_busy "$PY" "$RUNNER" "$RUN" 5 || s=$?; echo "wait $s $((SECONDS - began))"; '
+                  'echo recording > "$RUN/meeting_state"; '
+                  's=0; "$PY" -I "$RUNNER" busy || s=$?; echo "busy $s"; cut -d" " -f1 "$RUN/meeting.reserved"; '
+                  'echo idle > "$RUN/meeting_state"; meeting_release "$PY" "$RUNNER"; [ -e "$RUN/meeting.reserved" ] || echo back; '
+                  'echo "$$"')
+        r = subprocess.run(["bash", "-c", f'set -euo pipefail; . "$1"; PY="$2"; RUNNER="$3"; RUN="$4"; {script}', "sh",
+                            str(MACOS / "meeting-busy.sh"), PY, str(MACOS / "bmeet-meeting"), str(rt / "bmeet")],
+                           env=env, cwd=self.tmp, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        *said, me = r.stdout.splitlines()
+        self.assertEqual(said[:3], ["reserve 0", "busy 1", "meeting_busy 1"])
+        self.assertIn(said[3], ("wait 0 0", "wait 0 1"))
+        self.assertNotIn("waiting for it", r.stderr)
+        self.assertEqual(said[4:], ["busy 0", me, "back"])
+
     def test_nothing_is_removed_before_the_uninstaller_reserves(self) -> None:
         # (read, not run: each step that removes something carries the marker [removes] and stands
         # after the one marked [reserve]; the runtime folder, which holds the reservation, goes last)
@@ -2072,6 +2098,23 @@ class InstallerGuard(unittest.TestCase):
         self.assertIn("A meeting is being recorded - stop it first", r.stderr)
         self.assertFalse((self.tmp / "removed").exists())
 
+    def test_the_uninstaller_stops_when_its_reservation_is_refused(self) -> None:
+        # (3: a start or stop held meeting.lock at that instant, or a meeting started after the
+        # first checks; 4: another run of the installer holds it. Nothing is removed, and there is
+        # nothing to give back.)
+        state = self.run_dir / "meeting_state"
+        for answer, on_reserve, message in (
+                ("3", "", "BMeet is still saving a meeting or telling its speakers apart - run this again in a few minutes"),
+                ("3", f'echo recording > "{state}"', "A meeting is being recorded - stop it first"),
+                ("4", "", "BMeet is being installed, updated or removed by another run of its installer")):
+            with self.subTest(reserve=answer, on_reserve=on_reserve):
+                state.unlink(missing_ok=True)
+                r, asked = self.uninstall_guard(answer, on_reserve=on_reserve)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn(message, r.stderr)
+                self.assertFalse((self.tmp / "removed").exists())
+                self.assertEqual([line.split()[-1] for line in asked], ["busy", "reserve"])
+
     def reserving(self, script: str) -> subprocess.CompletedProcess:
         """`script` with a stand-in runner that answers `reserve` with the next of the statuses in
         the file reserve-answers (the last one for ever) and `busy` likewise from busy-answers; each
@@ -2149,6 +2192,42 @@ class InstallerGuard(unittest.TestCase):
                         "BMeet is still saving a meeting or telling its speakers apart - run this again in a few minutes",
                         "BMeet is still saving a meeting or telling its speakers apart after 5 minutes"):
             self.assertIn(message, text)
+
+    def test_the_update_stops_when_its_reservation_is_refused(self) -> None:
+        # (install.sh's own answer to reserve_when_idle in step 3, with its own note and die, read
+        # from it and run here; the helper is a stand-in that writes down what it is asked. The file
+        # `replaced` stands for the first step that replaces something.)
+        text = (MACOS / "install.sh").read_text()
+        lines = text.splitlines(keepends=True)
+        note = next(line for line in lines if line.startswith("    note() {"))
+        begin = next(n for n, line in enumerate(lines) if line.startswith("    die() {"))
+        die = "".join(lines[begin:lines.index("    }\n", begin) + 1])
+        begin = text.index("    local reserved=0\n")
+        dispatch = text[begin:text.index("    esac\n", begin) + len("    esac\n")]
+        self.assertNotIn("[replaces]", dispatch)
+        root, replaced, asked = self.tmp / "root", self.tmp / "replaced", self.tmp / "asked"
+        for answer, status, message in (
+                ("0", 0, ""), ("2", 0, ""),
+                ("1", 1, "a meeting was started while this ran - stop it (⌃⌥M)"),
+                ("3", 1, "BMeet is still saving a meeting or telling its speakers apart after 5 minutes - run this again later"),
+                ("4", 1, "BMeet is being installed, updated or removed by another run of its installer")):
+            with self.subTest(answer=answer):
+                replaced.unlink(missing_ok=True)
+                body = (f'set -euo pipefail; . "$1"; BMEET_RESERVED=""\n'
+                        f'reserve_when_idle() {{ printf "%s\\n" "$@" > "{asked}"; return {answer}; }}\n'
+                        f'update() {{\n    local D="" N="" R="" LOG="$2/install.log" ROOT="$3" run_dir="$4"\n'
+                        f'{note}{die}{dispatch}    echo "reserved: $BMEET_RESERVED"\n    touch "$5"\n}}\nupdate "$@"\n')
+                r = subprocess.run(["bash", "-c", body, "sh", str(MACOS / "meeting-busy.sh"), str(self.tmp), str(root),
+                                    str(self.run_dir), str(replaced)],
+                                   cwd=self.tmp, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, status, r.stderr)
+                self.assertEqual(asked.read_text().splitlines(),     # (the installed runner, with its Python)
+                                 [f"{root}/venv/bin/python", f"{root}/src/macos/bmeet-meeting", str(self.run_dir), "300"])
+                self.assertEqual(replaced.exists(), status == 0)
+                if status:
+                    self.assertIn(message, r.stderr)
+                else:
+                    self.assertEqual(r.stdout, f"reserved: {root if answer == '0' else ''}\n")
 
     def test_the_updates_way_out_gives_the_reservation_back(self) -> None:
         # (install.sh's own EXIT trap, read from it and run here with stand-ins: the installed

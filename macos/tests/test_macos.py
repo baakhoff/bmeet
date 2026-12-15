@@ -1342,6 +1342,15 @@ class MeetingStandIns(unittest.TestCase):
     def busy(self) -> int:
         return self.run_cmd("busy").returncode
 
+    def reserve(self, pid: int, runner: Path = MACOS / "bmeet-meeting") -> int:
+        """What an installer is told when it reserves BMeet for the process `pid` (bmeet-meeting reserve)."""
+        return subprocess.run([PY, "-I", str(runner), "reserve", str(pid)], env=self.env, capture_output=True,
+                              text=True, timeout=120).returncode
+
+    def release(self, pid: int, runner: Path = MACOS / "bmeet-meeting") -> int:
+        return subprocess.run([PY, "-I", str(runner), "release", str(pid)], env=self.env, capture_output=True,
+                              text=True, timeout=120).returncode
+
     def cut_stop(self, where: str) -> None:
         """A stop cut short (as a Ctrl+C or a logout cuts it) where it calls `where`, a function of
         bmeet-meeting, next: run in this process, on the meeting the stand-ins record."""
@@ -1459,6 +1468,7 @@ class MeetingStandIns(unittest.TestCase):
         holder = self.run_dir / "meeting.holder"
         self.holder_seen = (holder.read_text() if holder.exists() else None, f"{stop.pid} stop\n")
         asked = [self.busy()]
+        self.reserved_seen = [self.reserve(os.getpid())]   # (what an installer asking now is told)
         # (a second press while it runs: told at once, as before)
         self.assertEqual(self.run_cmd("stop").returncode, 0)
         self.assertEqual(self.notes()[-1], ("Meeting start or stop already running", True))
@@ -1468,6 +1478,7 @@ class MeetingStandIns(unittest.TestCase):
         self.wait_for(lambda: (folder / "live.done").exists())
         self.env.pop("FAKE_LIVE_HOLD")
         asked.append(self.busy())
+        self.reserved_seen.append(self.reserve(os.getpid()))
         self.assertEqual(list((self.tmp / "Meetings").glob("*.md")), [])
         return folder, asked
 
@@ -1559,6 +1570,131 @@ class MeetingStandIns(unittest.TestCase):
         self.assertEqual(self.busy(), 0)
         self.assertEqual(self.run_cmd("stop").returncode, 0)
         self.assertEqual(self.busy(), 1)
+
+    # ------------------------------------------------------------ the installers' reservation
+    # (the installer and the uninstaller reserve BMeet for their own process: this test's process
+    # stands for one, and a reservation is asked for and given back as they do)
+
+    def nothing_started(self) -> None:
+        """A start refused while BMeet is reserved: no index row, no recording, no RAM disk."""
+        self.assertFalse((self.tmp / "index.db").exists())
+        self.assertFalse((self.run_dir / "meeting-audio").exists())       # (ensure_ramdisk makes it)
+        self.assertFalse((self.run_dir / "meeting-toggle.started").exists())
+        self.assertFalse((self.run_dir / "meeting_state").exists())
+
+    def test_a_reservation_is_granted_only_when_nothing_would_be_lost(self) -> None:
+        me = os.getpid()
+        (self.tmp / "config/bmeet/speakers").write_text("off\n")
+        self.assertEqual(self.reserve(me), 0)                  # (idle)
+        self.assertEqual(self.release(me), 0)
+        self.assertFalse((self.run_dir / "meeting.reserved").exists())
+        folder = self.started("--in-person")
+        self.assertEqual(self.reserve(me), 3)                  # (recorded)
+        self.assertEqual(self.run_cmd("pause").returncode, 0)
+        self.wait_for(lambda: (self.tmp / f"paused-{folder.name}-1").exists())
+        self.assertEqual(self.reserve(me), 3)                  # (paused)
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.reserve(me), 0)                  # (saved)
+        self.assertEqual(self.release(me), 0)
+        # a speaker pass: its marker before its unit wrote its pid file (for PASS_GRACE)
+        marker = self.run_dir / "meeting-audio/2026-01-01_1000/speaker-pass"
+        marker.parent.mkdir(parents=True)
+        marker.write_text("x.md\n")
+        self.assertEqual(self.reserve(me), 3)
+        old = time.time() - 120
+        os.utime(marker, (old, old))
+        self.assertEqual(self.reserve(me), 0)                  # (left by a crash: no pass works on it)
+        self.assertEqual(self.release(me), 0)
+        self.assertEqual(self.reserved_lines(), [])
+
+    def reserved_lines(self) -> list[str]:
+        path = self.run_dir / "meeting.reserved"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_a_reservation_is_refused_while_a_stop_saves_and_after_one_was_cut_short(self) -> None:
+        self.stop_cut_short()
+        self.assertEqual(self.reserved_seen, [3, 3])           # (the stop holds meeting.lock; then unsaved)
+        self.assertEqual(self.reserved_lines(), [])
+        self.assertEqual(self.run_cmd("stop").returncode, 0)   # (finishes it)
+        self.assertEqual(self.reserve(os.getpid()), 0)
+        self.assertEqual(self.release(os.getpid()), 0)
+
+    def test_no_meeting_starts_while_bmeet_is_reserved(self) -> None:
+        (self.tmp / "config/bmeet/speakers").write_text("off\n")
+        me = os.getpid()
+        self.assertEqual(self.reserve(me), 0)
+        for args in (("start",), ("toggle",), ("start", "--in-person"), ("toggle", "--in-person")):
+            with self.subTest(args=args):
+                told = len(self.notes())
+                r = self.run_cmd(*args)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertEqual(self.notes()[told:], [("Meeting NOT started", False)])
+                self.nothing_started()
+        self.assertEqual(set(self.bodies("Meeting NOT started")),
+                         {"BMeet is being updated or removed. Try again when that is done."})
+        # in the interface language
+        (self.tmp / "config/bmeet/interface-language").write_text("ru\n")
+        self.assertEqual(self.run_cmd("start").returncode, 1)
+        self.assertEqual(self.notes()[-1], ("Встреча НЕ начата", False))
+        self.assertEqual(self.bodies("Встреча НЕ начата"),
+                         ["BMeet сейчас обновляется или удаляется. Попробуйте снова, когда это закончится."])
+        (self.tmp / "config/bmeet/interface-language").write_text("en\n")
+        self.nothing_started()
+        # given back: a start works
+        self.assertEqual(self.release(me), 0)
+        self.assertEqual(self.reserved_lines(), [])
+        folder = self.started()
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        self.assertFalse(folder.exists())
+
+    def test_a_reservation_counts_only_while_its_process_runs(self) -> None:
+        (self.tmp / "config/bmeet/speakers").write_text("off\n")
+        me = os.getpid()
+        # an installer that ends without giving it back: a process of this test's own that ends
+        # by itself when its input is closed
+        with subprocess.Popen([PY, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as other:
+            self.assertEqual(self.reserve(other.pid), 0)
+            self.assertEqual(self.reserve(me), 4)              # (a second one is refused)
+            self.assertEqual(self.release(me), 0)              # (giving back another's changes nothing)
+            self.assertEqual([line.split()[0] for line in self.reserved_lines()], [str(other.pid)])
+            self.assertEqual(self.run_cmd("start").returncode, 1)
+            self.nothing_started()
+            other.stdin.close()
+            other.wait(timeout=30)
+        self.assertEqual(len(self.reserved_lines()), 1)       # (its line is left: it counts for nothing)
+        self.assertEqual(self.reserve(me), 0)                  # (nor does it keep another out)
+        [line] = self.reserved_lines()
+        pid, start = line.split()
+        self.assertEqual(pid, str(me))
+        # a process ID that another program has now: this process, with a start time not its own
+        (self.run_dir / "meeting.reserved").write_text(f"{me} {int(start) - 3600}\n")
+        folder = self.started()
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        self.assertFalse(folder.exists())
+
+    def test_a_reservation_holds_while_the_program_files_are_replaced(self) -> None:
+        def program_files(at: Path) -> Path:
+            (at / "macos").mkdir(parents=True)
+            (at / "bmeet/app").mkdir(parents=True)
+            for name in ("bmeet-meeting", "bmeetmac.py"):
+                shutil.copy2(MACOS / name, at / "macos" / name)
+            shutil.copy2(REPO / "bmeet/app/bmeettext.py", at / "bmeet/app/bmeettext.py")
+            return at / "macos/bmeet-meeting"
+        src = self.tmp / "src"
+        runner = program_files(src)
+        self.assertEqual(self.reserve(os.getpid(), runner), 0)
+        # as an update replaces them (macos/install.sh): a new copy beside, the old one moved away
+        program_files(self.tmp / ".src.new")
+        src.rename(self.tmp / "src.old")
+        (self.tmp / ".src.new").rename(src)
+        shutil.rmtree(self.tmp / "src.old")
+        r = subprocess.run([PY, "-I", str(runner), "start"], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.notes(), [("Meeting NOT started", False)])
+        self.nothing_started()
+        self.assertEqual(self.release(os.getpid(), runner), 0)
+        self.assertEqual(self.reserved_lines(), [])
 
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS only")

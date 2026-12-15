@@ -8,7 +8,13 @@
   bmeet-meeting list                              JSON: the meetings, newest first
   bmeet-meeting cleanup                           recordings nothing works on any more; RAM disk
   bmeet-meeting busy                              exit status 0 while a meeting is recorded or saved,
-                                                  or its speaker pass runs (the installers ask); 1 if not
+                                                  its speaker pass runs, or a start or stop runs
+                                                  (the installers ask); 1 if not
+  bmeet-meeting reserve PID                       for the installers: no meeting starts until the
+                                                  process PID gives it back or ends. Refused with
+                                                  exit status 3 while busy says 0, 4 while another
+                                                  process holds it
+  bmeet-meeting release PID                       give PID's reservation back
 
 On Linux voxtype records and transcribes a meeting, and BMeet adds the speaker pass. On a Mac
 BMeet does all of it, with the same pieces:
@@ -55,6 +61,7 @@ BMEET_RUNTIME_ROOT (another runtime folder: macos/bmeetmac.py).
 """
 from __future__ import annotations
 
+import calendar
 import contextlib
 import errno
 import fcntl
@@ -87,6 +94,7 @@ POINTER = RUN / "recording"
 UNITS = RUN / "units"
 LOCK = RUN / "meeting.lock"
 HOLDER = RUN / "meeting.holder"   # "PID WHAT" of the process that holds meeting.lock: busy reads it
+RESERVED = RUN / "meeting.reserved"   # "PID START" of an installer that reserved the meetings: reserve()
 KEPT = "kept"                     # in a recording left on the RAM disk because nothing else holds its text
 TRANSCRIPT = "transcript"         # in a recording: the file its stop chose for the transcript
 PLACEHOLDERS = ("*(nothing said yet)*", "*(no speech detected)*")   # (live.md when it heard no words)
@@ -403,23 +411,105 @@ def holder_alive() -> bool:
     return "bmeet-meeting" in command
 
 
-def busy() -> int:
-    """busy: 0 when tearing BMeet down now (an uninstall, an update) would lose a meeting, 1 when
-    not: for the installers, as macOS has no flock(1). Busy: a meeting being recorded; a stop from
-    the moment it begins (the state says "recording" until it says "idle", and the stamp stays
-    until the meeting is saved and handed to its speaker pass); a stop cut short before that; a
-    start, stop or cleanup that holds meeting.lock (HOLDER: this never takes the lock); a speaker
-    pass (it outlives BMeet.app), also one whose marker is written and whose unit has not written
-    its pid file yet."""
-    if meeting_state() in ("recording", "paused") or unsaved(read_first_line(STAMP_FILE)) or holder_alive():
-        return 0
+def would_lose() -> bool:
+    """Would taking BMeet down now (an uninstall, an update) lose a meeting? A meeting being
+    recorded; a stop from the moment it begins (the state says "recording" until it says "idle",
+    and the stamp stays until the meeting is saved and handed to its speaker pass); a stop cut
+    short before that; a speaker pass (it outlives BMeet.app), also one whose marker is written
+    and whose unit has not written its pid file yet (for PASS_GRACE: a marker left by a crash
+    does not count for ever)."""
+    if meeting_state() in ("recording", "paused") or unsaved(read_first_line(STAMP_FILE)):
+        return True
     for marker in AUDIO_ROOT.glob("*/speaker-pass") if AUDIO_ROOT.is_dir() else ():
         unit = f"bmeet-speakers-{marker.parent.name}"
         with contextlib.suppress(OSError):
             if unit_active(unit) or not (UNITS / f"{unit}.pid").exists() \
                     and time.time() - marker.stat().st_mtime < PASS_GRACE:
-                return 0
-    return 1
+                return True
+    return False
+
+
+def busy() -> int:
+    """busy: 0 when tearing BMeet down now would lose a meeting (would_lose), or while a start, stop
+    or cleanup holds meeting.lock (HOLDER: this never takes the lock); 1 when not. For the
+    installers, as macOS has no flock(1). A reservation is not busy: it only keeps meetings from
+    starting, and the installer that holds one must not wait for itself."""
+    return 0 if holder_alive() or would_lose() else 1
+
+
+# --------------------------------------------------------------------------- the reservation
+
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def started_at(pid: int) -> int | None:
+    """When the process PID started (seconds since 1970), or None when there is no such process.
+    A process ID is given to another process once its own has ended; with its start time it names
+    one process. (ps says the time to the second: an ID taken again within the second in which its
+    first process started is the one case this does not tell apart.)"""
+    if pid <= 0:
+        return None
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                             env=dict(os.environ, LC_ALL="C", TZ="UTC0")).stdout
+        _, month, day, clock, year = out.split()   # (Tue Dec 15 16:38:00 2026)
+        hour, minute, second = (int(n) for n in clock.split(":"))
+        return calendar.timegm((int(year), MONTHS.index(month) + 1, int(day), hour, minute, second))
+    except (OSError, ValueError):
+        return None
+
+
+def reservation() -> int | None:
+    """The process that holds the reservation (an installer or the uninstaller), or None. A line
+    left by a process that has ended reserves nothing, nor does one whose ID another process has
+    now (its start time is not the one written)."""
+    try:
+        pid, start = (int(n) for n in read_first_line(RESERVED).split()[:2])
+    except ValueError:
+        return None
+    return pid if started_at(pid) == start else None
+
+
+def reserve(args: list[str]) -> int:
+    """reserve PID: no meeting starts from now on (a start, a toggle that would start one), whoever
+    asks, until the process PID gives it back (release) or ends. One decision under meeting.lock:
+    refused (3) while a start, stop or cleanup holds it or a meeting would be lost, and (4) while
+    another process holds the reservation. It is written in the runtime folder, so it holds while
+    the program files are replaced."""
+    pid = int(args[0]) if args and args[0].isdigit() else 0
+    start = started_at(pid)
+    if start is None:
+        print(__doc__, file=sys.stderr)
+        return 2
+    RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(LOCK, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log(f"not reserved: a meeting start or stop is running ({read_first_line(HOLDER) or '?'})")
+            return 3
+        with holding("reserve"):
+            owner = reservation()
+            if owner not in (None, pid):
+                log(f"not reserved: process {owner} holds the reservation")
+                return 4
+            if would_lose():
+                log("not reserved: a meeting is being recorded or saved, or its speaker pass runs")
+                return 3
+            tmp = RESERVED.with_name(f".{RESERVED.name}.{os.getpid()}")
+            tmp.write_text(f"{pid} {start}\n")
+            tmp.replace(RESERVED)
+            log(f"reserved for process {pid}")
+            return 0
+
+
+def release(args: list[str]) -> int:
+    """release PID: gives the reservation of the process PID back; one that is not PID's stays as it
+    is. (No lock: while PID's reservation holds, no other process can write one.)"""
+    if args and args[0].isdigit() and read_first_line(RESERVED).split()[:1] == [args[0]]:
+        RESERVED.unlink(missing_ok=True)
+        log(f"reservation of process {args[0]} given back")
+    return 0
 
 
 # --------------------------------------------------------------------------- start / stop
@@ -1161,6 +1251,10 @@ def main(argv: list[str]) -> int:
         return cleanup()
     if cmd == "busy":
         return busy()
+    if cmd == "reserve":
+        return reserve(args)
+    if cmd == "release":
+        return release(args)
     in_person = "--in-person" in args
     if cmd not in ("start", "stop", "toggle", "pause", "resume"):
         print(__doc__, file=sys.stderr)
@@ -1174,6 +1268,12 @@ def main(argv: list[str]) -> int:
             notify(tr("Meeting start or stop already running"), tr("Press again in a moment if you meant another one."))
             return 0
         with holding(cmd):
+            if cmd in ("start", "toggle") and meeting_state() not in ("recording", "paused") \
+                    and (owner := reservation()) is not None:   # (an update or an uninstall runs)
+                log(f"no meeting started: process {owner} reserved BMeet")
+                notify(tr("Meeting NOT started"), tr("BMeet is being updated or removed. Try again when that is done."),
+                       ok=False)
+                return 1
             if cmd == "start":
                 return start(in_person)
             if cmd == "stop":

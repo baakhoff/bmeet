@@ -3,7 +3,8 @@
 #
 #   bash ~/.local/share/bmeet/src/uninstall.sh [--purge]
 #
-#   --purge   also delete the models (~/.local/share/npu-models) and the download and build cache
+#   --purge   also delete the models (~/.local/share/npu-models), the download and build cache,
+#             and the summary keys and Slack token BMeet saved in the login Keychain
 #
 # Always deleted, as on Linux: the remembered voices (~/.local/share/bmeet/voices), and
 # remembering them is turned off. Never deleted: meeting transcripts (~/Documents/Meetings, the
@@ -26,7 +27,7 @@ for a in "$@"; do
     case "$a" in
         --purge) purge=1 ;;
         --keep-system) ;;
-        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
         *) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -128,9 +129,11 @@ else
     rm -rf "${cache:?}/swift-build"   # [removes]
     echo "  kept the models in $models (--purge deletes them)"
 fi
+forget_keys "$purge"   # (only with --purge: the summary keys and the Slack token) [removes]
 # last: this script lives in $root/src; and after it the runtime folder, with the reservation
 cd "$HOME"
 rm -rf "${root:?}/venv" "${root:?}/bin" "${root:?}/src"   # [removes]
 rmdir "$root" 2>/dev/null || true   # [removes]
 rm -rf "${run_dir:?}"   # [removes]
 say "BMeet is uninstalled and the remembered voices are forgotten. Your transcripts and settings are still there."
+kept_keys "$purge"

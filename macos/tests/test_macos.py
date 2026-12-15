@@ -2075,6 +2075,80 @@ class InstallerGuard(unittest.TestCase):
                 opened = (self.tmp / "opened").read_text().split() if (self.tmp / "opened").exists() else []
                 self.assertEqual(opened, ["-g", "/Apps/BMeet.app"] if reopen and end != "true" else [])
 
+    # ------------------------------------------------------------ the keys, with --purge
+
+    def keychain(self, script: str, missing: str = "") -> tuple[subprocess.CompletedProcess, list[str]]:
+        """`script` after sourcing meeting-busy.sh, with a stand-in `security` first on PATH that
+        writes down each call and has no item for the accounts in `missing` (exit 44, as the real
+        one: "could not be found"). Nothing runs unless `security` is that stand-in."""
+        bin_dir = self.tmp / "keychain-bin"
+        bin_dir.mkdir(exist_ok=True)
+        calls = self.tmp / "security-calls"
+        calls.unlink(missing_ok=True)
+        stand_in = bin_dir / "security"
+        stand_in.write_text(f'#!/bin/bash\necho "$*" >> "{calls}"\n'
+                            f'case " {missing} " in *" ${{@: -1}} "*) exit 44 ;; esac\nexit 0\n')
+        stand_in.chmod(0o755)
+        r = subprocess.run(["bash", "-c", f'set -euo pipefail; . "$1"; PATH="$2:$PATH"; '
+                            f'[ "$(command -v security)" = "$2/security" ] || exit 9; {script}', "sh",
+                            str(MACOS / "meeting-busy.sh"), str(bin_dir)],
+                           cwd=self.tmp, capture_output=True, text=True, timeout=60)
+        return r, calls.read_text().splitlines() if calls.exists() else []
+
+    def test_purge_deletes_the_three_keys(self) -> None:
+        r, calls = self.keychain('forget_keys 1; echo done')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, ["delete-generic-password -s com.bmeet.bmeet.summary -a anthropic",
+                                 "delete-generic-password -s com.bmeet.bmeet.summary -a openai",
+                                 "delete-generic-password -s com.bmeet.bmeet.slack -a bot"])
+        self.assertEqual(r.stdout.splitlines(), [
+            "  removed com.bmeet.bmeet.summary (anthropic) from the login Keychain",
+            "  removed com.bmeet.bmeet.summary (openai) from the login Keychain",
+            "  removed com.bmeet.bmeet.slack (bot) from the login Keychain", "done"])
+        # a key that was never saved is no error, and the others still go
+        for missing in ("openai", "anthropic openai bot"):
+            with self.subTest(missing=missing):
+                r, calls = self.keychain('forget_keys 1; echo done', missing)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual(len(calls), 3)
+                self.assertEqual([line for line in r.stdout.splitlines() if "removed" in line],
+                                 [f"  removed {s} ({a}) from the login Keychain"
+                                  for s, a in (("com.bmeet.bmeet.summary", "anthropic"),
+                                               ("com.bmeet.bmeet.summary", "openai"),
+                                               ("com.bmeet.bmeet.slack", "bot")) if a not in missing.split()])
+                self.assertEqual(r.stdout.splitlines()[-1], "done")
+
+    def test_without_purge_the_keys_are_kept_and_security_is_not_asked(self) -> None:
+        r, calls = self.keychain('forget_keys ""; kept_keys ""')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [])
+        self.assertIn("Kept in your login Keychain", r.stdout)
+        self.assertIn("--purge deletes them", r.stdout)
+        self.assertIn("com.bmeet.bmeet.summary", r.stdout)
+        self.assertIn("com.bmeet.bmeet.slack", r.stdout)
+        r, calls = self.keychain('forget_keys 1; kept_keys 1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(calls), 3)
+        self.assertNotIn("Kept in", r.stdout)
+
+    def test_the_uninstaller_forgets_the_keys_only_with_purge(self) -> None:
+        # (read, not run)
+        text = (MACOS / "uninstall.sh").read_text()
+        lines = text.splitlines()
+        self.assertIn('        --purge) purge=1 ;;', lines)
+        [forget] = [n for n, line in enumerate(lines) if line.startswith('forget_keys "$purge"')]
+        self.assertTrue(lines[forget].endswith("[removes]"))
+        self.assertGreater(forget, [n for n, line in enumerate(lines) if line.endswith("# [reserve]")][0])
+        self.assertEqual(lines[-1], 'kept_keys "$purge"')
+        self.assertNotIn("/usr/bin/security", text)
+        self.assertNotRegex(text, r"(^|\s)security\s")
+        # --help prints the whole header, which names the keys
+        helps = re.search(r"sed -n '2,(\d+)p' \"\$0\"", text)
+        assert helps is not None
+        last = int(helps[1])
+        self.assertEqual(lines[last], "set -euo pipefail")
+        self.assertIn("Keychain", "\n".join(lines[1:last]))
+
 
 class RuntimeFolder(unittest.TestCase):
     def test_the_temp_folder_whatever_the_shell_says(self) -> None:

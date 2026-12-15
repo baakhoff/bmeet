@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # Sourced by macos/install.sh and macos/uninstall.sh: may BMeet be taken down now (BMeet.app
 # quit, the Whisper server replaced, the RAM disk detached) without losing a meeting? And, once it
-# may, keeping any meeting from starting until they are done (the reservation).
+# may, keeping any meeting from starting until they are done (the reservation). Last, what the
+# uninstaller does with the keys BMeet saved in the login Keychain (forget_keys, kept_keys).
 
 # meeting_busy PYTHON RUNNER RUN_DIR: status 0 when taking BMeet down now would lose a meeting
 # (one being recorded, saved, finished after a stop that was cut short, or told apart by
@@ -124,4 +125,31 @@ reserve_when_idle() {
         fi
         sleep 1   # (refused while a start or stop held meeting.lock: it has let go by now, or is busy)
     done
+}
+
+# forget_keys PURGE: with PURGE not empty (uninstall.sh --purge), deletes BMeet's secrets from the
+# login Keychain: the summary keys (service com.bmeet.bmeet.summary, accounts anthropic and openai)
+# and the Slack token (com.bmeet.bmeet.slack, bot), and says which it removed. One that is not
+# there is no error. Without PURGE it asks `security` nothing.
+forget_keys() {
+    local service account
+    [ -n "$1" ] || return 0
+    while read -r service account; do
+        if security delete-generic-password -s "$service" -a "$account" >/dev/null 2>&1; then
+            echo "  removed $service ($account) from the login Keychain"
+        fi
+    done <<'ITEMS'
+com.bmeet.bmeet.summary anthropic
+com.bmeet.bmeet.summary openai
+com.bmeet.bmeet.slack bot
+ITEMS
+}
+
+# kept_keys PURGE: without PURGE, says that the keys stay in the login Keychain and how they go
+# (the uninstaller's last lines). It does not look whether there are any: no `security`.
+kept_keys() {
+    [ -z "$1" ] || return 0
+    echo "  Kept in your login Keychain: the summary keys and the Slack token, if you saved any"
+    echo "  (com.bmeet.bmeet.summary, com.bmeet.bmeet.slack). An uninstall with --purge deletes them;"
+    echo "  with BMeet gone, delete them in Keychain Access (search for com.bmeet.bmeet)."
 }

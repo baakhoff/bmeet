@@ -2344,15 +2344,34 @@ def write_atomic(path: Path, text: str, private: bool = False) -> None:
         raise
 
 
+def notification_texts():
+    """Use the window's table beside the installed or checked-out script, only for notifications."""
+    app = str(Path(__file__).resolve().parents[1] / "bmeet/app")
+    if app not in sys.path:
+        sys.path.insert(0, app)
+    try:
+        from bmeettext import ntr, tr
+    except (ImportError, OSError, SyntaxError):
+        # The transcriber also runs on its own, without the BMeet window's files.
+        def tr(text, **values):
+            return text.format(**values)
+
+        def ntr(n, one, many, **values):
+            return (one if n == 1 else many).format(n=n, **values)
+
+    return tr, ntr
+
+
 def notify(ok: bool, body: list[str], summary: str = "") -> None:
     """Desktop notification (used by the Dolphin service menu and meetings)."""
+    if not summary:
+        tr, _ = notification_texts()
+        summary = tr("Transcription finished") if ok else tr("Transcription failed")
     if MAC:   # (BMeet.app posts it)
-        bmeetmac.notify(summary or ("Transcription finished" if ok else "Transcription failed"),
-                        "\n".join(body[:10]), ok)
+        bmeetmac.notify(summary, "\n".join(body[:10]), ok)
         return
     if not shutil.which("notify-send"):
         return
-    summary = summary or ("Transcription finished" if ok else "Transcription failed")
     cmd = ["notify-send", f"--app-name={PROG}", "--icon=view-media-lyrics",
            f"--urgency={'normal' if ok else 'critical'}", summary,
            html.escape("\n".join(body[:10]), quote=False)]  # body allows simple markup
@@ -2921,8 +2940,9 @@ def transcribe_meeting(args: argparse.Namespace, engines: Engines, gen_kwargs: d
     except Exception as exc:
         log(f"ERROR: {exc}")
         if args.notify:
-            notify(False, [str(exc), f"The transcript without speakers stays in {out}"],
-                   "Meeting speakers failed")
+            tr, _ = notification_texts()
+            notify(False, [str(exc), tr("The transcript without speakers stays in {path}", path=out)],
+                   tr("Meeting speakers failed"))
         return 1
     print(dest, flush=True)
     log(f"done: {hms(duration)} in {hms(wall)} (CPU {cpu_seconds() - c0:.0f} s), {people} other voice(s)"
@@ -2930,8 +2950,10 @@ def transcribe_meeting(args: argparse.Namespace, engines: Engines, gen_kwargs: d
         f"{len(segments)} segment(s)" + (f", {echoes} echo word(s) left out" if echoes else ""))
     if args.notify:
         who = ", ".join(label for label in dict.fromkeys(labels.values()) if label != "You")
-        notify(True, [f"{people} other voice(s): {who}" if people else "no other voices", str(dest)],
-               "Meeting speakers identified")
+        tr, ntr = notification_texts()
+        body = ntr(people, "{n} other voice(s): {who}", "{n} other voice(s): {who}", who=who) \
+            if people else tr("no other voices")
+        notify(True, [body, str(dest)], tr("Meeting speakers identified"))
     return 0
 
 
@@ -4158,6 +4180,8 @@ def main(argv: list[str]) -> int:
     turn = wait_for_turn() if args.queue else None   # noqa: F841  (held until this process ends)
 
     report: list[str] = []
+    if args.notify:
+        tr, _ = notification_texts()
     failed = 0
     for i, src in enumerate(args.files, 1):
         src = src.expanduser()
@@ -4221,7 +4245,8 @@ def main(argv: list[str]) -> int:
         except Exception as exc:
             failed += 1
             log(f"ERROR: {src.name}: {exc}")
-            report.append(f"FAILED {src.name}: {exc}")
+            if args.notify:
+                report.append(tr("FAILED {file}: {reason}", file=src.name, reason=str(exc)))
             record_history(src, written, history_model(engine, args, model_dir),
                            t.language if t else forced_language,
                            engine.device if engine else args.device, t.duration if t else None, ok=False)
@@ -4232,8 +4257,10 @@ def main(argv: list[str]) -> int:
             f"({speed:.1f}x realtime), {len(t.segments)} segment(s), language {lang}"
             + (f", {speakers} speaker(s)" if speakers is not None else "")
             + (f", dropped {t.dropped} segment(s) over silence" if t.dropped else ""))
-        report.append(f"{src.name} → {out_dir / stem}.{{{','.join(args.formats)}}} "
-                      f"({hms(t.duration)} in {t.wall:.0f} s, {engine.device})")
+        if args.notify:
+            report.append(tr("{file} → {outputs} ({duration} in {seconds:.0f} s, {device})",
+                             file=src.name, outputs=f"{out_dir / stem}.{{{','.join(args.formats)}}}",
+                             duration=hms(t.duration), seconds=t.wall, device=engine.device))
 
     if args.notify:
         notify(failed == 0, report)

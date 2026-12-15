@@ -825,4 +825,14 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "The new title could not be saved: {why}": "Не удалось сохранить новое название: {why}",
     "{file} changed while you were renaming. Nothing was changed.":
         "{file} изменился, пока вы переименовывали. Ничего не изменено.",
+    # -- npu-transcribe notifications
+    "FAILED {file}: {reason}": "Ошибка: {file}: {reason}",
+    "{file} → {outputs} ({duration} in {seconds:.0f} s, {device})":
+        "{file} → {outputs} ({duration} за {seconds:.0f} с, {device})",
+    "Meeting speakers failed": "Не удалось различить собеседников встречи",
+    "The transcript without speakers stays in {path}": "Расшифровка без собеседников осталась в {path}",
+    "Meeting speakers identified": "Собеседники встречи определены",
+    "no other voices": "Других собеседников нет",
+    "{n} other voice(s): {who}": ("{n} другой собеседник: {who}", "{n} других собеседника: {who}",
+                                 "{n} других собеседников: {who}"),
 }

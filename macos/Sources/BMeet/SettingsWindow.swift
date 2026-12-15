@@ -1325,7 +1325,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         let hasFolder = !folder.isEmpty
         let shown = hasFolder ? (folder as NSString).abbreviatingWithTildeInPath : L("No folder is chosen: notes are off.")
         notesFolderText.stringValue = shown
-        notesFolderText.toolTip = hasFolder ? shown : nil
+        notesFolderText.toolTip = hasFolder ? folder : nil   // (the value as written, not shortened with ~)
         notesFolderText.textColor = hasFolder ? .labelColor : .secondaryLabelColor
         notesClear.isEnabled = hasFolder
         for (box, name) in [(notesAutoBox, "notes-auto"), (notesTranscriptBox, "notes-transcript"), (notesTasksBox, "notes-tasks")] {

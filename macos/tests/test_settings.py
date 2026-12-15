@@ -896,6 +896,16 @@ class Sharing(Base):
         self.assertEqual(self.f.get("notes-folder"), str(long))
         self.assertEqual(short["sharing"]["folder_tooltip"], str(self.folder))
         self.assertEqual(self.sharing("notes-clear")["folder_tooltip"], "")   # (no folder, no tooltip)
+        # (under HOME the page shortens the path with ~; the tooltip is the value as written)
+        home = self.f.root / "home"
+        vault = home / "Library" / "Mobile Documents" / "iCloud~md~obsidian" / "Documents" / "Встречи и созвоны"
+        vault.mkdir(parents=True)
+        self.f.env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))   # (the second is the one AppKit reads)
+        out = self.f.act("page:sharing", f"notes-folder:{vault}")
+        self.assertEqual(self.f.get("notes-folder"), str(vault))
+        self.assertEqual(out["sharing"]["folder_tooltip"], str(vault))
+        self.assertEqual(out["sharing"]["folder"], "~/" + str(vault.relative_to(home)))
+        self.assertEqual(out["page_height"], short["page_height"])
 
     def test_a_notes_folder_with_windows_line_ends_is_read_as_bmeet_notes_reads_it(self) -> None:
         (self.f.config / "notes-folder").write_bytes(f"{self.folder}\r\n".encode())

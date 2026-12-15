@@ -299,7 +299,8 @@ enum Checks {
                 let tall = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: label.frame.width, height: 10_000)).height
                     > label.frame.height + 0.5
                 // (a path cut in the middle on purpose, the whole of it in its tooltip, is not cut off)
-                let whole = label.lineBreakMode == .byTruncatingMiddle && label.toolTip == label.stringValue
+                let whole = label.lineBreakMode == .byTruncatingMiddle
+                    && label.toolTip.map { ($0 as NSString).abbreviatingWithTildeInPath == label.stringValue } == true
                 if !whole, cell.wraps ? tall : wide { found.append(label.stringValue) }
             }
         } else if let popup = view as? NSPopUpButton {

@@ -1965,6 +1965,67 @@ class InstallerGuard(unittest.TestCase):
                         "after 5 minutes; the app and Chrome helper may already be removed"):
             self.assertIn(message, text)
 
+    def uninstall_guard(self, reserve: str, installed: bool = True,
+                        on_reserve: str = "") -> tuple[subprocess.CompletedProcess, list[str]]:
+        """The uninstaller's first checks and its reservation, read from uninstall.sh (from the
+        venv's Python to the EXIT trap: nothing in it removes anything) and run here as from a
+        checkout (`src`) over an installed BMeet (`root`), each with a bmeet-meeting of its own.
+        The installed venv's Python is a stand-in that writes down which runner it is asked what:
+        `busy` is answered 1 (idle); `reserve` 0 for the checkout's runner, and `reserve` for the
+        installed one, after `on_reserve`. The file `removed` stands for the first step that removes
+        something. Returns the run and what was asked, as "RUNNER COMMAND" lines."""
+        text = (MACOS / "uninstall.sh").read_text()
+        begin = text.index('py="$root/venv/bin/python"')
+        end = text.index("' EXIT\n", text.index("trap 'meeting_release")) + len("' EXIT")
+        guard = text[begin:end]
+        self.assertNotIn("[removes]", guard)
+        self.assertNotRegex(guard, r"(^|\s)(rm|rmdir|pkill|diskutil|hdiutil)\s")
+        checkout, root = self.tmp / "checkout", self.tmp / "data/bmeet"
+        (checkout / "macos").mkdir(parents=True, exist_ok=True)
+        (checkout / "macos/bmeet-meeting").touch()
+        asked = self.tmp / "asked"
+        asked.unlink(missing_ok=True)
+        if installed:
+            (root / "src/macos").mkdir(parents=True, exist_ok=True)
+            (root / "src/macos/bmeet-meeting").touch()
+            (root / "venv/bin").mkdir(parents=True, exist_ok=True)
+            py = root / "venv/bin/python"
+            py.write_text(f'#!/bin/bash\nprintf "%s %s\\n" "$2" "$3" >> "{asked}"\n'
+                          f'case "$3" in\n'
+                          f'    busy) exit 1 ;;\n'
+                          f'    reserve) case "$2" in "{checkout}"/*) exit 0 ;; esac; {on_reserve or ":"}; exit {reserve} ;;\n'
+                          f'esac\nexit 0\n')
+            py.chmod(0o755)
+        removed = self.tmp / "removed"
+        removed.unlink(missing_ok=True)
+        r = subprocess.run(["bash", "-c", f'set -euo pipefail; . "$1"; src="$2" root="$3" run_dir="$4"\n{guard}\ntouch "$5"',
+                            "sh", str(MACOS / "meeting-busy.sh"), str(checkout), str(root), str(self.run_dir),
+                            str(removed)],
+                           cwd=self.tmp, capture_output=True, text=True, timeout=60)
+        return r, asked.read_text().splitlines() if asked.exists() else []
+
+    def test_the_uninstaller_asks_the_installed_runner(self) -> None:
+        # (run from a checkout over an installed BMeet: the runner BMeet.app and bmeet-ctl start
+        # decides, not the checkout's, which would grant the reservation; 2 is the answer of one
+        # older than the reservation, as 0.12.0: the uninstaller goes on with its checks alone)
+        installed = self.tmp / "data/bmeet/src/macos/bmeet-meeting"
+        for answer in ("2", "0"):
+            with self.subTest(reserve=answer):
+                r, asked = self.uninstall_guard(answer)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue((self.tmp / "removed").exists())
+                self.assertEqual(asked, [f"{installed} busy", f"{installed} reserve", f"{installed} release"])
+        # nothing installed: nothing to reserve and no runner asked; the runtime folder decides
+        shutil.rmtree(self.tmp / "data")
+        r, asked = self.uninstall_guard("0", installed=False)
+        self.assertEqual((r.returncode, asked), (0, []), r.stderr)
+        self.assertTrue((self.tmp / "removed").exists())
+        (self.run_dir / "meeting_state").write_text("recording\n")
+        r, asked = self.uninstall_guard("0", installed=False)
+        self.assertEqual((r.returncode, asked), (1, []), r.stderr)
+        self.assertIn("A meeting is being recorded - stop it first", r.stderr)
+        self.assertFalse((self.tmp / "removed").exists())
+
     def reserving(self, script: str) -> subprocess.CompletedProcess:
         """`script` with a stand-in runner that answers `reserve` with the next of the statuses in
         the file reserve-answers (the last one for ever) and `busy` likewise from busy-answers; each

@@ -36,7 +36,11 @@ run_dir="$(getconf DARWIN_USER_TEMP_DIR)bmeet"
 # shellcheck source=/dev/null
 . "$src/macos/meeting-busy.sh"
 py="$root/venv/bin/python"
-runner="$src/macos/bmeet-meeting"
+# The installed bmeet-meeting, the one BMeet.app and bmeet-ctl start, also when this script runs
+# from another copy (a checkout): every question below goes to it, as only a reservation it takes
+# keeps a meeting from starting. Nothing installed: nothing to reserve or ask, and the checks look
+# at what a runner leaves in the runtime folder.
+runner="$root/src/macos/bmeet-meeting"
 # The state catches a meeting being recorded; the busy probe below also catches saves and
 # speaker passes. Even when idle, do not detach a RAM disk that still holds a recording.
 meeting_safe() {
@@ -67,8 +71,8 @@ recordings_safe
 # Reserved before anything is removed: from here on no meeting starts (BMeet.app, a hotkey,
 # bmeet-ctl), as the runner refuses one while this process holds the reservation. It is kept to
 # the end: it lives in the runtime folder, which goes last, after the program files - then nothing
-# is left that could start one. (A runner that does not answer reserves nothing: then only the
-# checks before and after this stand, as in 0.12.0.)
+# is left that could start one. (An installed runner that does not answer, or one older than the
+# reservation, reserves nothing: then only the checks before and after this stand, as in 0.12.0.)
 reserved=0
 meeting_reserve "$py" "$runner" || reserved=$?   # [reserve]
 case "$reserved" in

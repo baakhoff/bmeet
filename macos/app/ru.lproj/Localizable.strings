@@ -148,6 +148,8 @@
 "Russian is transcribed with GigaAM v3 (Sber), which makes about 20 % fewer errors than Whisper on Russian speech. Whisper takes the other languages." = "Русский расшифровывает модель GigaAM v3 (Сбер): на русской речи у нее примерно на 20 % меньше ошибок, чем у Whisper. Остальные языки расшифровывает Whisper.";
 "Russian is transcribed with Whisper here: GigaAM v3 is not installed (the installer's --no-gigaam)." = "Здесь русский расшифровывает Whisper: GigaAM v3 не установлена (--no-gigaam у установщика).";
 "At least one language stays on." = "Хотя бы один язык остается включенным.";
+"Meeting language:" = "Язык встречи:";
+"Automatic listens to several parts of the recording and picks one language for the whole meeting. Choose a language when BMeet picks the wrong one." = "«Автоматически»: BMeet слушает несколько частей записи и выбирает один язык для всей встречи. Выберите язык, если BMeet ошибается.";
 
 /* Settings → Shortcuts */
 "Click a shortcut and press the new keys. ⌫ turns it off, Esc leaves it as it was. The shortcuts work in every app while BMeet runs." = "Нажмите на сочетание, а затем новые клавиши. ⌫ выключает его, Esc оставляет как было. Сочетания работают в любой программе, пока BMeet запущен.";
@@ -238,3 +240,46 @@
 "BMeet could not run its summary tool: run the installer again" = "BMeet не смог запустить свою программу резюме: запустите установщик еще раз";
 "The key could not be saved" = "Ключ не удалось сохранить";
 "The key could not be removed" = "Ключ не удалось удалить";
+
+/* Settings → Summaries: the format and your name */
+"Format:" = "Формат:";
+"Your name:" = "Ваше имя:";
+"Brief" = "Краткий";
+"Detailed" = "Подробный";
+"Custom" = "Свой";
+"Edit Format…" = "Изменить формат…";
+"An overview, decisions, action items and open questions." = "Обзор, решения, задачи и открытые вопросы.";
+"By topic, with time ranges, a task list and a short version for a chat." = "По темам, с отрезками времени, списком задач и короткой версией для чата.";
+"Your own format, in summary-format.md. Edit Format… makes it from Detailed when it is missing." = "Ваш собственный формат в файле summary-format.md. Если файла нет, «Изменить формат…» создаст его из подробного.";
+"A summary then calls you by it instead of “You”." = "Тогда резюме называет вас так, а не «You».";
+"%@ could not be written" = "Не удалось записать %@";
+
+/* Settings → Sharing */
+"Sharing" = "Выгрузка";
+"Notes folder:" = "Папка заметок:";
+"Bot token:" = "Токен бота:";
+"Your member ID:" = "Ваш ID участника:";
+"Mentions:" = "Упоминания:";
+"Choose…" = "Выбрать…";
+"Clear" = "Очистить";
+"No folder is chosen: notes are off." = "Папка не выбрана: заметки выключены.";
+"An Obsidian vault or any folder of Markdown notes: BMeet saves each meeting's follow-up there." = "Хранилище Obsidian или любая папка с заметками Markdown: BMeet сохраняет туда резюме каждой встречи.";
+"Choose the folder where BMeet saves meeting notes" = "Выберите папку, куда BMeet сохраняет заметки о встречах";
+"Save each follow-up there by itself" = "Сохранять туда каждое резюме автоматически";
+"Include the transcript" = "Добавлять расшифровку";
+"Keep a tasks note" = "Вести заметку с задачами";
+"The tasks of each follow-up are collected in Meeting tasks.md." = "Задачи из каждого резюме собираются в Meeting tasks.md.";
+"Send follow-ups to Slack" = "Отправлять резюме в Slack";
+"Off: BMeet sends nothing to Slack." = "Выключено: BMeet ничего не отправляет в Slack.";
+"Paste the bot token" = "Вставьте токен бота";
+"Token saved" = "Токен сохранен";
+"Press Return to save it. It is kept in your Keychain and never shown again." = "Нажмите Return, чтобы сохранить. Он хранится в Связке ключей и больше не показывается.";
+"Send each follow-up to me by itself" = "Отправлять мне каждое резюме автоматически";
+"It goes to your own direct message only, never to a channel or anyone else." = "Оно уходит только в ваши личные сообщения, никогда в канал или кому-то еще.";
+"Edit People…" = "Изменить список людей…";
+"Only the people listed there are mentioned, where their names stand in a follow-up." = "Упоминаются только люди из этого списка, там, где их имена есть в резюме.";
+"How to set up Slack" = "Как настроить Slack";
+"BMeet could not run its notes tool: run the installer again" = "BMeet не смог запустить свою программу для заметок: запустите установщик еще раз";
+"BMeet could not run its Slack tool: run the installer again" = "BMeet не смог запустить свою программу для Slack: запустите установщик еще раз";
+"The token could not be saved" = "Не удалось сохранить токен";
+"The token could not be removed" = "Не удалось удалить токен";

@@ -637,6 +637,8 @@ RU: dict[str, str | tuple[str, str, str]] = {
         "Различение собеседников завершилось, но не записало расшифровку.",
     "The meeting recording is kept in {folder}, in memory only: a restart of the Mac deletes it.":
         "Запись встречи сохранена в {folder}, только в памяти: после перезапуска Mac ее не будет.",
+    "BMeet is being updated or removed. Try again when that is done.":
+        "BMeet сейчас обновляется или удаляется. Попробуйте снова, когда это закончится.",
     # -- Slack (bmeet-slack: its reasons, details and notification)
     "Settings → Sharing": "Настройки → Выгрузка",
     "the settings files (docs/slack.md)": "файлы настроек (docs/slack.md)",

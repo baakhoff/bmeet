@@ -6,11 +6,12 @@
 // builds and draws it without ever showing it (Checks.swift).
 
 import AppKit
+import UniformTypeIdentifiers
 
 final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate,
                             NSSearchFieldDelegate {
     enum Page: String, CaseIterable {
-        case general, features, languages, shortcuts, summaries, about
+        case general, features, languages, shortcuts, summaries, sharing, about
 
         var title: String {
             switch self {
@@ -19,6 +20,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
             case .languages: return L("Languages")
             case .shortcuts: return L("Shortcuts")
             case .summaries: return L("Summaries")
+            case .sharing: return L("Sharing")
             case .about: return L("About")
             }
         }
@@ -30,6 +32,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
             case .languages: return "globe"
             case .shortcuts: return "keyboard"
             case .summaries: return "text.alignleft"
+            case .sharing: return "square.and.arrow.up"
             case .about: return "info.circle"
             }
         }
@@ -71,6 +74,8 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     private(set) var rows: [String] = []
     private var languageNote = NSTextField()
     private var automaticNote = NSTextField()
+    private(set) var meetingPopup = NSPopUpButton()
+    private var languagesStack: (stack: NSStackView, dictationNote: NSView)?
     // Shortcuts
     private(set) var recorders: [String: ShortcutRecorder] = [:]
     private var notes: [String: NSTextField] = [:]
@@ -92,6 +97,12 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     private(set) var summaryAutoBox = NSButton()
     private(set) var summaryTest = NSButton()
     private(set) var summaryTestResult = NSTextField()
+    private(set) var summaryFormatPopup = NSPopUpButton()
+    private(set) var summaryEditFormat = NSButton()
+    private(set) var summaryFormatNote = NSTextField()
+    private(set) var summaryNameField = NSTextField()
+    /// The files Edit Format… and Edit People… would have opened in a check, and whether each was made.
+    static var edited: [[String: Any]] = []
     private var summaryRows: [NSGridRow] = []
     /// What the tool last said about the route on show, and the check's own stand-in for it.
     private(set) var summaryState = SummaryState()
@@ -100,6 +111,35 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     /// A check: the Terminal windows Sign In… would have opened, and the pages Get … would have shown.
     static var signIns: [String] = []
     static var opened: [String] = []
+    // Sharing
+    private(set) var notesFolderText = NSTextField()
+    private(set) var notesStatus = NSTextField()
+    private(set) var notesChoose = NSButton()
+    private(set) var notesClear = NSButton()
+    private(set) var notesAutoBox = NSButton()
+    private(set) var notesTranscriptBox = NSButton()
+    private(set) var notesTasksBox = NSButton()
+    private(set) var slackBox = NSButton()
+    private(set) var slackStatus = NSTextField()
+    private(set) var slackTokenField = NSSecureTextField()
+    private(set) var slackSave = NSButton()
+    private(set) var slackRemove = NSButton()
+    private(set) var slackMeField = NSTextField()
+    private(set) var slackAutoBox = NSButton()
+    private(set) var slackPeople = NSButton()
+    private(set) var slackTest = NSButton()
+    private(set) var slackTestResult = NSTextField()
+    private(set) var slackGuide = NSButton()
+    /// What the tools last said, and a check's own stand-ins for them (and for the folder chooser).
+    private(set) var notesState = NotesState()
+    private(set) var slackState = SlackState()
+    var notesStateForCheck: NotesState?
+    var slackStateForCheck: SlackState?
+    var slackTestForCheck: String?
+    var folderForCheck: String?
+    private var notesAsked = 0
+    private var slackAsked = 0
+    static let slackGuideURL = "https://github.com/baakhoff/bmeet/blob/main/docs/slack.md"
     // About
     private var updateText = NSTextField()
     private var updateButton = NSButton()
@@ -189,6 +229,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         case .languages: fillLanguages()
         case .shortcuts: fillShortcuts()
         case .summaries: fillSummaries()
+        case .sharing: fillSharing()
         case .about: fillAboutPage()
         }
     }
@@ -230,7 +271,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
 
     private func build() {
         pages = [.general: buildGeneral(), .features: buildFeatures(), .languages: buildLanguages(),
-                 .shortcuts: buildShortcuts(), .summaries: buildSummaries(), .about: buildAbout()]
+                 .shortcuts: buildShortcuts(), .summaries: buildSummaries(), .sharing: buildSharing(), .about: buildAbout()]
     }
 
     private func stack(_ views: [NSView], spacing: CGFloat = 8) -> NSStackView {
@@ -558,6 +599,19 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         row.spacing = 8
         let rowNote = caption(L("The language you dictate in now. The language shortcut goes to the next language that is on."), width: SettingsWindow.width)
         automaticNote = caption(L("Automatic: BMeet listens to the first seconds of each dictation and picks one of the languages that are on."), width: SettingsWindow.width)
+        let meetingLabel = NSTextField(labelWithString: L("Meeting language:"))
+        meetingPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        meetingPopup.target = self
+        meetingPopup.action = #selector(meetingLanguageChanged)
+        let meetingRow = NSStackView(views: [meetingLabel, meetingPopup])
+        meetingRow.spacing = 8
+        // (the two pop-ups start at the same place)
+        let labelWidth = ceil(max(label.intrinsicContentSize.width, meetingLabel.intrinsicContentSize.width))
+        for l in [label, meetingLabel] {
+            l.alignment = .right
+            l.widthAnchor.constraint(equalToConstant: labelWidth).isActive = true
+        }
+        let meetingNote = caption(L("Automatic listens to several parts of the recording and picks one language for the whole meeting. Choose a language when BMeet picks the wrong one."), width: SettingsWindow.width)
         search = NSSearchField()
         search.placeholderString = L("Search languages")
         search.delegate = self
@@ -589,11 +643,14 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
             : L("Russian is transcribed with Whisper here: GigaAM v3 is not installed (the installer's --no-gigaam)."),
             width: SettingsWindow.width)
         let onNote = caption(L("At least one language stays on."), width: SettingsWindow.width)
-        let s = stack([row, rowNote, automaticNote, search, scroll, languageNote, onNote])
+        let s = stack([row, rowNote, automaticNote, meetingRow, meetingNote, search, scroll, languageNote, onNote])
         s.setCustomSpacing(2, after: row)
         s.setCustomSpacing(4, after: rowNote)
         s.setCustomSpacing(12, after: automaticNote)
+        s.setCustomSpacing(2, after: meetingRow)
+        s.setCustomSpacing(12, after: meetingNote)
         s.setCustomSpacing(4, after: languageNote)
+        languagesStack = (s, rowNote)
         return s
     }
 
@@ -609,7 +666,24 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         if let item = dictationPopup.itemArray.first(where: { $0.representedObject as? String == Settings.language }) {
             dictationPopup.select(item)
         }
+        if let (s, note) = languagesStack { s.setCustomSpacing(automaticNote.isHidden ? 12 : 4, after: note) }
+        fillMeetingLanguage(on)
         sortRows()
+    }
+
+    /// Automatic, then the languages that are on. A language the file names that is not on (written
+    /// by hand, or turned off since) is one more item, chosen: the engine takes any language Whisper
+    /// knows. A word that is no language shows Automatic. Nothing is written until a choice is made.
+    private func fillMeetingLanguage(_ on: [String]) {
+        let chosen = Settings.meetingLanguage
+        var codes = [Settings.automatic] + on
+        if whisperLanguages.contains(chosen) && !on.contains(chosen) { codes.append(chosen) }
+        meetingPopup.removeAllItems()
+        for code in codes {
+            meetingPopup.addItem(withTitle: Interface.languageName(code))
+            meetingPopup.lastItem?.representedObject = code
+        }
+        meetingPopup.selectItem(at: codes.firstIndex(of: chosen) ?? 0)
     }
 
     /// The languages that are on first, in their order (⌃⌥⇧H's), then the others by name; only
@@ -671,6 +745,13 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         Settings.set("language", code)
         app.settingsChanged()
         table.reloadData()
+    }
+
+    /// The next meeting pass reads it: nothing restarts.
+    @objc private func meetingLanguageChanged() {
+        guard let code = meetingPopup.selectedItem?.representedObject as? String else { return }
+        Settings.set("meeting-language", code)
+        app.settingsChanged()
     }
 
     // MARK: Shortcuts
@@ -826,7 +907,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     }
 
     private func buildSummaries() -> NSView {
-        let labels = [L("Connect with:"), L("Status:"), L("API key:"), L("Model:")]
+        let labels = [L("Connect with:"), L("Status:"), L("API key:"), L("Model:"), L("Format:"), L("Your name:")]
         let first = ceil(labels.map { rowLabel($0).intrinsicContentSize.width }.max() ?? 0)
         let second = SettingsWindow.width - first - 10
 
@@ -872,6 +953,25 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         summaryModelField.widthAnchor.constraint(equalToConstant: 260).isActive = true
         let modelNote = caption(L("Optional: leave it empty for the default. Choosing another way to connect clears it."), width: second)
 
+        summaryFormatPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        for (format, title) in zip(Settings.summaryFormats, [L("Brief"), L("Detailed"), L("Custom")]) {
+            summaryFormatPopup.addItem(withTitle: title)
+            summaryFormatPopup.lastItem?.representedObject = format
+        }
+        summaryFormatPopup.target = self
+        summaryFormatPopup.action = #selector(summaryFormatChanged)
+        summaryEditFormat = button(L("Edit Format…"), #selector(summaryEditFormatClicked))
+        let formatRow = NSStackView(views: [summaryFormatPopup, summaryEditFormat])
+        formatRow.spacing = 8
+        summaryFormatNote = caption("", width: second)
+
+        summaryNameField = NSTextField()
+        summaryNameField.target = self
+        summaryNameField.action = #selector(summaryNameChanged)
+        summaryNameField.translatesAutoresizingMaskIntoConstraints = false
+        summaryNameField.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        let nameNote = caption(L("A summary then calls you by it instead of “You”."), width: second)
+
         summaryAutoBox = checkbox(L("Summarise each meeting by itself"), #selector(summaryAutoChanged))
         let autoNote = indent(caption(L("When a meeting's transcript is final, BMeet puts its summary above it. The BMeet window and bmeet-ctl summarize make one whenever you ask."), width: second - 20))
 
@@ -887,6 +987,8 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
             (labels[1], statusBox),
             (labels[2], keyRow), (nil, keyNote),
             (labels[3], summaryModelField), (nil, modelNote),
+            (labels[4], formatRow), (nil, summaryFormatNote),
+            (labels[5], summaryNameField), (nil, nameNote),
             (nil, nil),
             (nil, summaryAutoBox), (nil, autoNote),
             (nil, summaryTest), (nil, summaryTestResult),
@@ -905,15 +1007,21 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         summaryRouteNote.stringValue = summaryRouteText(route)
         summaryModelField.stringValue = Settings.summaryModel
         summaryAutoBox.state = Settings.summaryAuto ? .on : .off
+        let format = Settings.summaryFormat
+        if let item = summaryFormatPopup.itemArray.first(where: { $0.representedObject as? String == format }) { summaryFormatPopup.select(item) }
+        summaryEditFormat.isHidden = format != "custom"
+        summaryFormatNote.stringValue = summaryFormatText(format)
+        summaryNameField.stringValue = Settings.name
         let api = route == "anthropic" || route == "openai"
         let cli = route == "claude" || route == "codex"
         let on = route != "off"
-        // rows: 0 route, 1 its note, 2 status, 3 key, 4 key note, 5 model, 6 model note, 7 rule, 8 auto, 9 its note, 10 test, 11 its result
+        // rows: 0 route, 1 its note, 2 status, 3 key, 4 key note, 5 model, 6 model note, 7 format, 8 its note,
+        // 9 name, 10 its note, 11 rule, 12 auto, 13 its note, 14 test, 15 its result
         for (i, row) in summaryRows.enumerated() {
             switch i {
             case 2: row.isHidden = !on
             case 3, 4: row.isHidden = !api
-            case 5, 6, 7, 8, 9, 10, 11: row.isHidden = !on
+            case 5...15: row.isHidden = !on
             default: break
             }
         }
@@ -995,6 +1103,67 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         app.settingsChanged()
     }
 
+    private func summaryFormatText(_ format: String) -> String {
+        switch format {
+        case "detailed": return L("By topic, with time ranges, a task list and a short version for a chat.")
+        case "custom": return L("Your own format, in summary-format.md. Edit Format… makes it from Detailed when it is missing.")
+        default: return L("An overview, decisions, action items and open questions.")
+        }
+    }
+
+    @objc private func summaryFormatChanged() {
+        guard let format = summaryFormatPopup.selectedItem?.representedObject as? String else { return }
+        Settings.set("summary-format", format)
+        app.settingsChanged()
+        summaryEditFormat.isHidden = format != "custom"
+        summaryFormatNote.stringValue = summaryFormatText(format)
+    }
+
+    @objc private func summaryNameChanged() {
+        Settings.set("name", summaryNameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        app.settingsChanged()
+    }
+
+    /// Edit Format…: the user's own format. A missing summary-format.md is made first from the
+    /// Detailed format's text, as bmeet-summarize prints it; one that is there, empty or not, is never
+    /// written. Then it opens in the Mac's text editor.
+    @objc private func summaryEditFormatClicked() {
+        let url = Settings.file("summary-format.md")
+        if exists(url) { return openInEditor(url, created: false) }
+        summaryEditFormat.isEnabled = false
+        SummaryTool.run(["--format-text", "detailed"]) { [weak self] code, out, _ in
+            guard let self else { return }
+            self.summaryEditFormat.isEnabled = true
+            guard code == 0, !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                self.summaryFormatNote.stringValue = "✗ " + L("BMeet could not run its summary tool: run the installer again")
+                return
+            }
+            let created = Paths.create(out, at: url)
+            guard created || self.exists(url) else {
+                self.summaryFormatNote.stringValue = "✗ " + L("%@ could not be written", url.lastPathComponent)
+                return
+            }
+            self.openInEditor(url, created: created)
+        }
+    }
+
+    /// Anything at `url`, a dangling link too.
+    private func exists(_ url: URL) -> Bool { (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil }
+
+    /// Opens a file of the user's in the Mac's text editor (in a check: only notes it).
+    private func openInEditor(_ url: URL, created: Bool) {
+        if SettingsWindow.offScreen {
+            SettingsWindow.edited.append(["file": url.lastPathComponent, "created": created])
+            return
+        }
+        let workspace = NSWorkspace.shared
+        guard let editor = workspace.urlForApplication(toOpen: .plainText) ?? workspace.urlForApplication(toOpen: url) else {
+            workspace.open(url)
+            return
+        }
+        workspace.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+    }
+
     @objc private func summaryCheckAgain() {
         summaryTestResult.stringValue = ""
         refreshSummary()
@@ -1061,6 +1230,276 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     }
 
     private func shellQuoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+    // MARK: Sharing
+
+    /// What Edit People… starts slack-people with: two examples, both comments, so nobody is mentioned yet.
+    static let peopleExample = "# Anna = U0123ANNA01\n# Anna Smith = U0123ANNA01\n"
+
+    private func buildSharing() -> NSView {
+        let labels = [L("Notes folder:"), L("Status:"), L("Bot token:"), L("Your member ID:"), L("Mentions:")]
+        let first = ceil(labels.map { rowLabel($0).intrinsicContentSize.width }.max() ?? 0)
+        let second = SettingsWindow.width - first - 10
+
+        notesFolderText = NSTextField(labelWithString: "")   // (one line however long the path: the tooltip has all of it)
+        notesFolderText.lineBreakMode = .byTruncatingMiddle
+        notesFolderText.translatesAutoresizingMaskIntoConstraints = false
+        notesFolderText.widthAnchor.constraint(equalToConstant: second).isActive = true
+        notesFolderText.isSelectable = true
+        notesStatus = caption("", width: second)
+        notesStatus.isSelectable = true
+        notesChoose = button(L("Choose…"), #selector(notesChooseClicked))
+        notesClear = button(L("Clear"), #selector(notesClearClicked))
+        let folderButtons = NSStackView(views: [notesChoose, notesClear])
+        folderButtons.spacing = 8
+        let folderBox = NSStackView(views: [notesFolderText, notesStatus, folderButtons])
+        folderBox.orientation = .vertical
+        folderBox.alignment = .leading
+        folderBox.spacing = 4
+        folderBox.setCustomSpacing(6, after: notesStatus)
+        notesAutoBox = checkbox(L("Save each follow-up there by itself"), #selector(notesSwitchChanged(_:)))
+        notesTranscriptBox = checkbox(L("Include the transcript"), #selector(notesSwitchChanged(_:)))
+        notesTasksBox = checkbox(L("Keep a tasks note"), #selector(notesSwitchChanged(_:)))
+        let tasksNote = indent(caption(L("The tasks of each follow-up are collected in Meeting tasks.md."), width: second - 20))
+
+        slackBox = checkbox(L("Send follow-ups to Slack"), #selector(slackChanged))
+        slackStatus = NSTextField(wrappingLabelWithString: "")
+        slackStatus.preferredMaxLayoutWidth = second
+        slackStatus.translatesAutoresizingMaskIntoConstraints = false
+        slackStatus.widthAnchor.constraint(equalToConstant: second).isActive = true
+        slackStatus.isSelectable = true
+        slackTokenField = NSSecureTextField()
+        slackTokenField.target = self
+        slackTokenField.action = #selector(slackSaveToken)
+        slackTokenField.translatesAutoresizingMaskIntoConstraints = false
+        slackTokenField.widthAnchor.constraint(equalToConstant: 190).isActive = true
+        slackSave = button(L("Save"), #selector(slackSaveToken))
+        slackRemove = button(L("Remove"), #selector(slackRemoveToken))
+        let tokenRow = NSStackView(views: [slackTokenField, slackSave, slackRemove])
+        tokenRow.spacing = 8
+        let tokenNote = caption(L("Press Return to save it. It is kept in your Keychain and never shown again."), width: second)
+        slackMeField = NSTextField()
+        slackMeField.placeholderString = "U0123ABCDEF"
+        slackMeField.target = self
+        slackMeField.action = #selector(slackMeChanged)
+        slackMeField.translatesAutoresizingMaskIntoConstraints = false
+        slackMeField.widthAnchor.constraint(equalToConstant: 160).isActive = true
+        slackAutoBox = checkbox(L("Send each follow-up to me by itself"), #selector(slackAutoChanged))
+        let autoNote = indent(caption(L("It goes to your own direct message only, never to a channel or anyone else."), width: second - 20))
+        slackPeople = button(L("Edit People…"), #selector(slackPeopleClicked))
+        let peopleNote = caption(L("Only the people listed there are mentioned, where their names stand in a follow-up."), width: second)
+        slackTest = button(L("Test Connection"), #selector(slackTestClicked))
+        slackGuide = NSButton(title: "", target: self, action: #selector(slackGuideClicked))
+        slackGuide.isBordered = false
+        slackGuide.attributedTitle = NSAttributedString(string: L("How to set up Slack"),
+                                                        attributes: [.foregroundColor: NSColor.linkColor, .font: NSFont.systemFont(ofSize: NSFont.systemFontSize)])
+        let testRow = NSStackView(views: [slackTest, slackGuide])
+        testRow.spacing = 12
+        slackTestResult = NSTextField(wrappingLabelWithString: "")
+        slackTestResult.preferredMaxLayoutWidth = second
+        slackTestResult.translatesAutoresizingMaskIntoConstraints = false
+        slackTestResult.widthAnchor.constraint(equalToConstant: second).isActive = true
+        slackTestResult.isSelectable = true
+
+        let (grid, rows) = form([
+            (labels[0], folderBox),
+            (nil, notesAutoBox), (nil, notesTranscriptBox), (nil, notesTasksBox), (nil, tasksNote),
+            (nil, nil),
+            (nil, slackBox),
+            (labels[1], slackStatus),
+            (labels[2], tokenRow), (nil, tokenNote),
+            (labels[3], slackMeField),
+            (nil, slackAutoBox), (nil, autoNote),
+            (labels[4], slackPeople), (nil, peopleNote),
+            (nil, testRow), (nil, slackTestResult),
+        ])
+        rows[1].topPadding = 6
+        rows[7].topPadding = 4
+        rows[11].topPadding = 2
+        rows[15].topPadding = 4
+        return stack([grid])
+    }
+
+    private func fillSharing() {
+        let folder = Settings.notesFolder
+        let hasFolder = !folder.isEmpty
+        let shown = hasFolder ? (folder as NSString).abbreviatingWithTildeInPath : L("No folder is chosen: notes are off.")
+        notesFolderText.stringValue = shown
+        notesFolderText.toolTip = hasFolder ? folder : nil   // (the value as written, not shortened with ~)
+        notesFolderText.textColor = hasFolder ? .labelColor : .secondaryLabelColor
+        notesClear.isEnabled = hasFolder
+        for (box, name) in [(notesAutoBox, "notes-auto"), (notesTranscriptBox, "notes-transcript"), (notesTasksBox, "notes-tasks")] {
+            box.state = Settings.notesOn(name) ? .on : .off
+            box.isEnabled = hasFolder
+        }
+        let on = Settings.slack
+        slackBox.state = on ? .on : .off
+        slackMeField.stringValue = Settings.slackMe
+        slackAutoBox.state = Settings.slackAuto ? .on : .off
+        for control in [slackTokenField, slackSave, slackRemove, slackMeField, slackAutoBox, slackPeople, slackTest] as [NSControl] {
+            control.isEnabled = on
+        }
+        if !on { slackTokenField.stringValue = "" }
+        slackTestResult.stringValue = slackTestForCheck ?? ""
+        refreshNotes()
+        refreshSlack()
+    }
+
+    /// Asks bmeet-notes how the folder stands (nothing is written), and shows it.
+    private func refreshNotes() {
+        notesAsked += 1
+        let asked = notesAsked
+        if let forced = notesStateForCheck { return showNotes(forced) }
+        guard !Settings.notesFolder.isEmpty else { return showNotes(nil) }
+        notesStatus.stringValue = L("Checking…")
+        NotesTool.check { [weak self] state in
+            guard let self, asked == self.notesAsked else { return }
+            self.showNotes(state)
+        }
+    }
+
+    private func showNotes(_ state: NotesState?) {
+        notesState = state ?? NotesState()
+        guard let state else {
+            notesStatus.stringValue = L("An Obsidian vault or any folder of Markdown notes: BMeet saves each meeting's follow-up there.")
+            return
+        }
+        notesStatus.stringValue = (state.ready ? "✓ " : "✗ ") + state.detail
+    }
+
+    /// Asks bmeet-slack how sending stands (no network), and shows it. With Slack off the tool is
+    /// not started at all.
+    private func refreshSlack() {
+        slackAsked += 1
+        let asked = slackAsked
+        guard Settings.slack else { return showSlack(nil) }
+        if let forced = slackStateForCheck { return showSlack(forced) }
+        slackStatus.stringValue = L("Checking…")
+        SlackTool.check(test: false) { [weak self] state in
+            guard let self, asked == self.slackAsked else { return }
+            self.showSlack(state)
+        }
+    }
+
+    private func showSlack(_ state: SlackState?) {
+        slackState = state ?? SlackState()
+        guard let state else {
+            slackStatus.stringValue = L("Off: BMeet sends nothing to Slack.")
+            slackTokenField.placeholderString = L("Paste the bot token")
+            return
+        }
+        slackStatus.stringValue = (state.ready ? "✓ " : "✗ ") + state.detail
+        slackTokenField.placeholderString = state.token ? L("Token saved") : L("Paste the bot token")
+        slackRemove.isEnabled = state.token
+        slackTest.isEnabled = state.token
+    }
+
+    @objc private func notesChooseClicked() {
+        if SettingsWindow.offScreen {   // (a check names the folder: no chooser)
+            if let path = folderForCheck { takeNotesFolder(URL(fileURLWithPath: path)) }
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.message = L("Choose the folder where BMeet saves meeting notes")
+        let folder = Settings.notesFolder
+        if !folder.isEmpty { panel.directoryURL = URL(fileURLWithPath: (folder as NSString).expandingTildeInPath) }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            self?.takeNotesFolder(url)
+        }
+    }
+
+    private func takeNotesFolder(_ url: URL) {
+        Settings.set("notes-folder", url.standardizedFileURL.path)
+        app.settingsChanged()
+    }
+
+    @objc private func notesClearClicked() {
+        Settings.set("notes-folder", "")
+        app.settingsChanged()
+    }
+
+    @objc private func notesSwitchChanged(_ sender: NSButton) {
+        guard !Settings.notesFolder.isEmpty else { return fillSharing() }
+        let name = sender === notesAutoBox ? "notes-auto" : sender === notesTranscriptBox ? "notes-transcript" : "notes-tasks"
+        Settings.set(name, sender.state == .on ? "on" : "off")
+        app.settingsChanged()
+    }
+
+    @objc private func slackChanged() {
+        Settings.set("slack", slackBox.state == .on ? "on" : "off")
+        app.settingsChanged()
+    }
+
+    @objc private func slackMeChanged() {
+        guard Settings.slack else { return }
+        Settings.set("slack-me", slackMeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        app.settingsChanged()
+    }
+
+    @objc private func slackAutoChanged() {
+        guard Settings.slack else { return fillSharing() }
+        Settings.set("slack-auto", slackAutoBox.state == .on ? "on" : "off")
+        app.settingsChanged()
+    }
+
+    /// Save: the token goes to bmeet-slack on its standard input, and leaves this field at once.
+    @objc private func slackSaveToken() {
+        let token = slackTokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        slackTokenField.stringValue = ""
+        guard Settings.slack, !token.isEmpty else { return }
+        SlackTool.setToken(token) { [weak self] problem in
+            guard let self else { return }
+            self.slackTestResult.stringValue = problem.map { "✗ " + $0 } ?? ""
+            self.refreshSlack()
+        }
+    }
+
+    @objc private func slackRemoveToken() {
+        guard Settings.slack else { return }
+        SlackTool.removeToken { [weak self] problem in
+            guard let self else { return }
+            self.slackTestResult.stringValue = problem.map { "✗ " + $0 } ?? ""
+            self.refreshSlack()
+        }
+    }
+
+    /// Edit People…: slack-people in the Mac's text editor. A missing file is made first with two
+    /// examples that are comments; one that is there is never written.
+    @objc private func slackPeopleClicked() {
+        guard Settings.slack else { return }
+        let url = Settings.file("slack-people")
+        let created = !exists(url) && Paths.create(SettingsWindow.peopleExample, at: url)
+        guard created || exists(url) else {
+            slackTestResult.stringValue = "✗ " + L("%@ could not be written", url.lastPathComponent)
+            return
+        }
+        openInEditor(url, created: created)
+        app.settingsChanged()
+    }
+
+    @objc private func slackTestClicked() {
+        guard Settings.slack else { return }
+        slackTestResult.stringValue = L("Testing…")
+        slackTest.isEnabled = false
+        SlackTool.check(test: true) { [weak self] state in
+            guard let self else { return }
+            self.slackTestResult.stringValue = (state.ready ? "✓ " : "✗ ") + state.detail
+            self.slackTest.isEnabled = Settings.slack && self.slackState.token
+        }
+    }
+
+    @objc private func slackGuideClicked() {
+        if SettingsWindow.offScreen {
+            SettingsWindow.opened.append(SettingsWindow.slackGuideURL)
+            return
+        }
+        if let url = URL(string: SettingsWindow.slackGuideURL) { NSWorkspace.shared.open(url) }
+    }
 
     // MARK: About
 

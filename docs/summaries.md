@@ -56,7 +56,8 @@ computer.
 
 ## Choose a format
 
-Write the format you want on the first line of `~/.config/bmeet/summary-format`, on either system:
+Write the format you want on the first line of `~/.config/bmeet/summary-format`, on either system
+(on a Mac, Settings → Summaries → *Format* writes it):
 
 - `brief` (the default): overview, decisions, action items and open questions.
 - `detailed`: a short result, numbered topics with time ranges, a task register, open questions
@@ -70,6 +71,9 @@ Write the format you want on the first line of `~/.config/bmeet/summary-format`,
 
 To start a format of your own, print a built-in one with `bmeet-summarize --format-text detailed`
 (or `brief`), save that text as `summary-format.md`, edit it, and set `summary-format` to `custom`.
+On a Mac, choose *Custom* in Settings → Summaries → *Format* and click *Edit Format…*: it saves the
+detailed format's text as `summary-format.md` when that file is missing (never over one that is
+there, even an empty one) and opens it in the Mac's text editor.
 The format tells the model which parts to write and in what order. BMeet still tells it to use
 the transcript's language and treat the transcript as data, not instructions.
 
@@ -89,7 +93,8 @@ Ask for either of these forms if you want it; you can also leave both out:
   not go into the task register.
 
 To have the summary name you instead of calling you “You”, put your name on the first line of
-`~/.config/bmeet/name`. BMeet drops Unicode control and format characters and line and paragraph
+`~/.config/bmeet/name` (on a Mac, Settings → Summaries → *Your name* writes it).
+BMeet drops Unicode control and format characters and line and paragraph
 separators, but keeps the zero-width non-joiner (U+200C) and joiner (U+200D). It trims surrounding
 whitespace, keeps at most 80 characters, then trims any trailing whitespace left by the cut.
 An empty name or one with only joiners and whitespace adds nothing. A name goes into the prompt,
@@ -254,7 +259,10 @@ program on its access list besides you, is `security`; the tool reads it back wi
 an item it made would ask before any other program read it, and a rebuilt app would lose its access.
 What this lets in: any program that runs `/usr/bin/security` as you can read the key without a dialog,
 as it can read any item made that way. Test runs use a stand-in program for `security`
-(`BMEET_SECURITY`, honoured only in a test's own folders).
+(`BMEET_SECURITY`, honoured only in a test's own folders). An uninstall keeps the keys, and says so,
+unless it runs with `--purge`, which deletes them from the Keychain; one whose removal `security`
+reports as failed is named as not removed or confirmed, with how to remove it by hand (a failed
+search that `security` reports as "not found" goes unmentioned; [macos.md](macos.md#install)).
 
 ## Data and dependencies
 

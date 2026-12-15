@@ -7,7 +7,7 @@
 //   {"op": "language", "language": "ru"}                  (bmeet-ctl lang wrote it already)
 //   {"op": "open", "args": ["meetings"]}                  the BMeet window
 //   {"op": "settings", "page": "general"}                 the Settings window on that page (general,
-//                                                         features, languages, shortcuts, about; else general)
+//                                                         features, languages, shortcuts, summaries, sharing, about; else general)
 //   {"op": "notify", "title": ..., "body": ..., "ok": true}
 //   {"op": "status"}                                      {"dictation": "idle", "accessibility": true, ...}
 // A feature turned off in Settings is refused: {"ok": false, "error": "dictation is off (...)"}

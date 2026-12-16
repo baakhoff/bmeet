@@ -7,7 +7,7 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.13.0] - 2026-12-16
 
 ### Added
 - **Save meeting follow-ups to your notes:** put an existing folder (an Obsidian vault or any Markdown folder) in `~/.config/bmeet/notes-folder`. BMeet saves a note after each summary and collects checkbox tasks in `Meeting tasks.md` without changing the tasks you already have. See [how to set it up](https://github.com/baakhoff/bmeet/blob/main/docs/notes.md) ([#56](https://github.com/baakhoff/bmeet/pull/56)).
@@ -221,7 +221,8 @@ curl -fsSL https://raw.githubusercontent.com/baakhoff/bmeet/main/install.sh | ba
   - bmeet-ctl's commands to BMeet.app.
 - **The app's tests on a Mac:** they run there too (`BMEET_PLATFORM=linux` runs the Linux window with its fake voxtype), and keep their files out of your own Trash.
 
-[Unreleased]: https://github.com/baakhoff/bmeet/compare/macos-v0.12.0...main
+[Unreleased]: https://github.com/baakhoff/bmeet/compare/macos-v0.13.0...main
+[0.13.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.13.0
 [0.12.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.12.0
 [0.11.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.11.0
 [0.10.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.10.0

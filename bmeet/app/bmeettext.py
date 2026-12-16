@@ -393,8 +393,10 @@ RU: dict[str, str | tuple[str, str, str]] = {
     "and is faster on the CPU.":
         "Модель распознавания речи. Whisper turbo точнее и на NPU почти так же быстр; small занимает меньше "
         "памяти и быстрее на CPU.",
-    "Spoken language. Auto-detection listens to the first ~2 minutes.":
-        "Язык речи. Автоопределение слушает первые ~2 минуты.",
+    "Spoken language. Auto-detection listens to the first 30 seconds with sound. "
+    "If the guess is not one of your languages, it checks the next 30 seconds with sound.":
+        "Язык речи. Автоопределение слушает первые 30 секунд со звуком. "
+        "Если определенный язык не входит в ваш список, оно проверяет следующие 30 секунд со звуком.",
     "Translate to English": "Перевести на английский",
     "Write English text whatever the spoken language": "Писать текст на английском, на каком бы языке ни говорили",
     "Engine:": "Движок:",
@@ -413,15 +415,15 @@ RU: dict[str, str | tuple[str, str, str]] = {
         "Перевод лучше всего работает с моделью small (turbo не обучали переводить).",
     "Translation uses the small model (turbo was not trained to translate).":
         "Переводит модель small (turbo не обучали переводить).",
-    "GigaAM v3 transcribes the Russian speech, and Whisper turbo redoes the sentences with English terms in them.":
+    "GigaAM v3 transcribes the Russian speech, and {model} redoes the sentences with English terms in them.":
         "GigaAM v3 расшифровывает русскую речь, а предложения с английскими терминами заново расшифровывает "
-        "Whisper turbo.",
-    "Automatic: GigaAM v3 for Russian, with Whisper turbo redoing the sentences with English terms in them; "
-    "Whisper turbo for other languages.":
+        "{model}.",
+    "Automatic: GigaAM v3 for Russian, with {model} redoing the sentences with English terms in them; "
+    "{model} for other languages.":
         "Автоматически: GigaAM v3 для русского (предложения с английскими терминами заново расшифровывает "
-        "Whisper turbo), Whisper turbo для других языков.",
-    "Automatic: Whisper turbo (GigaAM v3 for Russian is not installed).":
-        "Автоматически: Whisper turbo (GigaAM v3 для русского не установлен).",
+        "{model}), {model} для других языков.",
+    "Automatic: {model} (GigaAM v3 for Russian is not installed).":
+        "Автоматически: {model} (GigaAM v3 для русского не установлен).",
     "Transcripts are saved next to each file: NAME.srt (subtitles) and NAME.md (notes).":
         "Расшифровки сохраняются рядом с каждым файлом: NAME.srt (субтитры) и NAME.md (заметки).",
     "Choose audio or video files": "Выберите аудио- или видеофайлы",

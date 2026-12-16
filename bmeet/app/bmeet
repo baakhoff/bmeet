@@ -176,6 +176,13 @@ def gigaam_installed() -> bool:
     return all((MODELS_DIR / "gigaam-v3-ctc-ru" / f).exists() for f in files)
 
 
+def file_whisper_model() -> str:
+    """Use the same encoder check as npu-transcribe's default model selection."""
+    encoder = ("whisperkit/openai_whisper-large-v3-v20240930_626MB/AudioEncoder.mlmodelc" if MAC else
+               "whisper-large-v3-turbo-int8-ov/openvino_encoder_model.xml")
+    return "turbo" if (MODELS_DIR / encoder).exists() else "small"
+
+
 # ============================================================================ bmeet-ctl
 
 def load_ctl():
@@ -436,7 +443,7 @@ def md_title(path: str) -> str:
 _MD_TITLES: dict[str, tuple[tuple | None, str]] = {}
 
 
-def assign_meeting_mds(meetings: list[Meeting], md_dir: Path, *more_dirs: Path) -> None:
+def assign_meeting_mds(meetings: list[Meeting], md_dir: Path, *more_dirs: Path, claimed=()) -> None:
     """Find the Markdown copy voxtype-meeting-toggle wrote for each meeting:
     MD_DIR/YYYY-MM-DD_HHMM-meeting[-EPOCH].md, named after the start minute. The stamp
     is taken just after `voxtype meeting start` returns, and voxtype's own start time
@@ -444,7 +451,8 @@ def assign_meeting_mds(meetings: list[Meeting], md_dir: Path, *more_dirs: Path) 
     voxtype started at 15:33:00), so a neighbouring minute counts too when the file's
     title is the meeting's. Two meetings started in the same minute each get their own
     (pick_md: the same rule as bmeet-ctl's pair_mds). more_dirs: other folders with copies
-    (on a Mac, where macos/bmeet-meeting saves one it cannot write in md_dir)."""
+    (on a Mac, where macos/bmeet-meeting saves one it cannot write in md_dir). Kept meetings
+    use bmeet-ctl's kept_meeting_md instead; their confirmed paths are already claimed."""
     groups: dict[str, list[str]] = {}
     for folder in dict.fromkeys(Path(d) for d in (md_dir, *more_dirs)):
         found: dict[str, list[str]] = {}
@@ -460,7 +468,7 @@ def assign_meeting_mds(meetings: list[Meeting], md_dir: Path, *more_dirs: Path) 
     for stamp, files in groups.items():
         groups[stamp] = sorted(files, key=lambda p: written_order(os.path.basename(p)))
     titles = collections.Counter(m.title for m in meetings)
-    taken: set[str] = set()
+    taken: set[str] = set(claimed)
     # exact minute, "the start took a moment", then a minute either side with the title
     for offset, by_title in ((0, False), (10, False), (-60, True), (60, True)):
         for m in sorted(meetings, key=lambda m: m.started_at):
@@ -510,19 +518,28 @@ def load_meetings(db_path: Path | None = None, md_dir: Path | None = None) -> li
     if not db_path.is_file():
         return []
     con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+    fields = "*" if MAC else "id, title, started_at, ended_at, duration_secs, status, chunk_count, storage_path, model"
+    con.row_factory = sqlite3.Row
     try:
-        rows = con.execute("SELECT id, title, started_at, ended_at, duration_secs, status, "
-                           "chunk_count, storage_path, model FROM meetings "
-                           "ORDER BY started_at DESC").fetchall()
+        rows = con.execute(f"SELECT {fields} FROM meetings ORDER BY started_at DESC").fetchall()
     finally:
         con.close()
     given = meeting_titles()   # (what you renamed meetings to: the index's title is the first one)
-    meetings = [Meeting(id=str(r[0]), title=given.get(str(r[0])) or (r[1] or "").strip() or "Meeting",
-                        started_at=int(r[2] or 0), ended_at=r[3], duration_secs=r[4],
-                        status=str(r[5] or ""), chunk_count=int(r[6] or 0), storage_path=r[7],
-                        model=r[8]) for r in rows]
+    meetings = [Meeting(id=str(r["id"]), title=given.get(str(r["id"])) or (r["title"] or "").strip() or "Meeting",
+                        started_at=int(r["started_at"] or 0), ended_at=r["ended_at"], duration_secs=r["duration_secs"],
+                        status=str(r["status"] or ""), chunk_count=int(r["chunk_count"] or 0),
+                        storage_path=r["storage_path"], model=r["model"]) for r in rows]
+    ordinary, claimed = [], set()
+    for m, row in zip(meetings, rows):
+        if MAC and m.status == "failed":
+            if ctl is not None and hasattr(ctl, "kept_meeting_md"):
+                m.md_path = ctl.kept_meeting_md(row)
+                if m.md_path:
+                    claimed.add(m.md_path)
+        else:
+            ordinary.append(m)
     # (on a Mac also the index's folder: macos/bmeet-meeting's copies when Documents can't be written)
-    assign_meeting_mds(meetings, Path(md_dir or MEETING_MD_DIR), *([db_path.parent] if MAC else []))
+    assign_meeting_mds(ordinary, Path(md_dir or MEETING_MD_DIR), *([db_path.parent] if MAC else []), claimed=claimed)
     for m in meetings:
         m.md_sig = stat_sig(m.md_path) if m.md_path else None
     return meetings
@@ -2389,7 +2406,9 @@ class MeetingsPage(ListDetailPage):
 
     def open_folder(self) -> None:
         m = self.current()
-        if m and m.md_path and os.path.isfile(m.md_path):
+        if MAC and m and m.status == "failed" and m.storage_path and os.path.isdir(m.storage_path):
+            open_path(m.storage_path)
+        elif m and m.md_path and os.path.isfile(m.md_path):
             show_in_folder(m.md_path)
         elif m and m.storage_path and os.path.isdir(m.storage_path):
             open_path(m.storage_path)
@@ -2632,9 +2651,9 @@ class FilesPage(ListDetailPage):
 
 # The engines of "Transcribe a file", and what each passes to npu-transcribe: --engine and --model.
 # Automatic is npu-transcribe's own choice (GigaAM v3 for Russian when it is installed and nothing
-# is translated, Whisper otherwise); with Automatic and GigaAM, turbo is the Whisper that redoes
+# is translated, Whisper otherwise); with Automatic and GigaAM, the installed Whisper redoes
 # the Russian sentences with English terms in them (docs/npu-transcribe.md).
-ENGINES = {"auto": ("auto", "turbo"), "gigaam": ("gigaam", "turbo"), "turbo": ("whisper", "turbo"),
+ENGINES = {"auto": ("auto", None), "gigaam": ("gigaam", None), "turbo": ("whisper", "turbo"),
            "small": ("whisper", "small")}
 ENGINE_TITLES = {"auto": N_("Automatic"), "gigaam": N_("GigaAM v3 (Russian)"), "turbo": "Whisper large-v3 turbo",
                  "small": "Whisper small"}
@@ -2683,7 +2702,7 @@ class Job:
 
     def args(self) -> list[str]:
         engine, model = ENGINES.get(self.engine, ENGINES["auto"])
-        return (["--engine", engine, "--model", model, "--language", self.language]
+        return (["--engine", engine, "--model", model or file_whisper_model(), "--language", self.language]
                 + (["--translate"] if self.translate else []) + ["--", self.path])
 
     def runs(self) -> str:
@@ -2697,7 +2716,8 @@ class Job:
             return "GigaAM v3"
         if self.engine == "auto" and language == "auto":
             return tr("Automatic")
-        return "Whisper small" if self.engine == "small" else "Whisper turbo"
+        _, model = ENGINES.get(self.engine, ENGINES["auto"])
+        return engine_name(model or file_whisper_model())
 
     def options_text(self) -> str:
         """The Options column: what will run or ran, its language, and → English when translated."""
@@ -2738,8 +2758,9 @@ class TranscribePage(QWidget):
         self.engine.setToolTip(tr("The speech model. Whisper turbo is more accurate and on the NPU about as "
                                   "fast; small needs less memory and is faster on the CPU."))
         self.language = QComboBox()
-        self.language.setToolTip(tr("Spoken language. Auto-detection listens to the first ~2 minutes."))
-        self._choices: tuple | None = None   # (languages, GigaAM offered) the lists were made for
+        self.language.setToolTip(tr("Spoken language. Auto-detection listens to the first 30 seconds with sound. "
+                                   "If the guess is not one of your languages, it checks the next 30 seconds with sound."))
+        self._choices: tuple | None = None   # (languages, GigaAM offered, default Whisper model)
         self.translate = QCheckBox(tr("Translate to English"))
         self.translate.setToolTip(tr("Write English text whatever the spoken language"))
         self.translate.toggled.connect(self._translate_toggled)
@@ -2850,7 +2871,7 @@ class TranscribePage(QWidget):
         (~/.config/bmeet/languages), and GigaAM v3 only while it is installed and Russian is on.
         Called on every status poll: the lists change only when one of those did."""
         gigaam = gigaam_installed() and "ru" in languages
-        key = (tuple(languages), gigaam)
+        key = (tuple(languages), gigaam, file_whisper_model())
         if key == self._choices:
             return
         self._choices = key
@@ -2904,17 +2925,18 @@ class TranscribePage(QWidget):
     def _update_hint(self) -> None:
         """The caption under the options: what the engine choice means, and where the files go."""
         engine, parts = self.engine.currentData(), []
+        model = engine_name(file_whisper_model())
         if self.translate.isChecked():
             parts.append(tr("Translation works best with the small model (turbo was not trained to translate).")
                          if engine != "small" else
                          tr("Translation uses the small model (turbo was not trained to translate)."))
         elif engine == "gigaam":
-            parts.append(tr("GigaAM v3 transcribes the Russian speech, and Whisper turbo redoes the sentences "
-                            "with English terms in them."))
+            parts.append(tr("GigaAM v3 transcribes the Russian speech, and {model} redoes the sentences "
+                            "with English terms in them.", model=model))
         elif engine == "auto":
-            parts.append(tr("Automatic: GigaAM v3 for Russian, with Whisper turbo redoing the sentences with "
-                            "English terms in them; Whisper turbo for other languages.") if gigaam_installed()
-                         else tr("Automatic: Whisper turbo (GigaAM v3 for Russian is not installed)."))
+            parts.append(tr("Automatic: GigaAM v3 for Russian, with {model} redoing the sentences with "
+                            "English terms in them; {model} for other languages.", model=model) if gigaam_installed()
+                         else tr("Automatic: {model} (GigaAM v3 for Russian is not installed).", model=model))
         parts.append(tr("Transcripts are saved next to each file: NAME.srt (subtitles) and NAME.md (notes)."))
         self.hint.setText(" ".join(parts))
 

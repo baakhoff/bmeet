@@ -502,6 +502,84 @@ class A_DataTests(unittest.TestCase):
         finally:
             vn.MAC, vn.ctl.MAC, vn.ctl.MEETING_MD_DIR, vn.ctl.MEETING_DB, vn.ctl.FILE_HISTORY = saved
 
+    @contextlib.contextmanager
+    def kept_meeting(self):
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+            d = Path(tmp)
+            db, md = d / "index.db", d / "Meetings"
+            md.mkdir()
+            started = epoch(2026, 10, 23, 19, 27, 25)
+            recording = f"{minute_stamp(started)}-2"
+            kept = d / f"{recording}-recording"
+            kept.mkdir()
+            with contextlib.closing(sqlite3.connect(db)) as con:
+                with con:
+                    con.executescript(MEETINGS_SCHEMA)
+                    con.execute("ALTER TABLE meetings ADD COLUMN recording TEXT")
+                    con.execute("ALTER TABLE meetings ADD COLUMN md_path TEXT")
+                    con.execute("INSERT INTO meetings (id, title, started_at, ended_at, status, "
+                                "storage_path, recording) VALUES ('kept', 'Review', ?, ?, 'failed', ?, ?)",
+                                (started, started + 10, str(kept), recording))
+            with mock.patch.object(vn, "MAC", True), mock.patch.multiple(
+                    vn.ctl, MAC=True, MEETING_DB=db, MEETING_MD_DIR=md, FILE_HISTORY=d / "none.jsonl"):
+                yield db, md, started, kept
+
+    def test_kept_recording_never_borrows_a_transcript(self):
+        with self.kept_meeting() as (db, md, started, kept):
+            for offset in (-60, 0, 60):
+                for title in ("Review", "Another meeting"):
+                    copy = md / f"{minute_stamp(started + offset)}-meeting.md"
+                    copy.write_text(f"# {title}\n")
+                    # A planned path was written before publication; it does not identify the file now there.
+                    (kept / "transcript").write_text(f"{copy}\n")
+                    with self.subTest(offset=offset, title=title, reader="window"):
+                        self.assertIsNone(vn.load_meetings(db, md)[0].md_path)
+                    with self.subTest(offset=offset, title=title, reader="recent"):
+                        self.assertIsNone(vn.ctl.recent(1)[0]["path"])
+                    with self.subTest(offset=offset, title=title, reader="summarize"):
+                        with mock.patch.object(vn.ctl, "run_summarizer") as summarize, \
+                                contextlib.redirect_stderr(io.StringIO()) as err:
+                            self.assertEqual(vn.ctl.main(["summarize", "kept"]), 1)
+                            self.assertIn("no meeting kept with a transcript", err.getvalue())
+                            summarize.assert_not_called()
+                    copy.unlink()
+
+    def test_kept_recording_can_have_its_indexed_transcript(self):
+        with self.kept_meeting() as (db, md, started, kept):
+            stamp = minute_stamp(started)
+            other = md / f"{stamp}-meeting.md"
+            own = md / f"{stamp}-meeting-{started + 10}.md"
+            for copy in (own, other):
+                copy.write_text("# Review\n")
+            with contextlib.closing(sqlite3.connect(db)) as con, con:
+                con.execute("UPDATE meetings SET md_path = ? WHERE id = 'kept'", (str(own),))
+                con.execute("INSERT INTO meetings (id, title, started_at, ended_at, status, recording, md_path) "
+                            "VALUES ('other', 'Review', ?, ?, 'completed', ?, ?)",
+                            (started + 1, started + 13, stamp, str(other)))
+            want = {"kept": str(own), "other": str(other)}
+            self.assertEqual({m.id: m.md_path for m in vn.load_meetings(db, md)}, want)
+            self.assertEqual({r["id"]: r["path"] for r in vn.ctl.recent(2)}, want)
+            self.assertEqual(vn.ctl.transcript_file("kept"), own)
+
+    def test_trashing_kept_meeting_leaves_other_transcript(self):
+        from types import SimpleNamespace
+
+        with self.kept_meeting() as (db, md, started, kept):
+            other = md / f"{minute_stamp(started)}-meeting.md"
+            other.write_bytes(b"# Review\n\nAnother meeting's words.\n")
+            meeting = vn.load_meetings(db, md)[0]
+            page = SimpleNamespace(current=lambda: meeting, is_live=lambda m: False,
+                                   ask_delete=lambda m: (True, bool(m.md_path)), export_cache={},
+                                   main=mock.Mock(), reload=mock.Mock())
+            with mock.patch.object(vn, "open_path") as open_path, mock.patch.object(vn, "show_in_folder") as reveal:
+                vn.MeetingsPage.open_folder(page)
+            with mock.patch.object(vn, "run_command", side_effect=lambda page, cmd, done, **kw: done(0, "", "")), \
+                    mock.patch.object(vn, "move_to_trash", side_effect=lambda path: Path(path).unlink() is None):
+                vn.MeetingsPage.delete(page)
+            self.assertEqual(other.read_bytes() if other.exists() else None, b"# Review\n\nAnother meeting's words.\n")
+            open_path.assert_called_once_with(str(kept))
+            reveal.assert_not_called()
+
     def test_history_load_and_remove(self):
         path = WORK / "hist-copy.jsonl"
         shutil.copy(WORK / "history.jsonl", path)
@@ -582,6 +660,81 @@ class A_DataTests(unittest.TestCase):
             self.assertEqual(sent, [])
             self.assertTrue(out.getvalue().startswith(f"bmeet {ctl.__version__}\nBMeet - "), out.getvalue()[:80])
             self.assertIn("unknown option or missing value: --nope", err.getvalue())
+
+    def test_ctl_settings_sharing_reaches_the_app(self):
+        ctl = vn.ctl
+        agent = mock.Mock(return_value={"ok": True})
+        with mock.patch.object(ctl, "MAC", True), \
+                mock.patch.object(ctl, "bmeetmac", mock.Mock(agent=agent), create=True), \
+                mock.patch.object(ctl.subprocess, "call", side_effect=AssertionError("must not open Finder")):
+            self.assertEqual(ctl.main(["settings", "sharing"]), 0)
+        agent.assert_called_once_with({"op": "settings", "page": "sharing"})
+        self.assertIn("|sharing]", ctl.__doc__)
+
+    def test_ctl_lang_requires_a_language_that_is_on(self):
+        ctl = vn.ctl
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+            langs, current = Path(tmp) / "languages", Path(tmp) / "language"
+            langs.write_text("en de\n")
+            original = b"en\r\n"
+            current.write_bytes(original)
+            with mock.patch.multiple(ctl, MAC=True, LANGUAGES_FILE=langs, MAC_LANGUAGE=current), \
+                    mock.patch.object(ctl, "to_app") as send:
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(ctl.main(["lang", "fr"]), 4)
+                self.assertEqual(err.getvalue().splitlines(), ["bmeet-ctl: language 'fr' is not on (on: en, de)"])
+                self.assertEqual(current.read_bytes(), original)
+                send.assert_not_called()
+
+                self.assertEqual(ctl.main(["lang", "de"]), 0)
+                self.assertEqual(current.read_bytes(), b"de\n")
+                send.assert_called_once_with({"op": "language", "language": "de"}, start=False)
+                send.reset_mock()
+
+                langs.write_text("de\n")
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(ctl.main(["lang", "auto"]), 1)
+                self.assertIn("automatic needs two or more languages on", err.getvalue())
+                self.assertEqual(current.read_bytes(), b"de\n")
+                send.assert_not_called()
+                langs.write_text("en de\n")
+                self.assertEqual(ctl.main(["lang", "auto"]), 0)
+                self.assertEqual(current.read_bytes(), b"auto\n")
+                send.assert_called_once_with({"op": "language", "language": "auto"}, start=False)
+
+    def test_file_engine_uses_installed_whisper(self):
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+            models = Path(tmp)
+            for mac, turbo, small in (
+                (True, "whisperkit/openai_whisper-large-v3-v20240930_626MB/AudioEncoder.mlmodelc",
+                 "whisperkit/openai_whisper-small_216MB/AudioEncoder.mlmodelc"),
+                (False, "whisper-large-v3-turbo-int8-ov/openvino_encoder_model.xml",
+                 "whisper-small-int8-ov/openvino_encoder_model.xml"),
+            ):
+                for path in (models / small, models / turbo):
+                    path.parent.mkdir(parents=True)
+                (models / small).touch()    # a model folder alone is not an installation
+                with mock.patch.multiple(vn, MAC=mac, MODELS_DIR=models):
+                    for model in ("small", "turbo"):
+                        if model == "turbo":
+                            (models / turbo).touch()
+                        for engine, lang in (("auto", "de"), ("gigaam", "ru")):
+                            with self.subTest(mac=mac, model=model, engine=engine):
+                                job = vn.Job("/x.ogg", engine=engine, language=lang)
+                                self.assertEqual(job.args(), ["--engine", engine, "--model", model,
+                                                              "--language", lang, "--", "/x.ogg"])
+                                self.assertEqual(job.runs(), "GigaAM v3" if engine == "gigaam" else f"Whisper {model}")
+
+    def test_file_language_tooltip_describes_detection(self):
+        text = ("Spoken language. Auto-detection listens to the first 30 seconds with sound. "
+                "If the guess is not one of your languages, it checks the next 30 seconds with sound.")
+        page = next(node for node in ast.parse(APP_PATH.read_bytes()).body
+                    if isinstance(node, ast.ClassDef) and node.name == "TranscribePage")
+        tooltips = [literal(node.args[0].args[0]) for node in ast.walk(page)
+                    if isinstance(node, ast.Call) and ast.unparse(node.func) == "self.language.setToolTip"
+                    and node.args and isinstance(node.args[0], ast.Call) and node.args[0].args]
+        self.assertEqual(tooltips, [text])
+        self.assertIn(text, vn.texts.RU)
 
     SPEAKER_MD = ("# Meeting\n\n## Meeting Info\n\n- **Speakers:** You, Person 1, Person 2, Person 3\n\n"
                   "## Transcript\n\n### Person 1\n\n*[00:00]* Hello, Person 2 here is late.\n\n"
@@ -760,6 +913,7 @@ class A_DataTests(unittest.TestCase):
         self.assertIn("--timestamps", cmd)
 
 
+class A_MarkdownViewTests(unittest.TestCase):
     def test_paragraphs_redo_only_the_end(self):
         """MarkdownView.show_paragraphs: the same page as a full render, without one."""
         para = lambda i: f"*[00:{i:02d}]* Line {i} of the meeting."
@@ -2430,6 +2584,10 @@ class F_EngineTests(unittest.TestCase):
         cls.patch.start()
         os.environ["NPU_MODELS_DIR"] = str(cls.models)   # (the fake npu-transcribe's GigaAM)
         cls.gigaam(True)
+        for encoder in (cls.models / "whisperkit/openai_whisper-large-v3-v20240930_626MB/AudioEncoder.mlmodelc",
+                        cls.models / "whisper-large-v3-turbo-int8-ov/openvino_encoder_model.xml"):
+            encoder.parent.mkdir(parents=True, exist_ok=True)
+            encoder.touch()
         cls.win = new_window()
 
     @classmethod
@@ -3614,7 +3772,8 @@ class G_FeatureTests(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(ctl.main(["settings", "bogus"]), 2)
                     self.assertEqual(ctl.main(["settings", "general", "about"]), 2)
-                self.assertIn("usage: bmeet-ctl settings [general|features|languages|shortcuts|about|summaries]", err.getvalue())
+                self.assertIn("usage: bmeet-ctl settings [general|features|languages|shortcuts|about|summaries|sharing]",
+                                  err.getvalue())
             log.unlink()
             r = subprocess.run([sys.executable, "-I", str(CTL_PATH), "settings"], capture_output=True, text=True,
                                timeout=30)                           # Linux: the folder

@@ -14,7 +14,7 @@ panel widget and app. Stdlib only, runs on the system python3.
   bmeet-ctl meeting start|stop|toggle|pause|resume [--in-person]
                                        (--in-person: microphone only, split by voice)
   bmeet-ctl open [meetings|files|transcribe] [--id ID] [--file PATH]   open the app
-  bmeet-ctl settings [general|features|languages|shortcuts|about|summaries]
+  bmeet-ctl settings [general|features|languages|shortcuts|about|summaries|sharing]
                                        BMeet's Settings window on that page (BMeet.app's, on a Mac);
                                        on Linux, or when BMeet.app does not answer: ~/.config/bmeet
   bmeet-ctl summarize ID|FILE [--route R] [--model M]
@@ -33,6 +33,7 @@ Features that are off (~/.config/bmeet/dictation, meetings, in-person-meetings s
 `dictate` and `lang` refuse while dictation is off, and `meeting start` (or a `toggle` that would
 start one) while that kind of meeting is off; stopping, pausing and resuming a meeting still work.
 A refusal says so on stderr and exits with status 3. Other statuses: 0 done, 1 failed, 2 usage.
+On macOS, `lang CODE` exits with status 4 if CODE is not one of the languages that are on.
 
 Data sources (read-only): $XDG_RUNTIME_DIR/voxtype/{state,meeting_state,pid,meeting-toggle.started},
 $XDG_RUNTIME_DIR/bmeet/meeting-audio/*/{speaker-pass,live.md},
@@ -132,7 +133,7 @@ INSTALL_OPTIONS = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
 FEATURES = {"dictation": "dictation", "meetings": "meetings", "in_person_meetings": "in-person-meetings",
             "file_transcription": "file-transcription"}
 TURNED_OFF = 3   # the exit status of a command refused because its feature is off
-SETTINGS_PAGES = ("general", "features", "languages", "shortcuts", "about", "summaries")   # BMeet.app's Settings window
+SETTINGS_PAGES = ("general", "features", "languages", "shortcuts", "about", "summaries", "sharing")
 # Summaries (bmeet/summarize/bmeet-summarize): run with BMeet's venv Python, which has the SDKs of the API routes
 # (bmeet-ctl itself runs on the system's Python on Linux, without them).
 SUMMARIZE = Path(os.environ.get("BMEET_SUMMARIZE") or Path(__file__).resolve().parent / "summarize/bmeet-summarize")
@@ -367,7 +368,21 @@ def md_dirs() -> list[Path]:
     return [MEETING_MD_DIR, spare] if MAC and spare != MEETING_MD_DIR else [MEETING_MD_DIR]
 
 
-def pair_mds(meetings: list[tuple]) -> dict:
+def kept_meeting_md(row: sqlite3.Row) -> str | None:
+    """Only an explicit index path can identify a kept meeting's transcript. The recording
+    name and Markdown name share a minute, not a unique ID; a recording's transcript marker
+    can name a file that was planned but never written."""
+    if not {"recording", "md_path"}.issubset(row.keys()) or not row["recording"] or not row["md_path"]:
+        return None
+    recording = re.fullmatch(r"(\d{4}-\d{2}-\d{2}_\d{4})(?:-\d+)?", row["recording"])
+    path = Path(row["md_path"])
+    if (recording and re.fullmatch(rf"{recording[1]}-meeting(?:-\d+)?\.md", path.name)
+            and path.is_absolute() and not path.is_symlink() and path.is_file()):
+        return str(path)
+    return None
+
+
+def pair_mds(meetings: list[tuple], *, claimed=()) -> dict:
     """{key: Markdown copy} for (key, started_at, title[, ended_at]) meetings. voxtype-meeting-toggle
     names the copy after the start minute, YYYY-MM-DD_HHMM-meeting.md (-EPOCH added for a
     later meeting of the same minute). voxtype's own start time can be a few seconds off
@@ -376,11 +391,12 @@ def pair_mds(meetings: list[tuple]) -> dict:
     other meeting has it; else the first written that no other meeting claims by its title alone (the same
     rule as the app's pick_md: on 2026-10-15 two meetings shared a recording, and both copies
     got the second one's title), and a -meeting-EPOCH.md copy only for a meeting that ended
-    then (the toggle names it when the meeting stops)."""
+    then (the toggle names it when the meeting stops). On a Mac, kept meetings use
+    kept_meeting_md instead; their confirmed paths are already claimed."""
     import time
     titles = [m[2] for m in meetings]
     found: dict = {}
-    taken: set[str] = set()
+    taken: set[str] = set(claimed)
     for offset, by_title in ((0, False), (10, False), (-60, True), (60, True)):
         for key, started_at, title, *more in sorted(meetings, key=lambda m: m[1]):
             ended = more[0] if more else None
@@ -494,16 +510,21 @@ def recent(limit: int) -> list[dict]:
     items: list[dict] = []
     con = db()
     if con:
-        rows = con.execute("SELECT id, title, started_at, ended_at, duration_secs, status FROM meetings "
+        recent_fields = "*" if MAC else "id, title, started_at, ended_at, duration_secs, status"
+        before_fields = "*" if MAC else "id, title, started_at, ended_at"
+        rows = con.execute(f"SELECT {recent_fields} FROM meetings "
                            "ORDER BY started_at DESC LIMIT ?", (limit,)).fetchall()
         # (the meetings just before the oldest listed can share its minute: they claim copies too)
-        before = con.execute("SELECT id, title, started_at, ended_at FROM meetings WHERE started_at >= ? "
+        before = con.execute(f"SELECT {before_fields} FROM meetings WHERE started_at >= ? "
                              f"AND id NOT IN ({','.join('?' * len(rows))})",
                              [rows[-1]["started_at"] - 120] + [r["id"] for r in rows]).fetchall() if rows else []
         con.close()
         given = meeting_titles()
+        kept = {r["id"]: kept_meeting_md(r) for r in rows + before if MAC and r["status"] == "failed"}
         paths = pair_mds([(r["id"], r["started_at"], given.get(r["id"]) or r["title"] or "", r["ended_at"])
-                          for r in rows + before])
+                          for r in rows + before if r["id"] not in kept],
+                         claimed=(path for path in kept.values() if path))
+        paths.update(kept)
         for r in rows:
             items.append({"kind": "meeting", "id": r["id"], "title": given.get(r["id"]) or r["title"] or "Meeting",
                           "time": r["started_at"], "duration": r["duration_secs"],
@@ -551,9 +572,13 @@ def to_app(command: dict, start: bool = True) -> dict | None:
 
 def set_mac_language(target: str) -> int:
     """macOS `lang`: the dictation language BMeet.app uses from the next dictation on."""
-    if target == AUTO and len(languages()) < 2:
+    enabled = languages()
+    if target == AUTO and len(enabled) < 2:
         print("bmeet-ctl: automatic needs two or more languages on (Settings, Languages)", file=sys.stderr)
         return 1
+    if target not in (AUTO, "toggle") and target not in enabled:
+        print(f"bmeet-ctl: language {target!r} is not on (on: {', '.join(enabled)})", file=sys.stderr)
+        return 4
     language = next_language(mac_language()) if target == "toggle" else target
     if not language:
         return 0
@@ -674,7 +699,11 @@ def transcript_file(target: str) -> Path | None:
     if con is None:
         return None
     try:
-        row = con.execute("SELECT id, title, started_at, ended_at FROM meetings WHERE id = ?", (target,)).fetchone()
+        fields = "*" if MAC else "id, title, started_at, ended_at"
+        row = con.execute(f"SELECT {fields} FROM meetings WHERE id = ?", (target,)).fetchone()
+        if MAC and row is not None and row["status"] == "failed":
+            kept = kept_meeting_md(row)
+            return Path(kept) if kept else None
         saved = None
         try:   # (macOS's index records the copy; voxtype's has no such column)
             saved = con.execute("SELECT md_path FROM meetings WHERE id = ?", (target,)).fetchone()

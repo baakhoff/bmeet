@@ -7,6 +7,16 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **A meeting's recording could be deleted without its whole transcript:** BMeet took another transcript of the same minute with the same words, a file that replaced the speaker pass's result, or a live transcript that had not reached the end for proof that the meeting was saved. It now deletes a recording only when that meeting's own transcript is there exactly as BMeet wrote it, and every sample of the finished recording was read for it. A block that could not be transcribed or a track that could not be read to its end keeps the recording too, and the live transcript then says *Incomplete* ([#62](https://github.com/baakhoff/bmeet/issues/62)).
+- **A speaker pass that missed a part of the recording replaced a fuller live transcript:** and said that the speakers were identified. The live transcript now stays, with a line that says so, and what the pass heard is kept with the recording. A pass never writes over a transcript you edited, nor over the file next to it ([#62](https://github.com/baakhoff/bmeet/issues/62)).
+- **A kept recording could be copied twice, or its meeting point at the old place:** this happened when the move to disk was cut short, or when the original could not be removed. The next start of a meeting now finishes that move, with one copy, and the meeting names it ([#62](https://github.com/baakhoff/bmeet/issues/62)).
+- **A second quick Resume could wait for the first one's check of the microphone and system audio:** and that check could still warn after a pause or a stop. A resume no longer waits for it, and a check that is out of date sends no warning; only one that was already being sent can still come up ([#62](https://github.com/baakhoff/bmeet/issues/62)).
+- **The transcript of a kept meeting could show up as another meeting's:** a meeting whose recording is kept now keeps its own transcript in the list, and a copy with only a heading is removed.
+- **`bmeet-meeting cleanup` ends a meeting that BMeet or the Mac quit in:** it is marked as interrupted and can be renamed, without waiting for the next meeting to start. It and a start leave a meeting alone whose speaker pass runs or is about to ([#39](https://github.com/baakhoff/bmeet/issues/39)).
+
 ## [0.13.0] - 2026-12-16
 
 ### Added

@@ -74,6 +74,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import fcntl
+import hashlib
 import html
 import itertools
 import json
@@ -731,6 +732,7 @@ class Transcript:
     wall: float      # seconds spent decoding + transcribing
     language: str    # given, or detected on the first non-silent block
     dropped: int     # segments discarded as silence hallucinations
+    skipped: int = 0   # blocks that could not be transcribed: their words are missing
 
 
 # --------------------------------------------------------------------------- gigaam
@@ -911,7 +913,7 @@ def transcribe(whisper: Whisper | GigaAM, name: str,
         gen_kwargs = dict(gen_kwargs, word_timestamps=True)
     progress = Progress(name, duration)
     segments: list[Segment] = []
-    dropped, done = 0, 0.0
+    dropped, skipped, done = 0, 0, 0.0
     t0 = time.monotonic()
     try:
         for start, block in blocks:
@@ -922,6 +924,7 @@ def transcribe(whisper: Whisper | GigaAM, name: str,
                 found, lost, heard = whisper_block(whisper, start, block, kwargs)
                 segments += found
                 dropped += lost
+                skipped += heard is None
                 if not language and heard:
                     language = heard
                     log(f"language: {language} (auto-detected from the first block)")
@@ -932,17 +935,18 @@ def transcribe(whisper: Whisper | GigaAM, name: str,
         progress.close()
     if (looped := len(segments) - len(segments := drop_repeated_segments(segments))) > 0:
         log(f"{looped} repeated segment(s) left out (Whisper looping)")
-    return Transcript(segments, done, time.monotonic() - t0, language or "?", dropped)
+    return Transcript(segments, done, time.monotonic() - t0, language or "?", dropped, skipped)
 
 
 def whisper_block(whisper: Whisper, start: float, block: np.ndarray,
-                  kwargs: dict) -> tuple[list[Segment], int, str]:
+                  kwargs: dict) -> tuple[list[Segment], int, str | None]:
     """One block (<= 30 s, starting `start` seconds in) through Whisper: (its segments, how
-    many were dropped as silence hallucinations or a failed block, the language it heard)."""
+    many were dropped as silence hallucinations or a failed block, the language it heard: None
+    for a failed block)."""
     length = block.size / SAMPLE_RATE
     result = whisper.generate(block, **kwargs)
     if result is None:
-        return [], 1, ""
+        return [], 1, None
     words = [Word(float(w.start_ts), float(w.end_ts), w.word)
              for w in (getattr(result, "words", None) or [])]
     chunks = [c for c in result.chunks or [] if c.text.strip()]
@@ -2064,6 +2068,7 @@ def number_speakers(segments: list[Segment], found: list[Turn], word: str, unkno
 
 
 PART_NAME = re.compile(r"^part-(\d+)-(mic|remote)\.wav$")
+WAV_HEADER = 44           # bytes before the samples, as both recorders write it
 
 
 @dataclass
@@ -2073,11 +2078,12 @@ class Part:
     wall: float | None      # when it started (epoch seconds, from part-N.start), if known
 
 
-def read_meeting(folder: Path) -> tuple[np.ndarray, np.ndarray, list[Part]]:
+def read_meeting(folder: Path, read: dict[str, int] | None = None) -> tuple[np.ndarray, np.ndarray, list[Part]]:
     """A recording by bmeet-meeting-audio: part-N-mic.wav + part-N-remote.wav for each
     stretch between pauses, joined in order (an in-person meeting has no remote tracks: they
     come back as silence). The two tracks of a part are padded to the same length so they
-    stay in step across pauses. Also returns where each part is (Part)."""
+    stay in step across pauses. Also returns where each part is (Part). read: gets what came out
+    of each file, {its name: bytes of samples} (all_heard)."""
     parts = sorted({int(m[1]) for f in folder.iterdir() if (m := PART_NAME.match(f.name))})
     if not parts:
         raise RuntimeError(f"no recording in {folder}")
@@ -2091,6 +2097,8 @@ def read_meeting(folder: Path) -> tuple[np.ndarray, np.ndarray, list[Part]]:
             except RuntimeError as exc:  # empty part: the recorder stopped right away
                 log(f"WARNING: {path.name}: {exc}")
                 tracks.append(np.zeros(0, np.float32))
+            if read is not None:
+                read[path.name] = 2 * tracks[-1].size
         length = max(t.size for t in tracks)
         mics.append(np.pad(tracks[0], (0, length - tracks[0].size)))
         remotes.append(np.pad(tracks[1], (0, length - tracks[1].size)))
@@ -2101,6 +2109,42 @@ def read_meeting(folder: Path) -> tuple[np.ndarray, np.ndarray, list[Part]]:
         placed.append(Part(offset / SAMPLE_RATE, length / SAMPLE_RATE, wall))
         offset += length
     return np.concatenate(mics), np.concatenate(remotes), placed
+
+
+def all_read(path: Path, got: int) -> bool:
+    """Are `got` bytes of samples all that is in a track's file, to the last one? An empty file has
+    none, nor has a header alone (the recorder stopped right away). Of a file that cannot be read, or
+    is not as the recorders write it, it is not known how much sound it holds: False."""
+    try:
+        size = path.stat().st_size
+        start = wav_data(path) if size else 0
+        return start is not None and got == max(0, size - start) // 2 * 2
+    except (OSError, RuntimeError):
+        return False
+
+
+def all_heard(folder: Path, read: dict[str, int]) -> bool:
+    """Was all sound of a recording read (`read`: {file name: bytes of samples}), as its files are
+    now: also a part without its part-N.start, and what was written since?"""
+    try:
+        return all(all_read(f, read.get(f.name, 0)) for f in folder.iterdir() if PART_NAME.match(f.name))
+    except OSError:
+        return False
+
+
+def write_proof(folder: Path, name: str, text: str, complete: bool, **what: object) -> bool:
+    """FOLDER/NAME: what was written as this recording's transcript (its text, by its SHA-256),
+    whether that is all of the recording, and which sound it was made from ("audio": as `read` in
+    all_heard). bmeet-meeting (Mac) deletes a recording only on such a proof, and only if its files
+    hold no more than that sound once the recorder has ended: without one (False: it could not be
+    written) the recording is kept."""
+    proof = {**what, "complete": complete, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+    try:
+        write_atomic(folder / name, json.dumps(proof) + "\n")
+    except OSError as exc:
+        log(f"WARNING: {name}: {exc}")
+        return False
+    return True
 
 
 def read_call_log(folder: Path) -> list[tuple[float, bool, bool]]:
@@ -2838,10 +2882,12 @@ def transcribe_meeting(args: argparse.Namespace, engines: Engines, gen_kwargs: d
     # voxtype-meeting-toggle has already saved voxtype's own transcript there; it is replaced
     # unless it changed meanwhile (then the result goes next to it).
     before = out.stat().st_mtime_ns if out.exists() else None
+    read: dict[str, int] = {}
     try:
-        mic, remote, parts = read_meeting(folder)
+        mic, remote, parts = read_meeting(folder, read)
         if in_person:  # (nothing is recorded; voxtype's live transcript still has it)
             remote = np.zeros(0, np.float32)
+            read = {name: size for name, size in read.items() if name.endswith("-mic.wav")}
         duration = max(mic.size, remote.size) / SAMPLE_RATE
         log(f"meeting: {hms(duration)} of audio" + (", in person (microphone only)" if in_person else ""))
         t0, c0 = time.monotonic(), cpu_seconds()
@@ -2924,12 +2970,30 @@ def transcribe_meeting(args: argparse.Namespace, engines: Engines, gen_kwargs: d
                             "were left out")
         if terms:
             meta["English terms"] = f"{terms} written as Whisper heard them (GigaAM garbles English)"
-        dest = out
-        if out.exists() and out.stat().st_mtime_ns != before:
+        # On a Mac bmeet-meeting deletes the recording once its words are saved, so nothing with less
+        # in it goes in the place of a transcript, and nothing over a file next to an edited one: such
+        # a result stays in the recording, which is kept then (bmeet-meeting says so).
+        whole = all_heard(folder, read) and not any(t.skipped for t in heard.values() if t)
+        dest, aside, why = out, False, f"{out.name} changed while this ran"
+        beside = out.stem.endswith("-speakers")   # (it is the place next to an edited transcript)
+        if out.exists() and (out.stat().st_mtime_ns != before or MAC and beside):
             dest = out.with_name(f"{out.stem}-speakers.md")
-            log(f"{out.name} changed while this ran; writing {dest.name} instead")
-        write_atomic(dest, meeting_md(title, info.get("started"), duration, segments, meta))
-        if voices_dir and prints:  # so the people can be named and remembered later
+            aside = MAC and (beside or dest.exists())
+        if MAC and not whole:
+            aside, why = True, "not all of the recording was heard"
+            meta["Incomplete"] = "a part of the recording could not be transcribed"
+        elif aside:
+            why = f"{dest.name if not beside else out.name} is there already"
+        if aside:
+            dest = folder / out.name
+        if dest != out:
+            log(f"{why}; writing {dest if aside else dest.name} instead")
+        text = meeting_md(title, info.get("started"), duration, segments, meta)
+        write_atomic(dest, text)
+        # (a name alone: a file in the recording, wherever that is moved to)
+        write_proof(folder, "speaker-done", text, file=dest.name if dest.parent == folder else str(dest), audio=read,
+                    complete=whole)
+        if voices_dir and prints and not aside:  # so the people can be named and remembered later
             people_prints: dict[str, list[float]] = {}
             for v, label in labels.items():  # (a name can cover two voices: keep the longer)
                 if v in prints and label not in people_prints:
@@ -2948,7 +3012,7 @@ def transcribe_meeting(args: argparse.Namespace, engines: Engines, gen_kwargs: d
     log(f"done: {hms(duration)} in {hms(wall)} (CPU {cpu_seconds() - c0:.0f} s), {people} other voice(s)"
         + (f" ({', '.join(recognised)} recognised)" if recognised else "") + ", "
         f"{len(segments)} segment(s)" + (f", {echoes} echo word(s) left out" if echoes else ""))
-    if args.notify:
+    if args.notify and not aside:
         who = ", ".join(label for label in dict.fromkeys(labels.values()) if label != "You")
         tr, ntr = notification_texts()
         body = ntr(people, "{n} other voice(s): {who}", "{n} other voice(s): {who}", who=who) \
@@ -3173,6 +3237,8 @@ class LiveMeeting:
         self.kwargs: dict = {}
         self.gain, self.gain_at = 0.0, 0  # echo_gain() so far, and at how many frames
         self.echoes = self.muted = 0      # your words left out, as echo / while muted
+        self.missing = 0                  # blocks that could not be transcribed
+        self.read: dict[str, int] = {}    # what was read of the parts that ended (all_heard)
 
     # -- the recording
     def take_in(self) -> bool:
@@ -3205,6 +3271,7 @@ class LiveMeeting:
 
     def end_part(self) -> None:
         """Both tracks of a part are made as long (as read_meeting() does), its phrases end."""
+        self.read.update((t.file.name, t.read) for t in self.tracks if t.file is not None)
         n = max(t.length for t in self.tracks)
         self.listen(end=True)
         for t in self.tracks:
@@ -3312,7 +3379,8 @@ class LiveMeeting:
         if isinstance(self.engine, GigaAM):
             segments = ctc_block(self.engine, a / SAMPLE_RATE, block)
         else:
-            segments = whisper_block(self.engine, a / SAMPLE_RATE, block, self.kwargs)[0]
+            segments, _, heard = whisper_block(self.engine, a / SAMPLE_RATE, block, self.kwargs)
+            self.missing += heard is None
         for seg in segments:
             seg.speaker = t.label
         if t is not self.mic or not self.remote or not segments:
@@ -3393,7 +3461,8 @@ def live_meeting(args: argparse.Namespace, engines: Engines) -> int:
     """--live DIR: DIR/live.md while bmeet-meeting-audio records DIR (see LiveMeeting). Ends
     with the recording (it no longer names DIR in $XDG_RUNTIME_DIR/bmeet/recording, or env
     BMEET_RECORDING_FILE), at SIGTERM/SIGINT, or when the speaker pass starts; then the last
-    phrases are transcribed, live.md is written once more and DIR/live.done marks it whole."""
+    phrases are transcribed, live.md is written once more and DIR/live.done marks its end
+    (write_proof: whole only if the recorder was seen to end, and all it recorded was heard)."""
     folder = args.live.expanduser()
     pointer = Path(os.environ.get("BMEET_RECORDING_FILE")
                    or Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "bmeet/recording")
@@ -3408,14 +3477,20 @@ def live_meeting(args: argparse.Namespace, engines: Engines) -> int:
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
     log(f"live: following {folder}")
-    t0, c0, seen, written = time.monotonic(), cpu_seconds(), False, ""
+    t0, c0, seen, ours, written = time.monotonic(), cpu_seconds(), False, False, ""
     heard = t0
     try:
         while True:
+            # (the recorder names the folder before its first part, and until its files are closed.
+            # Another folder's name or none means that this recording is over; a pointer that cannot
+            # be read, or is only half there, says nothing: it is as at the last look)
             try:
-                ours = Path(pointer.read_text().strip()).resolve() == folder.resolve()
-            except OSError:
+                if named := pointer.read_text().strip():
+                    ours = Path(named).resolve() == folder.resolve()
+            except FileNotFoundError:
                 ours = False
+            except OSError as exc:
+                log(f"WARNING: live: {pointer}: {exc}")
             seen |= ours
             over = (stop.is_set() or (seen and not ours) or (folder / "speaker-pass").exists()
                     or (not seen and time.monotonic() - t0 > LIVE_START))
@@ -3441,10 +3516,9 @@ def live_meeting(args: argparse.Namespace, engines: Engines) -> int:
     if meeting.part == 0:
         log("live: nothing was recorded")
         return 1
-    try:
-        (folder / "live.done").touch()
-    except OSError:  # (the recording is gone already)
-        return 1
+    if not write_proof(folder, "live.done", written, audio=meeting.read,
+                       complete=seen and not ours and not meeting.missing and all_heard(folder, meeting.read)):
+        return 1  # (the recording is gone already)
     said = sum(len(t.final) for t in meeting.tracks)
     log(f"live: done, {hms(max(t.length for t in meeting.tracks) / SAMPLE_RATE)} of audio, {said} sentence(s)"
         f" (CPU {cpu_seconds() - c0:.1f} s)")

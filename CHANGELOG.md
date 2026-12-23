@@ -26,6 +26,7 @@ All notable changes to BMeet for Linux are documented here: its releases are the
 - **A kept Mac recording could show another meeting's transcript:** the window and `bmeet-ctl` no longer guess a transcript for a kept recording. *Open folder* opens the recording, and deleting its row leaves the other meeting's transcript alone ([#61](https://github.com/baakhoff/bmeet/issues/61)).
 - **`bmeet-ctl lang` could silently ignore a language on macOS:** a code that is not on in Settings → Languages is now refused with status 4, without changing the current language ([#11](https://github.com/baakhoff/bmeet/issues/11)).
 - **File transcription without Whisper turbo:** *Automatic* and *GigaAM v3* now use Whisper small when the installer skipped turbo. The language tooltip explains that detection starts with the first 30-second block with sound, not two minutes ([#15](https://github.com/baakhoff/bmeet/issues/15)).
+- **Meeting transcripts say whether they are whole:** `npu-transcribe` now writes in the recording's folder what the live transcript (`live.done`) and the speaker pass (`speaker-done`) wrote, how much of each track they read, and whether a block or a track is missing from it. BMeet for macOS deletes a recording only on that; nothing else changes on Linux ([#62](https://github.com/baakhoff/bmeet/issues/62)).
 
 ## [0.10.0] - 2026-12-02
 

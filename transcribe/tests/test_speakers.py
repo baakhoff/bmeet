@@ -596,6 +596,33 @@ class MeetingFolder(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_every_sample_read_is_counted(self, tmp=Path(__file__).resolve().parent / ".work-speakers"):
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir()
+        try:
+            sound = b"\x00\x10" * RATE
+            whole = Live.finished(sound)
+            (tmp / "part-1-mic.wav").write_bytes(whole)
+            (tmp / "part-1-remote.wav").write_bytes(Live.header())   # (the recorder stopped right away)
+            (tmp / "part-2-mic.wav").write_bytes(b"")
+            (tmp / "part-2-remote.wav").write_bytes(whole)
+            read = {}
+            nt.read_meeting(tmp, read)
+            self.assertEqual(read, {"part-1-mic.wav": 2 * RATE, "part-1-remote.wav": 0,
+                                    "part-2-mic.wav": 0, "part-2-remote.wav": 2 * RATE})
+            self.assertTrue(nt.all_heard(tmp, read))
+            for name, content in (("part-1-remote.wav", bytes(2 * RATE)),             # (no WAV at all)
+                                  ("part-2-mic.wav", Live.finished(sound, size=RATE))):  # (more than it says)
+                with self.subTest(name):
+                    before = (tmp / name).read_bytes()
+                    (tmp / name).write_bytes(content)
+                    read = {}
+                    nt.read_meeting(tmp, read)
+                    self.assertFalse(nt.all_heard(tmp, read))
+                    (tmp / name).write_bytes(before)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_in_person_has_no_remote_tracks(self, tmp=Path(__file__).resolve().parent / ".work-speakers"):
         import wave
         shutil.rmtree(tmp, ignore_errors=True)
@@ -843,22 +870,323 @@ class MeetingLanguage(unittest.TestCase):
             remote = np.full(RATE * 2, 0.15, np.float32)
         if mic is None:
             mic = np.full(RATE * 2, 0.09, np.float32)
-        dest = self.tmp / "output.md"
+        dest = self.tmp / "Meetings/output.md"   # (never in the recording's own folder)
+        dest.parent.mkdir(exist_ok=True)
         with mock.patch.object(nt, "read_meeting", return_value=(mic, remote, [])):
             self.run_cli("--meeting", str(self.tmp), "--output", str(dest), *args)
-        return dest.read_text()
+        return dest.read_text() if dest.exists() else None
 
-    def live_pass(self, *args):
+    def live_pass(self, *args, named=True, meanwhile=None):
+        """named: the recorder names the folder, as it does before its first part. meanwhile: what
+        happens between two looks, in order (the recorder ends); no clock or recorder needed."""
+        import threading
+        from types import SimpleNamespace
         from unittest import mock
 
+        pointer = self.tmp / "recording"
+        if named:
+            pointer.write_text(f"{self.tmp}\n")
+        steps = iter(meanwhile or [pointer.unlink])
+
+        class Between(threading.Event):
+            def wait(self, timeout=None):
+                next(steps)()
         (self.tmp / "part-1.start").touch()
-        (self.tmp / "speaker-pass").touch()  # the recording is over; no clock or recorder needed
         for name, level, start in (("mic", 0.09, 4), ("remote", 0.15, 1)):
             samples = np.r_[np.zeros(start * RATE), np.full(2 * RATE, level), np.zeros(RATE)]
             (self.tmp / f"part-1-{name}.wav").write_bytes(Live.header() + Live.pcm(samples))
-        with mock.patch.object(nt.signal, "signal"):
+        with mock.patch.object(nt.signal, "signal"), mock.patch.object(nt, "threading", SimpleNamespace(Event=Between)):
             self.run_cli("--live", str(self.tmp), *args)
         self.assertTrue((self.tmp / "live.done").exists())
+
+    # -- what each pass says of its result (bmeet-meeting deletes a recording only on that)
+
+    def proof(self, name):
+        import json
+        return json.loads((self.tmp / name).read_text())
+
+    @staticmethod
+    def sha256(file):
+        import hashlib
+        return hashlib.sha256(file.read_bytes()).hexdigest()
+
+    def fail_block(self, level):
+        """The block whose loudest sample is `level` (in %) cannot be transcribed."""
+        from unittest import mock
+        generate = self.whisper.generate
+        return mock.patch.object(self.whisper, "generate", lambda block, **kwargs: None
+                                 if self.whisper.sample(block) == level else generate(block, **kwargs))
+
+    def test_a_whole_live_transcript_says_so(self):
+        self.setting.write_text("de")
+        self.live_pass()
+        self.assertEqual(self.proof("live.done"), {
+            "complete": True, "sha256": self.sha256(self.tmp / "live.md"),
+            "audio": {"part-1-mic.wav": 2 * 7 * RATE, "part-1-remote.wav": 2 * 4 * RATE}})
+
+    def test_a_live_transcript_that_lacks_a_failed_block_is_not_whole(self):
+        self.setting.write_text("de")
+        with self.fail_block(9):
+            self.live_pass()
+        self.assertIs(self.proof("live.done")["complete"], False)
+        self.assertIn("Sample text.", (self.tmp / "live.md").read_text())
+
+    def test_a_live_transcript_ended_while_the_meeting_records_is_not_whole(self):
+        # (SIGTERM, or a speaker pass started: the recorder still names this folder)
+        self.setting.write_text("de")
+        self.live_pass(meanwhile=[(self.tmp / "speaker-pass").touch])
+        self.assertIs(self.proof("live.done")["complete"], False)
+
+    def test_a_live_transcript_goes_on_when_one_look_at_the_pointer_fails(self):
+        # (an I/O error is no end: the recorder names the folder still, and what it records then counts)
+        from unittest import mock
+        self.setting.write_text("de")
+        pointer, read, broken = self.tmp / "recording", Path.read_text, []
+
+        def read_text(path, *args, **kwargs):
+            if path == pointer and broken:
+                raise OSError(broken.pop(), "Input/output error")
+            return read(path, *args, **kwargs)
+
+        def later():
+            with (self.tmp / "part-1-mic.wav").open("ab") as f:
+                f.write(Live.pcm(np.r_[np.full(2 * RATE, 0.07), np.zeros(RATE)]))
+        with mock.patch.object(Path, "read_text", read_text):
+            self.live_pass(meanwhile=[lambda: broken.append(5), later, pointer.unlink])
+        self.assertIn(7, [level for level, _ in self.whisper.spoken])
+        self.assertIs(self.proof("live.done")["complete"], True)
+
+    def test_a_live_transcript_that_never_saw_the_pointer_is_not_whole(self):
+        # (the recorder could not write it: the wait for it ends, and nothing says the recording did)
+        from unittest import mock
+        self.setting.write_text("de")
+        with mock.patch.object(nt, "LIVE_START", -1):
+            self.live_pass(named=False)
+        self.assertIs(self.proof("live.done")["complete"], False)
+
+    def append(self, name, sound=b"\x00\x10" * 1200):
+        """75 ms more of sound in a track's file (made, with its header, if it is not there)."""
+        file = self.tmp / name
+        with file.open("ab") as f:
+            f.write(sound if file.stat().st_size else Live.header() + sound)
+
+    def while_transcribed(self, then, level=None):
+        """`then` happens while the first block is transcribed (level: the first whose loudest
+        sample is that, in %)."""
+        from unittest import mock
+        generate, steps = self.whisper.generate, [then]
+
+        def go(block, **kwargs):
+            if steps and level in (None, self.whisper.sample(block)):
+                steps.pop()()
+            return generate(block, **kwargs)
+        return mock.patch.object(self.whisper, "generate", go)
+
+    def test_sound_a_live_transcript_did_not_read_makes_it_not_whole(self):
+        from contextlib import nullcontext
+        self.setting.write_text("de")
+        pointer, mic = self.tmp / "recording", self.tmp / "part-1-mic.wav"
+
+        def unreadable():
+            self.append(mic.name)
+            mic.chmod(0)
+            pointer.unlink()
+
+        def last():   # (one more phrase, and the recorder ends: the last look reads it)
+            self.append(mic.name, Live.pcm(np.r_[np.full(2 * RATE, 0.07), np.zeros(RATE)]))
+            pointer.unlink()
+        for case, during, meanwhile, whole in (
+                ("the end", None, [last], True),
+                ("a header only", lambda: self.append("part-2-mic.wav", b""), [last], True),
+                ("written after the last look", lambda: self.append(mic.name), [last], False),
+                ("not readable at the last look", None, [unreadable], False),
+                ("the next part, without its start", lambda: self.append("part-2-mic.wav"), [last], False),
+                ("a part after a gap", lambda: self.append("part-7-remote.wav"), [last], False)):
+            with self.subTest(case):
+                for file in self.tmp.glob("part-*"):
+                    file.unlink()
+                self.whisper.spoken.clear()
+                with self.while_transcribed(during, 7) if during else nullcontext():
+                    self.live_pass(meanwhile=meanwhile)
+                if meanwhile == [last]:
+                    self.assertIn(7, [level for level, _ in self.whisper.spoken])
+                self.assertIs(self.proof("live.done")["complete"], whole)
+
+    def test_a_live_transcript_that_lacks_an_unreadable_track_is_not_whole(self):
+        self.setting.write_text("de")
+        write = Path.write_bytes
+        from unittest import mock
+        for part, bad, whole in ((b"", b"", True), (Live.header(), b"", True), (b"", bytes(100), False),
+                                 (b"RIFX", bytes(100), False)):
+            with self.subTest(part=part[:4], bad=len(bad)), \
+                    mock.patch.object(Path, "write_bytes", lambda f, data: write(
+                        f, part + bad if f.name == "part-1-remote.wav" else data)):
+                self.live_pass()
+                self.assertIs(self.proof("live.done")["complete"], whole)
+
+    def test_a_live_transcript_of_parts_says_whether_each_was_read(self):
+        # The first part's track cannot be read, the second one's can: what is missing stays missing
+        self.setting.write_text("de")
+        (self.tmp / "part-2.start").touch()
+        (self.tmp / "part-2-mic.wav").write_bytes(Live.header() + Live.pcm(np.full(RATE, 0.09)))
+        self.live_pass()
+        self.assertIs(self.proof("live.done")["complete"], True)
+        from unittest import mock
+        write = Path.write_bytes
+        with mock.patch.object(Path, "write_bytes", lambda f, data: write(
+                f, bytes(100) if f.name == "part-1-mic.wav" else data)):
+            self.live_pass()
+        self.assertIs(self.proof("live.done")["complete"], False)
+
+    def test_a_speaker_pass_names_the_transcript_it_wrote(self):
+        self.setting.write_text("de")
+        self.speaker_pass()
+        out = self.tmp / "Meetings/output.md"
+        self.assertEqual(self.proof("speaker-done"),
+                         {"file": str(out), "audio": {}, "complete": True, "sha256": self.sha256(out)})
+
+    def test_a_speaker_pass_that_wrote_next_to_an_edit_names_that_file(self):
+        self.setting.write_text("de")
+        out = self.tmp / "Meetings/output.md"
+        out.parent.mkdir()
+        out.write_text("before")
+        generate = self.whisper.generate
+
+        def edited(block, **kwargs):
+            import os
+            out.write_text("mine")
+            os.utime(out, ns=(1, 1))
+            return generate(block, **kwargs)
+        from unittest import mock
+        with mock.patch.object(self.whisper, "generate", edited):
+            self.assertEqual(self.speaker_pass(), "mine")
+        beside = self.tmp / "Meetings/output-speakers.md"
+        self.assertEqual(self.proof("speaker-done"),
+                         {"file": str(beside), "audio": {}, "complete": True, "sha256": self.sha256(beside)})
+
+    def test_a_speaker_pass_that_lacks_a_failed_block_is_not_whole(self):
+        self.setting.write_text("de")
+        with self.fail_block(9):
+            self.assertIsNone(self.speaker_pass())
+        self.assertIn("Sample text.", (self.tmp / "output.md").read_text())   # (in the recording: see below)
+        self.assertIs(self.proof("speaker-done")["complete"], False)
+
+    def test_a_speaker_pass_is_whole_only_with_every_sample_of_the_recording(self):
+        # (the real files, decoded by ffmpeg: the recorder's own format comes out to the last sample)
+        from contextlib import nullcontext
+        from unittest import mock
+        self.setting.write_text("de")
+        sound = Live.pcm(np.full(2 * RATE, 0.09))
+        whole = Live.finished(sound)
+        decode = nt.decode_all
+
+        def short(path):   # (75 ms are missing at the end)
+            samples = decode(path)
+            return samples[:-1200] if path.name == "part-1-mic.wav" else samples
+        other_rate = whole.replace(RATE.to_bytes(4, "little"), (48000).to_bytes(4, "little"), 1)
+        for case, mic, during, decoder, expected in (
+                ("the end", whole, None, None, True),
+                ("sizes not final (a recorder that crashed)", Live.header() + sound, None, None, True),
+                ("a header only", Live.header(), None, None, True),
+                ("an empty file", b"", None, None, True),
+                ("75 ms short", whole, None, short, False),
+                ("more than its header says", Live.finished(sound, size=RATE), None, None, False),
+                ("no WAV", bytes(2 * RATE), None, None, False),
+                ("another format", other_rate, None, None, False),
+                ("written while it ran", whole, lambda: self.append("part-1-mic.wav"), None, False),
+                ("a part made while it ran", whole, lambda: self.append("part-4-mic.wav"), None, False),
+                ("a header made while it ran", whole, lambda: self.append("part-4-mic.wav", b""), None, True)):
+            with self.subTest(case):
+                for file in self.tmp.glob("part-*"):
+                    file.unlink()
+                (self.tmp / "part-1-mic.wav").write_bytes(mic)
+                (self.tmp / "part-1-remote.wav").write_bytes(Live.finished(Live.pcm(np.full(2 * RATE, 0.15))))
+                with self.while_transcribed(during) if during else nullcontext(), \
+                        mock.patch.object(nt, "decode_all", decoder or decode):
+                    self.run_cli("--meeting", str(self.tmp), "--output", str(self.tmp / "output.md"))
+                self.assertIs(self.proof("speaker-done")["complete"], expected)
+
+    def real_pass(self, out, during=lambda: None):
+        """The speaker pass of a whole recording as bmeet-meeting starts it, `during` done while it
+        transcribes: what it notified, (title, ok, the file it names)."""
+        from unittest import mock
+        for name, level in (("mic", 0.09), ("remote", 0.15)):
+            (self.tmp / f"part-1-{name}.wav").write_bytes(Live.finished(Live.pcm(np.full(2 * RATE, level))))
+        with self.while_transcribed(during), mock.patch.object(nt, "notify") as notify, \
+                mock.patch.object(nt, "diarize", return_value=([Turn(0, 2, 0)], {0: [1.0, 0.0]}, {})):
+            self.run_cli("--meeting", str(self.tmp), "--output", str(out), "--voices", str(self.tmp / "voices"),
+                         "--notify")
+        return [(title, ok, body[-1]) for ok, body, title in (call.args for call in notify.call_args_list)]
+
+    def test_a_speaker_pass_that_is_not_whole_replaces_nothing(self):
+        # On a Mac the live transcript is there already, and may have more: what the pass did hear
+        # stays in the recording, marked, and nobody is told that the speakers are identified
+        from contextlib import nullcontext
+        from unittest import mock
+        self.setting.write_text("de")
+        done = "Meeting speakers identified"
+        saved = "# M\n\n## Transcript\n\n### You\n\nall of the words\n"
+        for case, mac, live, whole in (("whole", True, saved, True), ("whole, no live text", True, None, True),
+                                       ("a failed block", True, saved, False),
+                                       ("a failed block, no live text", True, None, False),
+                                       ("a failed block on Linux", False, saved, False)):
+            with self.subTest(case):
+                out = self.tmp / case / "output.md"
+                voices = self.tmp / "voices/meetings/output.json"
+                out.parent.mkdir()
+                voices.unlink(missing_ok=True)
+                if live:
+                    out.write_text(live)
+                with nullcontext() if whole else self.fail_block(9), mock.patch.object(nt, "MAC", mac):
+                    notes = self.real_pass(out)
+                proof = self.proof("speaker-done")
+                self.assertIs(proof["complete"], whole)
+                self.assertEqual(self.sha256(self.tmp / proof["file"]), proof["sha256"])
+                self.assertIn("Sample text.", (self.tmp / proof["file"]).read_text())
+                if whole or not mac:
+                    self.assertEqual((proof["file"], notes), (str(out), [(done, True, str(out))]))
+                    self.assertTrue(voices.exists())
+                    self.assertNotIn("Incomplete", out.read_text())
+                    continue
+                self.assertEqual((proof["file"], notes), ("output.md", []))   # (still found once the recording moves)
+                self.assertEqual(out.read_text() if out.exists() else None, live)
+                self.assertEqual([f.name for f in out.parent.iterdir()], ["output.md"] if live else [])
+                self.assertFalse(voices.exists())    # (of the voices in another file than the saved one)
+                head, _, _ = (self.tmp / "output.md").read_text().partition("\n## Transcript\n")
+                self.assertIn("- **Incomplete:** ", head)
+
+    def test_a_speaker_pass_never_replaces_what_is_next_to_an_edit(self):
+        # The transcript was edited while the pass ran, and its place next to it is taken
+        self.setting.write_text("de")
+        for name, beside, before in (("output.md", "output-speakers.md", "before"),
+                                     ("output-speakers.md", None, "before"),
+                                     ("output-speakers.md", None, "mine")):   # (edited before the pass, not during it)
+            with self.subTest(name, before=before):
+                out = self.tmp / f"{before} {name}" / name
+                out.parent.mkdir()
+                out.write_text(before)
+                texts = {name: "mine"}
+                if beside:
+                    texts[beside] = "mine too"
+                    (out.parent / beside).write_text("mine too")
+
+                def edit(out=out, before=before):
+                    import os
+                    if before != "mine":
+                        out.write_text("mine")
+                        os.utime(out, ns=(1, 1))
+                self.assertEqual(self.real_pass(out, edit), [])
+                self.assertEqual({f.name: f.read_text() for f in out.parent.iterdir()}, texts)
+                proof = self.proof("speaker-done")
+                self.assertEqual((proof["file"], proof["complete"]), (name, True))
+                self.assertIn("Sample text.", (self.tmp / name).read_text())
+                self.assertNotIn("Incomplete", (self.tmp / name).read_text())
+
+    def test_a_speaker_pass_that_cannot_leave_its_proof_still_succeeds(self):
+        self.setting.write_text("de")
+        (self.tmp / "speaker-done").mkdir()
+        self.assertIn("Sample text.", self.speaker_pass())   # (its exit code is 0: run_cli)
+        self.assertEqual(list((self.tmp / "speaker-done").iterdir()), [])
 
     def test_fixed_setting_applies_to_both_speaker_tracks_without_detection(self):
         (self.config / "languages").write_text("en ru")
@@ -1159,6 +1487,11 @@ class Live(unittest.TestCase):
         return (b"RIFF\0\0\0\0WAVEfmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little")
                 + (1).to_bytes(2, "little") + RATE.to_bytes(4, "little") + (2 * RATE).to_bytes(4, "little")
                 + (2).to_bytes(2, "little") + (16).to_bytes(2, "little") + b"data\0\0\0\0")
+
+    @classmethod
+    def finished(cls, sound: bytes, size: int | None = None) -> bytes:  # as both recorders leave it at the end
+        size = len(sound) if size is None else size
+        return b"RIFF" + (size + 36).to_bytes(4, "little") + cls.header()[8:40] + size.to_bytes(4, "little") + sound
 
     @staticmethod
     def pcm(x: np.ndarray) -> bytes:

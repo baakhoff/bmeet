@@ -67,6 +67,7 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
     private var liveRow = NSView()
     private(set) var speakersBox = NSButton()
     private(set) var voicesBox = NSButton()
+    private(set) var videoSoundPopup = NSPopUpButton()
     // Languages
     private(set) var dictationPopup = NSPopUpButton()
     private(set) var search = NSSearchField()
@@ -503,6 +504,20 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         views.append(liveRow)
         gaps.append((liveRow, 14))
         add(featureBoxes[.meetings]!, L("Records your microphone and what your Mac plays, and saves a transcript of the call with who said what."))
+        gaps[gaps.count - 1].1 = 6
+        videoSoundPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        for (sound, title) in [(VideoSound.app, L("The window's application")), (.system, L("Everything this Mac plays"))] {
+            videoSoundPopup.addItem(withTitle: title)
+            videoSoundPopup.lastItem?.representedObject = sound.rawValue
+        }
+        videoSoundPopup.target = self
+        videoSoundPopup.action = #selector(videoSoundChanged)
+        let videoLine = NSStackView(views: [NSTextField(labelWithString: L("Sound of a meeting with video:")), videoSoundPopup])
+        videoLine.spacing = 8
+        let videoRow = indent(videoLine)
+        let videoNote = indent(caption(L("With your microphone: what the window's application plays, in its other windows and tabs too, or what every application on this Mac plays."), width: width))
+        views += [videoRow, videoNote]
+        gaps += [(videoRow, 4), (videoNote, 14)]
         add(featureBoxes[.inPersonMeetings]!, L("Records only your microphone, for a meeting in the room, and tells the voices on it apart."))
         add(speakersBox, L("Meeting transcripts get Person 1, Person 2, … instead of only You and Remote. The meeting audio stays in memory until that is done."))
         add(voicesBox, L("Later meetings call the people you named by their names. BMeet keeps a voice fingerprint of each: biometric data about other people, so turn it on only where that is fine. Turning it off forgets them all."))
@@ -531,6 +546,16 @@ final class SettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSTab
         liveRow.isHidden = !Feature.dictation.isOn
         speakersBox.state = Settings.speakers ? .on : .off
         voicesBox.state = Settings.rememberVoices ? .on : .off
+        let sound = Settings.videoSound.rawValue
+        videoSoundPopup.select(videoSoundPopup.itemArray.first { $0.representedObject as? String == sound })
+        videoSoundPopup.isEnabled = Feature.meetings.isOn
+    }
+
+    /// (a meeting with video that runs keeps the sound it started with)
+    @objc private func videoSoundChanged() {
+        guard let sound = videoSoundPopup.selectedItem?.representedObject as? String else { return }
+        Settings.set("video-audio", sound)
+        app.settingsChanged()
     }
 
     @objc private func featureChanged(_ sender: NSButton) {

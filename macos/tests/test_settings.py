@@ -53,7 +53,7 @@ CYRILLIC = re.compile("[а-яА-Я]")
 # The menu items and shortcuts of each feature: what turning it off must remove, and only that
 FEATURE_ITEMS = {
     "dictation": ({"Dictate", "Dictate to Clipboard", "Dictation Language"}, {"dictate", "dictate-clipboard", "language"}),
-    "meetings": ({"Start Meeting"}, {"meeting"}),
+    "meetings": ({"Start Meeting", "Start Meeting with Video…"}, {"meeting"}),
     "in-person-meetings": ({"Start In-Person Meeting"}, {"meeting-in-person"}),
     "file-transcription": ({"Transcribe a File…"}, set()),
 }
@@ -1642,6 +1642,110 @@ class Panel(Base):
                 self.assertEqual(self.f.run("--panel-check", *items, check=False).returncode, 2)
 
 
+class VideoMeetings(Base):
+    """Settings → Features → the sound of a meeting with video, and what the menu says about one."""
+    APP, SYSTEM = "The window's application", "Everything this Mac plays"
+
+    def sound(self, *acts: str) -> dict:
+        return self.f.act("page:features", *acts)["video_audio"]
+
+    def test_the_applications_sound_unless_the_file_says_system(self) -> None:
+        self.assertEqual(self.sound(), {"chosen": "app", "popup": [self.APP, self.SYSTEM], "enabled": True})
+        self.assertIsNone(self.f.get("video-audio"))            # (looking at the page writes nothing)
+        for word, chosen in (("app", "app"), ("system", "system"), ("SYSTEM", "app"), ("both", "app"), ("", "app"),
+                             ("system app", "app")):
+            with self.subTest(word=word):
+                self.f.set("video-audio", word)
+                self.assertEqual(self.sound()["chosen"], chosen)
+
+    def test_each_choice_writes_its_word(self) -> None:
+        self.assertEqual(self.sound("video-audio:system")["chosen"], "system")
+        self.assertEqual(self.f.get("video-audio"), "system")
+        self.assertEqual(self.sound()["chosen"], "system")
+        self.assertEqual(self.sound("video-audio:app")["chosen"], "app")
+        self.assertEqual(self.f.get("video-audio"), "app")
+
+    def test_the_page_follows_the_file_and_the_switch(self) -> None:
+        self.assertEqual(self.sound("set:video-audio=system")["chosen"], "system")
+        self.assertFalse(self.sound("feature:meetings")["enabled"])
+
+    def test_the_page_says_what_each_records(self) -> None:
+        texts = " ".join(self.f.act("page:features")["texts"])
+        for words in ("other windows and tabs", "microphone", "every application"):
+            self.assertIn(words, texts)
+        self.f.set("interface-language", "ru")
+        popup = self.sound()["popup"]
+        self.assertEqual(len(popup), 2)
+        for title in popup:
+            self.assertRegex(title, CYRILLIC)
+
+    def said(self, video: dict, meeting: str = "idle", name: str = "2026-01-02_0304", lang: str = "en") -> dict[str, bool]:
+        run = self.f.root / "run/bmeet"
+        run.mkdir(parents=True, exist_ok=True)
+        (run / "meeting-video").write_text(json.dumps(video))
+        (run / "meeting-toggle.started").write_text(name + "\n")
+        status = self.f.root / "status.json"
+        status.write_text(json.dumps({"meeting": meeting, "meeting_title": "Meeting"}))
+        out = self.f.menu("--status", str(status), "--lang", lang)
+        self.assertEqual(out["untranslated"], [])
+        self.icon = out["icon"]
+        return {i["title"]: i["enabled"] for i in out["menu"] if i["title"] != "-"}
+
+    def test_the_menu_says_how_the_video_is_doing(self) -> None:
+        name = "2026-01-02_0304"
+        on = {"name": name, "state": "recording", "sound": "app"}
+        app, mac = "Recording a window and its application's sound", "Recording a window and everything this Mac plays"
+        menu = self.said(on, "recording")
+        self.assertEqual((menu.get(app), self.icon), (False, "video.fill"))
+        self.assertNotIn("Start Meeting with Video…", menu)
+        self.assertIn("Stop Meeting", menu)
+        self.assertEqual(self.said(dict(on, sound="system"), "recording").get(mac), False)
+        self.assertEqual(self.said(on, "paused").get("The video is paused"), False)
+        self.assertEqual(self.icon, "pause.circle")
+        # a meeting without a video, after a video one that never got to say it ended
+        menu = self.said(on, "recording", name="2026-01-02_0405")
+        self.assertEqual((app in menu, self.icon), (False, "record.circle.fill"))
+        self.assertNotIn(app, self.said(on, "idle"))
+
+        self.assertEqual(self.said({"name": name, "state": "saving"}).get("Saving the meeting's video…"), False)
+        self.assertEqual(self.icon, "film")
+        movie, show = self.f.root / "2026-01-02_0304-meeting.mp4", "Show the Last Video in Finder"
+        self.assertNotIn(show, self.said({"name": name, "state": "saved", "file": str(movie)}))   # (moved away)
+        movie.touch()
+        self.assertEqual(self.said({"name": name, "state": "saved", "file": str(movie)}).get(show), True)
+        self.assertEqual(self.icon, "mic")
+        parts = "The video was not saved: Show Its Parts"
+        self.assertEqual(self.said({"name": name, "state": "failed", "folder": str(self.f.root), "why": "x"}).get(parts), True)
+        self.assertEqual(self.said({"name": name, "state": "empty"}).get("The last meeting's video has no picture"), False)
+        # the ones before are still being saved while the next one records, however many
+        saving, parts_of = "Saving the meeting's video…", {"state": "failed", "folder": str(self.f.root), "why": "x"}
+        menu = self.said(dict(on, earlier=[{"name": "a", "state": "saving"}]), "recording")
+        self.assertEqual((menu.get(app), menu.get("Saving the meeting's video…")), (False, False))
+        done = {"name": "b", "state": "saved", "file": str(movie)}
+        menu = self.said(dict(on, earlier=[done, {"name": "a", "state": "saving"}]), "recording")
+        self.assertEqual((menu.get(app), menu.get(saving), menu.get(show)), (False, False, True))
+        # one that was not saved is not hidden by a newer one that was
+        menu = self.said({"name": name, "state": "saved", "file": str(movie), "earlier": [dict(done, name="b"), dict(parts_of, name="a")]})
+        self.assertEqual((menu.get(show), menu.get(parts), saving in menu), (True, True, False))
+        # a movie that lacks something says so, and leads to its parts
+        partial, lacks = {"name": name, "state": "partial", "file": str(movie), "folder": str(self.f.root), "why": "x"}, \
+            "The last video is not complete: Show Its Parts"
+        menu = self.said(partial)
+        self.assertEqual((menu.get(show), menu.get(lacks), parts in menu), (True, True, False))
+        menu = self.said({"name": name, "state": "saved", "file": str(movie), "earlier": [dict(partial, name="a")]})
+        self.assertEqual((list(menu).count(show), menu.get("A video is not complete: Show Its Parts")), (1, True))
+        self.said(dict(partial, earlier=[dict(partial, name="a")]), lang="ru")
+        for state in (on, {"name": name, "state": "saving"}, {"name": name, "state": "saved", "file": str(movie)},
+                      {"name": name, "state": "failed", "folder": str(self.f.root)}, {"name": name, "state": "empty"}):
+            self.said(state, "recording" if state is on else "idle", lang="ru")
+
+    def test_a_check_never_records(self) -> None:
+        # (without every stand-in a meeting would use the real microphone, or the real folders)
+        p = self.f.run("--video-check", "start", "pick:window", check=False)
+        self.assertEqual((p.returncode, p.stdout), (2, ""))
+        self.assertIn("BMEET_RECORD_MIC_FILE", p.stderr)
+
+
 class Options(Base):
     def test_unknown_options_end_with_2(self) -> None:
         for args in (["--nope"], ["--lang", "ru"], ["--settings-check"], ["--menu-check", "--lang", "de"],
@@ -1865,6 +1969,16 @@ class Translations(unittest.TestCase):
         info = plistlib.loads((MACOS / "app/Info.plist").read_bytes())
         self.assertEqual(info["CFBundleLocalizations"], ["en", "ru"])
         self.assertEqual(info["CFBundleDevelopmentRegion"], "en")
+
+    def test_macos_says_what_a_meeting_with_video_keeps(self) -> None:
+        english = plistlib.loads((MACOS / "app/Info.plist").read_bytes())
+        russian = strings(MACOS / "app/ru.lproj/InfoPlist.strings")
+        for table, window, video in ((english, "window you choose", "video"), (russian, "окно, которое вы", "видео")):
+            with self.subTest(video=video):
+                self.assertIn(window, table.get("NSScreenCaptureUsageDescription", ""))
+                # the sound of such a meeting stays in its movie: "in memory only" is not true of it
+                self.assertIn(video, table["NSAudioCaptureUsageDescription"])
+                self.assertIn(video, table["NSDocumentsFolderUsageDescription"])
 
     def test_the_installer_puts_them_in_before_signing(self) -> None:
         text = (MACOS / "install.sh").read_text()

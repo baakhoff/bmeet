@@ -2,6 +2,10 @@
 """bmeet-meeting - meetings on macOS: what voxtype and voxtype-meeting-toggle do on Linux.
 
   bmeet-meeting start|stop|toggle [--in-person]   (in person: microphone only, split by voice)
+  bmeet-meeting start --video SOCKET --sound app|system
+                                                  an online meeting whose window BMeet.app records
+                                                  (below). Exit status 3 when another meeting is on
+                                                  or a start or stop runs: nothing was started
   bmeet-meeting pause|resume
   bmeet-meeting delete [--force] [--] ID          forget a meeting (its Markdown copy stays)
   bmeet-meeting export [--format markdown|text] [--output FILE] [...] [--] ID
@@ -44,6 +48,14 @@ BMeet does all of it, with the same pieces:
   meeting-toggle.started only once the meeting is saved and its speaker pass has started: a stop
   cut short in between (a Ctrl+C, a logout) leaves both, and the next stop or start finishes
   that meeting before anything else, into the same file and the same index row.
+- A video meeting (start --video) is recorded in the same way, with two differences. BMeet.app has
+  the window the user chose, and bmeet-record records only while it is connected to it: when the
+  window is gone, the recorder ends, and so does the meeting. And the other side is the sound of
+  the window's application (--sound app: the Mac's other sound is not recorded at all) or all the
+  Mac plays (--sound system). BMeet.app writes the picture into NAME-video next to the index, on
+  the disk; a stop copies the sound there, and `bmeet-record movie` makes one MP4 of both, next to
+  the transcript, in a unit of its own (no lock is held meanwhile). The folder is deleted then, or
+  kept when the movie could not be made. meeting-video in the runtime folder says how it is doing.
 - The meetings are listed in ~/.local/share/bmeet/meetings/index.db, with the columns of
   voxtype's index, so bmeet-ctl and the BMeet app read both alike.
 The state goes where bmeet-ctl looks for voxtype's: $XDG_RUNTIME_DIR/bmeet/meeting_state
@@ -69,6 +81,7 @@ import filecmp
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import sqlite3
@@ -78,6 +91,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -114,6 +128,12 @@ LIVE_WAIT = 60               # seconds the live transcript may take for its last
 TRACKS_WAIT = float(os.environ.get("BMEET_TRACKS_WAIT") or 10)   # seconds bmeet-record may take to start
 #   the devices (a Bluetooth microphone); one older than part-N.tracks costs a start that long (tests: less)
 PASS_GRACE = 60              # seconds a speaker-pass marker counts as busy before its unit's pid file is there
+UNIT_WAIT = 15               # seconds a unit may take to start its command (a busy Mac); then it is ended
+VIDEO_FILE = RUN / "meeting-video"   # JSON: how the videos of the last meetings are doing (set_video)
+REPORTS = 8                          # (how many of them it tells about)
+SOUNDS = ("app", "system")   # a video meeting's other side: the window's application, or all the Mac plays
+ANOTHER = 3                  # a video meeting's start that found another meeting on, or a start or stop running
+VIDEO_START = "start with video"     # what HOLDER says while such a start runs
 PROG = "bmeet-meeting"
 
 
@@ -223,23 +243,40 @@ def unit_active(name: str) -> bool:
 
 def unit_start(name: str, cmd: list[str], after: list[str] | None = None, nice: int = 0) -> bool:
     """Start `cmd` as the unit `name` (detached; its output goes to RUN/units/NAME.log). `after`:
-    a command run when it has ended, however it ended (systemd's ExecStopPost)."""
+    a command run when it has ended, however it ended (systemd's ExecStopPost). True once `cmd` runs
+    (it may be over by now, `after` and all). False when it could not be started: it does not run
+    later either, nor does `after`, and what called this says so."""
     UNITS.mkdir(mode=0o700, parents=True, exist_ok=True)
     if unit_active(name):
         unit_stop(name)
     argv = [PYTHON, "-I", str(Path(__file__).resolve()), "run-unit", name, "--nice", str(nice)]
     if after:
         argv += ["--after", json.dumps(after)]
-    argv += ["--", *cmd]
-    with open(UNITS / f"{name}.log", "ab") as out:
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
-    for _ in range(250):   # (the unit writes its pid file itself)
-        if unit_pid(name) == proc.pid:
-            return True
-        if proc.poll() is not None:
-            return False
-        time.sleep(0.02)
-    return proc.poll() is None
+    # (the unit says so here: the pid file of a command that ends at once is gone again before anyone
+    # looks for it, and that of one that cannot be run was there too)
+    said, says = os.pipe()
+    argv += ["--began", str(says), "--", *cmd]
+    try:
+        with open(UNITS / f"{name}.log", "ab") as out:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True,
+                                    pass_fds=(says,))
+        os.close(says)
+        says = -1
+        if select.select([said], [], [], UNIT_WAIT)[0]:
+            return os.read(said, 1) != b""      # (nothing: the unit ended without running it)
+    finally:
+        os.close(said)
+        if says >= 0:
+            os.close(says)
+    log(f"unit {name} did not start its command in {UNIT_WAIT} s: ending it")
+    with contextlib.suppress(ProcessLookupError, PermissionError):   # (the command too, if it has just started)
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
+    pid_file = UNITS / f"{name}.pid"
+    if read_first_line(pid_file) == str(proc.pid):
+        pid_file.unlink(missing_ok=True)
+    return False
 
 
 def unit_stop(name: str, sig: int = signal.SIGINT, timeout: float = 15.0) -> None:
@@ -264,22 +301,29 @@ def unit_stop(name: str, sig: int = signal.SIGINT, timeout: float = 15.0) -> Non
 
 
 def run_unit(argv: list[str]) -> int:
-    """run-unit NAME [--nice N] [--after JSON] -- CMD...: the unit itself. Passes SIGINT/SIGTERM
-    on to CMD, waits for it, runs --after (with CMD's exit status in BMEET_UNIT_STATUS: negative
-    for a signal, as Python gives it), removes its pid file."""
+    """run-unit NAME [--nice N] [--after JSON] [--began FD] -- CMD...: the unit itself. Starts CMD, says
+    on FD that it runs, passes SIGINT/SIGTERM on to it, waits for it, runs --after (with CMD's exit
+    status in BMEET_UNIT_STATUS: negative for a signal, as Python gives it), removes its pid file."""
     name, rest = argv[0], argv[1:]
-    nice, after = 0, None
+    nice, after, began = 0, None, None
     while rest and rest[0] != "--":
         if rest[0] == "--nice":
             nice, rest = int(rest[1]), rest[2:]
         elif rest[0] == "--after":
             after, rest = json.loads(rest[1]), rest[2:]
+        elif rest[0] == "--began":
+            began, rest = int(rest[1]), rest[2:]
         else:
             return 2
     cmd = rest[1:]
     pid_file = UNITS / f"{name}.pid"
     pid_file.write_text(f"{os.getpid()}\n")
-    child = subprocess.Popen(cmd, preexec_fn=(lambda: os.nice(nice)) if nice else None)
+    try:
+        child = subprocess.Popen(cmd, preexec_fn=(lambda: os.nice(nice)) if nice else None)
+    except OSError as exc:   # (no such program: unit_start hears nothing on FD, and says that there is no unit)
+        log(f"unit {name} could not run its command: {exc}")
+        pid_file.unlink(missing_ok=True)
+        return 127
     stopping = {"sig": None}
 
     def forward(sig, _frame):
@@ -290,6 +334,10 @@ def run_unit(argv: list[str]) -> int:
             pass
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, forward)
+    if began is not None:   # (only now: what hears it may stop the unit at once, and that must reach CMD)
+        with contextlib.suppress(OSError):   # (what started it may be gone)
+            os.write(began, b"1")
+        os.close(began)
     code = child.wait()
     print(f"{PROG}: unit {name} ended with status {code}", file=sys.stderr, flush=True)
     if after:
@@ -376,12 +424,13 @@ def drop_ramdisk() -> None:
 
 def cleanup() -> int:
     """Recordings no stop and no speaker pass works on any more (a crash, a stop from elsewhere):
-    leftovers(); then the RAM disk. It waits for a meeting start or stop that is running: the
-    recording being started or stopped has no unit for a moment."""
+    leftovers(); then the RAM disk, and the movies still to be made. It waits for a meeting start or
+    stop that is running: the recording being started or stopped has no unit for a moment."""
     RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(LOCK, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with holding("cleanup"):
+            unfinished_movies()   # (first: a recording kept for its movie's sound can go then)
             leftovers()
             drop_ramdisk()
     return 0
@@ -400,6 +449,17 @@ def holding(what: str):
     finally:
         if read_first_line(HOLDER).split(" ")[0] == str(os.getpid()):
             HOLDER.unlink(missing_ok=True)
+
+
+def lock_holder() -> str:
+    """What the process that holds meeting.lock does with it (holding's `what`); "" when that is not
+    known: it has not said so yet, or could not, or the line is that of a process that was killed."""
+    pid, _, what = read_first_line(HOLDER).partition(" ")
+    try:
+        os.kill(int(pid), 0)
+    except (ValueError, OverflowError, ProcessLookupError, PermissionError):
+        return ""
+    return what
 
 
 def lock_held() -> bool:
@@ -436,7 +496,7 @@ def would_lose() -> bool:
             if unit_active(unit) or not (UNITS / f"{unit}.pid").exists() \
                     and time.time() - marker.stat().st_mtime < PASS_GRACE:
                 return True
-    return False
+    return any(unit_active(movie_unit(video_name(d))) for d in SPARE_DIR.glob("*-video"))   # (a movie being made)
 
 
 def busy() -> int:
@@ -547,16 +607,18 @@ def release(args: list[str]) -> int:
 
 def recording_name(minute: str) -> str:
     name, n = minute, 1
-    while (AUDIO_ROOT / name).exists() or unit_active(f"bmeet-speakers-{name}"):
+    while (AUDIO_ROOT / name).exists() or unit_active(f"bmeet-speakers-{name}") or video_folder(name).exists():
         n += 1
         name = f"{minute}-{n}"
     return name
 
 
-def start(in_person: bool) -> int:
+def start(in_person: bool, video: tuple[str, str] | None = None) -> int:
+    """`video`: the socket on which BMeet.app offers the window the user chose, and the sound that
+    goes with it (video_args). Such a start answers 0 only when this meeting records."""
     if meeting_state() in ("recording", "paused"):
         log("a meeting is already being recorded")
-        return 0
+        return ANOTHER if video else 0
     if unsaved(read_first_line(STAMP_FILE)):   # (before the index and cleanup_stale() see it as over)
         stop()
     now = time.time()
@@ -579,6 +641,14 @@ def start(in_person: bool) -> int:
             remove_recording(folder)
             notify(tr("Meeting NOT started"), tr("The meeting audio would not be in RAM"), ok=False)
             return 1
+    if video:
+        try:   # (on the Mac's disk: an hour of video would fill the RAM disk)
+            video_folder(name).mkdir(mode=0o700, parents=True)
+        except OSError as exc:
+            log(f"no folder for the video: {exc}")
+            remove_recording(folder)
+            notify(tr("Meeting NOT started"), tr("The meeting recorder did not start"), ok=False)
+            return 1
     (folder / "meeting.json").write_text(json.dumps({"title": title, "started": int(now), "in_person": in_person}) + "\n")
     mid = str(uuid.uuid4())
     with db() as con:
@@ -589,9 +659,11 @@ def start(in_person: bool) -> int:
     set_state("recording")
     rec = [str(bmeetmac.helper("bmeet-record")), "meeting", str(folder), "--state", str(STATE_FILE),
            "--pointer", str(POINTER)] + (["--mic-only"] if in_person else [])
+    if video:
+        rec += ["--window", video[0], "--sound", video[1], "--video", str(video_folder(name))]
     # (bmeet-record ends by itself only when the meeting stops: `recorder-ended` handles a recorder that died)
     if not unit_start("bmeet-meeting-audio", rec, after=[PYTHON, "-I", str(Path(__file__).resolve()),
-                                                         "recorder-ended", name]):
+                                                         "recorder-ended", name]) and not video:
         set_state("idle")
         with db() as con:
             con.execute("DELETE FROM meetings WHERE id = ?", (mid,))
@@ -599,6 +671,25 @@ def start(in_person: bool) -> int:
         notify(tr("Meeting NOT started"), tr("The meeting recorder did not start"), ok=False)
         return 1
     failed = failed_tracks(folder)
+    if video and not records(folder):
+        # (BMeet.app no longer offers the window, or the recorder hangs, or it ended at once)
+        log(f"the recorder of {name} does not record: not starting the meeting")
+        set_state("idle")          # (first: recorder-ended waits for meeting.lock, and finds no meeting then)
+        unit_stop("bmeet-meeting-audio")
+        drop_pointer(folder)
+        STAMP_FILE.unlink(missing_ok=True)
+        given_back(video_folder(name))
+        remove_video(name)         # (first: a recording is not deleted before its movie has its sound)
+        kept = remove_recording(folder)      # (it may have heard something before that)
+        with db() as con:
+            if kept is None:
+                con.execute("DELETE FROM meetings WHERE id = ?", (mid,))
+            else:
+                con.execute("UPDATE meetings SET ended_at = ? WHERE id = ?", (int(time.time()), mid))
+        drop_ramdisk()
+        notify(tr("Meeting NOT started"), tr("The meeting recorder did not start") + (f"\n{kept_note(kept)}" if kept else ""),
+               ok=False)
+        return 1
     if "mic" in failed and (in_person or "remote" in failed):
         # (the microphone is all an in-person meeting records, and online neither track started:
         # there is nothing to start)
@@ -611,6 +702,8 @@ def start(in_person: bool) -> int:
             # would take the title, and the window could pair it with the transcript of the
             # meeting started again in that minute)
             con.execute("DELETE FROM meetings WHERE id = ?", (mid,))
+        if video:
+            remove_video(name)
         remove_recording(folder)   # (a microphone that did not start records silence)
         drop_ramdisk()
         notify(tr("Meeting NOT started"),
@@ -619,15 +712,20 @@ def start(in_person: bool) -> int:
                        "Settings → Sound, and BMeet under System Audio Recording Only in System Settings → "
                        "Privacy & Security → Screen & System Audio Recording."), ok=False)
         return 1
+    if video:
+        set_video(name, "recording", sound=video[1])
     whisper_up()
     unit_start("bmeet-live", [PYTHON, "-I", str(TRANSCRIBE), "--live", str(folder)], nice=5)
     if notice := track_notice(failed, in_person):
         log(f"{', '.join(f'{k}: {v}' for k, v in failed.items())}")
         notify(*notice, ok=False)
+    elif video:   # (BMeet.app says what is recorded: the window, and which sound)
+        notify(tr("Meeting recording started"))
     elif in_person:
         notify(tr("In-person meeting started"), tr("Microphone only; the voices are told apart when you stop."))
     else:
         notify(tr("Meeting recording started"), tr("Microphone + system audio. Press ⌃⌥M again to stop."))
+    unfinished_movies()   # (last: no meeting waits for them)
     return 0
 
 
@@ -685,6 +783,23 @@ def failed_tracks(folder: Path) -> dict[str, str]:
     if not tracks.exists():
         log("bmeet-record did not say which tracks started")
     return tracks_failed(tracks)
+
+
+def records(folder: Path) -> bool:
+    """Is `folder` being recorded: did its recorder say which tracks of the first part started, and does
+    it run? (Its unit alone does not say so: that runs `recorder-ended` once the recorder is dead.)"""
+    unit = unit_pid("bmeet-meeting-audio")
+    return unit is not None and (folder / "part-1.tracks").exists() and subprocess.run(
+        ["pgrep", "-P", str(unit), "-f", f" meeting .*{folder.name}"], capture_output=True).returncode == 0
+
+
+def acknowledged(said: Callable[[], bool]) -> bool:
+    """Does the recorder say (`said`) that a part has started or ended? It has TRACKS_WAIT seconds, as
+    for the first part."""
+    deadline = time.monotonic() + TRACKS_WAIT
+    while not said() and unit_active("bmeet-meeting-audio") and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return said()
 
 
 def tracks_failed(tracks: Path) -> dict[str, str]:
@@ -785,12 +900,21 @@ def words_saved(folder: Path, file: Path | None = None) -> bool:
 
 def remove_recording(folder: Path, file: Path | None = None) -> Path | None:
     """The one way a recording folder is deleted (a stop, the end of a speaker pass, cleanup, a
-    start): only when words_saved() says it may be. Otherwise it is kept (keep_recording) and its
-    index row says so. Returns where it is kept; None when it was deleted or is not there."""
+    start): only when words_saved() says it may be, and its movie has its sound (sound_handed_over).
+    Without its words it is kept (keep_recording) and its index row says so. Returns where it is
+    kept; None when it was deleted, is not there, or is kept for its movie only: the transcript is
+    saved as usual then, and meeting-video says what the movie lacks."""
     if not folder.is_dir():
         return None
     if words_saved(folder, file):
-        subprocess.run(["rm", "-rf", str(folder)], check=False)
+        name = folder.name
+        if not sound_handed_over(name):
+            start_movie(name, movie_out(name, file))   # (once more: there may be room by now)
+        if sound_handed_over(name):
+            subprocess.run(["rm", "-rf", str(folder)], check=False)
+        elif keep_recording(name) == folder:   # (not for good: the next start or cleanup tries again)
+            with contextlib.suppress(OSError):
+                (folder / KEPT).unlink(missing_ok=True)
         return None
     kept = keep_recording(folder.name)
     mark_kept(folder.name, kept)
@@ -884,6 +1008,10 @@ def stop() -> int:
     unit_stop("bmeet-meeting-audio", timeout=20)
     if folder:
         drop_pointer(folder)       # (a recorder that did not end by itself)
+        if video_folder(name).is_dir():
+            set_video(name, "saving")
+            if why := keep_sound(name):   # (now: the disk is the safer place. start_movie does it again)
+                log(f"the movie of {name}: {why}")
     for _ in range(LIVE_WAIT * 2):  # (the last phrases: a second or two)
         if not unit_active("bmeet-live"):
             break
@@ -895,7 +1023,10 @@ def stop() -> int:
     # finished again): the stamp goes last, once the recording is deleted, kept or in the hands of
     # its speaker pass. What may be deleted, remove_recording decides.
     text = live_text(folder) if folder else ""
-    file, why = save_transcript(time.strftime("%Y-%m-%d_%H%M", time.localtime(started)), text, folder)
+    stamp = time.strftime("%Y-%m-%d_%H%M", time.localtime(started))
+    file, why = save_transcript(stamp, text, folder)
+    if name:
+        start_movie(name, file.with_suffix("") if file else OUT_DIR / f"{stamp}-meeting")
     saved = file is not None and bool(text)
     speakers = on("speakers", "on") and folder is not None and file is not None and has_audio(folder)
     if row is not None:
@@ -963,8 +1094,7 @@ def speaker_pass(name: str, folder: Path, file: Path, live: bool = True) -> None
     after = [PYTHON, "-I", str(Path(__file__).resolve()), "speakers-ended", name, str(file)] \
         + ([] if live else ["--no-live-text"])
     whisper_up()
-    # (unit_start also says False for a unit that ran and ended before it saw its pid, as a fast
-    # pass can: its `after` has run then, and has deleted or kept the recording, and its marker)
+    # (a pass whose marker is gone did run: its `after` has deleted or kept the recording, and it)
     if not unit_start(f"bmeet-speakers-{name}", cmd, after=after, nice=10) and (folder / "speaker-pass").exists():
         speakers_ended(name, file, None, live)
     # (a separate unit drops the RAM disk when the pass is over)
@@ -1168,15 +1298,35 @@ def recorder_ended(name: str) -> int:
             return stop()
 
 
+def last_part(folder: Path) -> int:
+    """The number of the last part that the recorder has begun in `folder`; 0: none."""
+    return max((int(m[1]) for p in folder.glob("part-*") if (m := re.match(r"part-(\d+)[.-]", p.name))), default=0)
+
+
+def part_ended(folder: Path) -> bool:
+    """Does the recorder of a meeting with video say that the last part it has begun is over?"""
+    return (folder / f"part-{last_part(folder)}.end").exists()
+
+
 def pause(resume: bool) -> int:
     state = meeting_state()
     if state not in ("recording", "paused"):
         log("no meeting is being recorded")
         return 1
     name = read_first_line(STAMP_FILE)
+    folder = AUDIO_ROOT / name
+    # The recorder looks at the state now and then: a pause that is over before it looks is none, and
+    # what the window shows meanwhile would be recorded. With a video it says when a part has started
+    # and ended, and only that makes a pause or a resume one, also when it is asked for again: a resume
+    # comes after the end of the part before the pause, and is one when its own part has started.
+    video = bool(name) and video_folder(name).is_dir()
+    if video and resume and state == "paused" and not acknowledged(lambda: part_ended(folder)):
+        log(f"the recorder of {name} does not say that it has stopped: not resumed yet")
+        return 1
     # (the part a resume starts: the next number; its tracks are checked by a unit of their own)
-    part = 1 + max((int(m[1]) for p in (AUDIO_ROOT / name).glob("part-*") if (m := re.match(r"part-(\d+)[.-]", p.name))),
-                   default=0) if resume and state == "paused" and name else 0
+    part = 0
+    if name and resume and (video or state == "paused"):
+        part = last_part(folder) + (state == "paused" or part_ended(folder))
     set_state("recording" if resume else "paused")
     if part:
         unit_start(f"bmeet-tracks-{name}", [PYTHON, "-I", str(Path(__file__).resolve()), "tracks-check", name, str(part)])
@@ -1184,11 +1334,252 @@ def pause(resume: bool) -> int:
     if row is not None:
         with db() as con:
             con.execute("UPDATE meetings SET status = ? WHERE id = ?", ("recording" if resume else "paused", row["id"]))
+    if video and not acknowledged((folder / f"part-{part}.tracks").exists if resume else lambda: part_ended(folder)):
+        log(f"the recorder of {name} does not say that it {'goes on: not resumed' if resume else 'has stopped: not paused'} yet")
+        return 1
     return 0
 
 
 def toggle(in_person: bool) -> int:
     return stop() if meeting_state() in ("recording", "paused") else start(in_person)
+
+
+# --------------------------------------------------------------------------- a video meeting's movie
+
+def video_folder(name: str) -> Path:
+    """The parts of the movie of the meeting NAME, on the Mac's disk: the picture, which BMeet.app
+    writes while it records, and once the meeting is over, a copy of its sound."""
+    return SPARE_DIR / f"{name}-video"
+
+
+def video_name(folder: Path) -> str:
+    return folder.name.removesuffix("-video")
+
+
+def movie_unit(name: str) -> str:
+    return f"bmeet-movie-{name}"
+
+
+def given_back(folder: Path, seconds: float = 5) -> bool:
+    """BMeet.app holds a lock on video.open while it writes its picture in `folder` (it ends when its
+    recorder does): wait until it has let go of it."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            with open(folder / "video.open") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except FileNotFoundError:      # (it never wrote there)
+            return True
+        except OSError:
+            time.sleep(0.05)
+    return False
+
+
+def remove_video(name: str) -> None:
+    """Delete the parts of a movie: the files BMeet puts there, and the folder if nothing else is in it."""
+    folder = video_folder(name)
+    for pattern in ("part-*.mov", "writing-*.mov", "part-*.wav", "part-*.wav.new", "movie", "video.open", ".DS_Store"):
+        for file in folder.glob(pattern):
+            with contextlib.suppress(OSError):
+                file.unlink()
+    with contextlib.suppress(OSError):
+        folder.rmdir()
+
+
+def video_reports() -> list[dict]:
+    """What set_video wrote: the last meeting with a video first, then those before it."""
+    try:
+        now = json.loads(VIDEO_FILE.read_text())
+    except (OSError, ValueError):
+        return []
+    return [r for r in (now, *now.pop("earlier", [])) if isinstance(r, dict) and "name" in r and "state" in r]
+
+
+def set_video(name: str, state: str, **more: str) -> None:
+    """How the video of the meeting NAME is doing, for BMeet.app: {"name", "state", ...}, state one of
+    recording, saving, saved ("file"), partial (a movie, "file", but it lacks something: "why", and
+    "folder", which has its parts), empty (no picture was recorded) and failed ("why" and "folder").
+    The last meeting's is the file itself, and "earlier" has those
+    before it, newest first. Movies end in any order, so this changes no other meeting's. Those that
+    are over are forgotten from the oldest on, once there are more than REPORTS. It is only what the
+    menu says: when it cannot be written, the meeting goes on."""
+    said = {"name": name, "state": state, **more}
+    try:
+        RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(VIDEO_FILE.with_name(VIDEO_FILE.name + ".lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            reports = video_reports()
+            if state == "recording":   # (one meeting at a time: any other never got to say it ended)
+                reports = [r for r in reports if r["state"] != "recording" or r["name"] == name]
+            if any(r["name"] == name for r in reports):
+                reports = [said if r["name"] == name else r for r in reports]
+            else:   # (an old movie is no news of the meeting that is on)
+                reports.insert(1 if state != "recording" and reports and reports[0]["state"] == "recording" else 0, said)
+            for old in reversed([r for r in reports if r["state"] not in ("recording", "saving") and r is not said]):
+                if len(reports) > REPORTS:
+                    reports.remove(old)
+            tmp = VIDEO_FILE.with_name(VIDEO_FILE.name + ".new")
+            tmp.write_text(json.dumps({**reports[0], "earlier": reports[1:]}) + "\n")
+            tmp.replace(VIDEO_FILE)
+    except OSError as exc:
+        log(f"the video of {name} is {state}, which cannot be written down: {exc}")
+
+
+def recording_of(name: str) -> Path:
+    """The recording of the meeting NAME: on the RAM disk, or where keep_recording moved it."""
+    folder = AUDIO_ROOT / name
+    return folder if folder.is_dir() else SPARE_DIR / f"{name}-recording"
+
+
+def same_file(one: Path, other: Path) -> bool:
+    try:
+        return filecmp.cmp(one, other, shallow=False)
+    except OSError:
+        return False
+
+
+def keep_sound(name: str) -> str:
+    """A copy of a video meeting's sound next to its picture: the recording is deleted once its
+    transcript is done, and the movie is made meanwhile. "" once every track is there, compared
+    with the recording's, else why not. (Asked again, it copies what is missing.)"""
+    folder = video_folder(name)
+    if not folder.is_dir():
+        return ""
+    for wav in sorted(recording_of(name).glob("part-*.wav")):
+        dest, tmp = folder / wav.name, folder / f"{wav.name}.new"
+        if same_file(wav, dest):
+            continue
+        try:
+            shutil.copyfile(wav, tmp)
+            with open(tmp, "rb+") as copy:
+                os.fsync(copy.fileno())
+            if not same_file(wav, tmp):
+                raise OSError(f"the copy of {wav.name} is not the same")
+            tmp.replace(dest)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            return f"its sound could not be copied: {exc.strerror or exc}"
+    return ""
+
+
+def sound_handed_over(name: str) -> bool:
+    """May the recording NAME be deleted, as far as its movie goes? Only when there is no movie to
+    make (or it is made), or when its parts have all of the sound: start_movie wrote `movie` there
+    once they had, and each track is compared again. What failed on the way needs no note of it."""
+    folder = video_folder(name)
+    for _ in range(20):
+        if not folder.is_dir():
+            return True
+        if (folder / "movie").is_file() and all(same_file(wav, folder / wav.name)
+                                                for wav in (AUDIO_ROOT / name).glob("part-*.wav")):
+            return True
+        if not unit_active(movie_unit(name)):
+            break
+        time.sleep(0.1)   # (the movie is made, and its parts are being deleted)
+    return False
+
+
+def movie_out(name: str, file: Path | None = None) -> Path:
+    """The movie of the meeting NAME, without its .mp4: next to its transcript, under its name."""
+    if said := read_first_line(video_folder(name) / "movie"):
+        return OUT_DIR / said
+    transcript = str(file or "") or read_first_line(recording_of(name) / TRANSCRIPT)
+    return Path(transcript).with_suffix("") if transcript else OUT_DIR / f"{name}-meeting"
+
+
+def start_movie(name: str, out: Path) -> None:
+    """Make the movie of the meeting NAME, OUT.mp4 (or OUT-2.mp4, ...), in a unit of its own: it holds
+    no lock, so a long one keeps no other meeting waiting. Nothing for a meeting without a video. Not
+    before its parts have all of its sound. Whatever fails here is reported and raises nothing: what
+    called this has a meeting to start or a transcript to save, and the next start or cleanup tries again."""
+    folder = video_folder(name)
+    if not folder.is_dir() or unit_active(movie_unit(name)):
+        return
+    set_video(name, "saving")
+    me = [PYTHON, "-I", str(Path(__file__).resolve())]
+    try:
+        why = keep_sound(name)
+        if not why and not (folder / "movie").is_file() and not any(recording_of(name).glob("part-*.wav")):
+            why = "its sound is gone"      # (it was on the RAM disk when the Mac was switched off: for good)
+            (folder / "failed").write_text(f"{why}\n")
+        if not why:
+            (folder / "movie").write_text(f"{out}\n")
+            if not unit_start(movie_unit(name), [*me, "make-movie", name], after=[*me, "movie-ended", name], nice=5):
+                why = "nothing could be started to make it"
+    except OSError as exc:
+        why = exc.strerror or str(exc)
+    if why:
+        movie_ended(name, why)
+
+
+def movie_ended(name: str, why: str = "it was ended before it was done") -> int:
+    """movie-ended NAME: run after make-movie, however that ended (unit_start's `after`). Killed, it
+    has not said how the movie is doing; its parts are there, and the next start or cleanup makes it."""
+    if any(r["name"] == name and r["state"] == "saving" for r in video_reports()):
+        log(f"the movie of {name} is not made: {why}")
+        set_video(name, "failed", folder=str(video_folder(name)), why=why)
+    return 0
+
+
+def unfinished_movies() -> None:
+    """The movies of meetings that are over and that nothing works on: BMeet or the Mac ended before
+    they were made. One that failed is not tried again (its parts stay)."""
+    for folder in sorted(SPARE_DIR.glob("*-video")) if SPARE_DIR.is_dir() else ():
+        name = video_name(folder)
+        if folder.is_dir() and name != read_first_line(STAMP_FILE) and not (folder / "failed").exists():
+            start_movie(name, movie_out(name))
+
+
+def make_movie(name: str) -> int:
+    """make-movie NAME: the unit of start_movie. Its parts are deleted once bmeet-record has read the
+    finished movie back, or when there is no picture; they stay when the movie could not be made."""
+    folder = video_folder(name)
+    why, code, out = "" if (folder / "movie").is_file() else "its parts do not have all of its sound", 1, ""
+    if not why:
+        movie = movie_out(name)
+        movie = movie.with_name(f"{movie.name}.mp4")
+        try:
+            child = subprocess.Popen([str(bmeetmac.helper("bmeet-record")), "movie", str(folder), str(movie)],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                     errors="replace")
+        except OSError as exc:
+            why = str(exc)
+        else:
+            stopped = []
+
+            def stop_child(sig, _frame):
+                stopped.append(sig)
+                with contextlib.suppress(ProcessLookupError):
+                    child.terminate()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(sig, stop_child)
+            out, said = child.communicate()
+            code = child.returncode
+            sys.stderr.write(said)
+            if stopped:
+                return 1   # (its parts are all there: the next start or cleanup makes it)
+            why = (said.strip().splitlines() or [f"bmeet-record ended with status {code}"])[-1].partition("the movie: ")
+            why = why[2] or why[0]
+    file = Path(out.strip()) if out.strip() else None
+    if code == 0 and file is not None and file.is_file():
+        remove_video(name)
+        set_video(name, "saved", file=str(file))
+    elif code == 3:
+        remove_video(name)
+        set_video(name, "empty")
+    elif code == 4 and file is not None and file.is_file():
+        log(f"the movie of {name} is not complete: {why}")   # (made of what there is, once: its parts stay)
+        with contextlib.suppress(OSError):
+            (folder / "failed").write_text(f"{why}\n")
+        set_video(name, "partial", file=str(file), folder=str(folder), why=why)
+    else:
+        log(f"the movie of {name} was not made: {why}")
+        with contextlib.suppress(OSError):
+            (folder / "failed").write_text(f"{why}\n")
+        set_video(name, "failed", folder=str(folder), why=why)
+    return 0
 
 
 # --------------------------------------------------------------------------- list, delete, export
@@ -1253,6 +1644,17 @@ def export(args: list[str]) -> int:
 
 # --------------------------------------------------------------------------- main
 
+def video_args(cmd: str, args: list[str]) -> tuple[str, str] | None:
+    """(socket, sound) of a `start --video SOCKET --sound app|system`; None for a meeting without a
+    video. ValueError for anything else: what is to be recorded is never guessed."""
+    if "--video" not in args and "--sound" not in args:
+        return None
+    got = {k: args[args.index(k) + 1] for k in ("--video", "--sound") if k in args[:-1]}
+    if cmd != "start" or "--in-person" in args or not got.get("--video") or got.get("--sound") not in SOUNDS:
+        raise ValueError("--video SOCKET --sound app|system: for the start of an online meeting")
+    return got["--video"], got["--sound"]
+
+
 def main(argv: list[str]) -> int:
     if not argv:
         print(__doc__, file=sys.stderr)
@@ -1272,6 +1674,10 @@ def main(argv: list[str]) -> int:
         return recorder_ended(args[0])
     if cmd == "tracks-check":
         return tracks_check(args[0], int(args[1]))
+    if cmd == "make-movie":
+        return make_movie(args[0])
+    if cmd == "movie-ended":
+        return movie_ended(args[0])
     if cmd == "list":
         return list_meetings()
     if cmd == "delete":
@@ -1290,15 +1696,39 @@ def main(argv: list[str]) -> int:
     if cmd not in ("start", "stop", "toggle", "pause", "resume"):
         print(__doc__, file=sys.stderr)
         return 2
+    try:
+        video = video_args(cmd, args)
+    except ValueError as exc:
+        log(str(exc))
+        return 2
     RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(LOCK, "w") as lock:   # one at a time (a double press, key repeat)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        # While a meeting with video starts, its window is recorded already, and the menu bar shows it: a
+        # stop, a toggle or a pause is about that meeting then. It waits until that has started, or has not.
+        # So does one that finds nobody named: that start has the lock before it can say so. And a stop
+        # waits for everything but another stop: it answers 0 only when no meeting is on.
+        video_starts, waits, limit = False, False, time.monotonic() + TRACKS_WAIT + 30
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                holder = lock_holder()
+                video_starts = cmd != "start" and (video_starts or holder == VIDEO_START)
+                waits = video_starts or cmd != "start" and not holder or cmd == "stop" and holder != "stop"
+                if waits and time.monotonic() < limit:
+                    time.sleep(0.05)
+                    continue
             log("a meeting start or stop is already running")
             notify(tr("Meeting start or stop already running"), tr("Press again in a moment if you meant another one."))
-            return 0
-        with holding(cmd):
+            return ANOTHER if video else int(waits)
+        if cmd == "toggle" and video_starts:
+            cmd = "stop"
+        elif cmd == "toggle" and waits:   # (nobody said what ran: the press was for that, not for what is now)
+            log("another start or stop has just ended: nothing done")
+            notify(tr("Meeting start or stop already running"), tr("Press again in a moment if you meant another one."))
+            return 1
+        with holding(VIDEO_START if video else cmd):
             if cmd in ("start", "toggle") and meeting_state() not in ("recording", "paused") \
                     and (owner := reservation()) is not None:   # (an update or an uninstall runs)
                 log(f"no meeting started: process {owner} reserved BMeet")
@@ -1306,7 +1736,7 @@ def main(argv: list[str]) -> int:
                        ok=False)
                 return 1
             if cmd == "start":
-                return start(in_person)
+                return start(in_person, video)
             if cmd == "stop":
                 return stop()
             if cmd == "toggle":

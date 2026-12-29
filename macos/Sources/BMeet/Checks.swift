@@ -23,6 +23,7 @@ enum Checks {
                BMeet --settings-act ACT... [--lang en|ru]
                      works the Settings window's controls, then prints the settings files and the
                      shortcuts (JSON). ACT: page:P feature:F live speakers voices answer:yes|no
+                     video-audio:app|system
                      language:CODE dictation-language:CODE meeting-language:CODE hold search:TEXT
                      shortcut:ACTION=KEYS|delete|esc
                      restore-shortcuts interface:system|en|ru unload:MINUTES login update-check
@@ -47,6 +48,10 @@ enum Checks {
                      cuts a text short or loses the newest word). ITEM: words:TEXT draft:TEXT
                      live:on|off transcribing screen:W,H (the screen's visible size in points;
                      1440,875 without it) before:TEXT (words the same panel showed first)
+               BMeet --video-check ACT...
+                     Start Meeting with Video… without a screen: a painted window in place of macOS's
+                     picker and stream (VideoCheck.swift), then one JSON line per act. It really runs
+                     bmeet-meeting, so it needs every stand-in and folder of a test's own.
                BMeet --control-check
                      the control socket in $BMEET_RUNTIME_ROOT/bmeet, headless: one JSON line per op
                BMeet --hotkey-check
@@ -59,6 +64,9 @@ enum Checks {
     /// A check runs: BMeet opens nothing (no app, file or System Settings), posts no
     /// notification, and never touches the clipboard or pastes, whatever path it takes.
     private(set) static var active = false
+    /// The titles of the notifications a check would have posted.
+    static var posts: [String] = []
+    static var texts: [String] = []          // (what each of them says below its title)
 
     /// What main.swift does with these arguments: run the app, run a check, or end (2: an option
     /// BMeet does not know). macOS's own arguments (-psn_…, -NSKey value, -AppleKey value) pass.
@@ -79,11 +87,11 @@ enum Checks {
                 print(usage)
                 return .exit(0)
             case "--settings-check", "--menu-check", "--settings-act", "--control-check", "--hotkey-check", "--talk-check",
-                 "--panel-check":
+                 "--panel-check", "--video-check":
                 guard mode == nil else { complain("one check at a time"); return .exit(2) }
                 mode = arg
                 if arg == "--settings-check" { guard let v = value(arg) else { return .exit(2) }; page = v }
-                if arg == "--settings-act" || arg == "--talk-check" || arg == "--panel-check" { while let a = args.first, !a.hasPrefix("--") { acts.append(a); args.removeFirst() } }
+                if ["--settings-act", "--talk-check", "--panel-check", "--video-check"].contains(arg) { while let a = args.first, !a.hasPrefix("--") { acts.append(a); args.removeFirst() } }
             case "--lang":
                 guard let v = value(arg), Interface.languages.contains(where: { $0.code == v }) else {
                     complain("--lang is en or ru")
@@ -118,9 +126,21 @@ enum Checks {
             complain("\(mode) needs BMEET_PYTHON: a stand-in, so that no dictation or meeting records")
             return .exit(2)
         }
+        if mode == "--video-check" {
+            let missing = VideoCheck.standIns.filter { (env[$0] ?? "").isEmpty }
+            guard missing.isEmpty else {
+                complain("--video-check needs \(missing.joined(separator: ", ")): stand-ins, so that nothing real is recorded or written")
+                return .exit(2)
+            }
+            // (bmeet-meeting takes 1 only: with anything else it would make a real RAM disk)
+            guard env["BMEET_NO_RAMDISK"] == "1" else {
+                complain("--video-check needs BMEET_NO_RAMDISK=1, exactly: no RAM disk is made for a check")
+                return .exit(2)
+            }
+        }
         active = true
         logToFile = false
-        if mode != "--control-check" && mode != "--talk-check" { Paths.pythonForCheck = URL(fileURLWithPath: "/usr/bin/false") }
+        if !["--control-check", "--talk-check", "--video-check"].contains(mode) { Paths.pythonForCheck = URL(fileURLWithPath: "/usr/bin/false") }
         DictationPanel.offScreen = true
         SettingsWindow.offScreen = true
         Interface.forced = lang
@@ -135,11 +155,12 @@ enum Checks {
         case "--hotkey-check": return .exit(hotkeyCheck())
         case "--talk-check": return .exit(talkCheck(acts))
         case "--panel-check": return .exit(panelCheck(acts, picture: picture))
+        case "--video-check": return .exit(VideoCheck().run(acts))
         default: return .app(checking: true)
         }
     }
 
-    private static func complain(_ text: String) {
+    static func complain(_ text: String) {
         FileHandle.standardError.write("BMeet: \(text)\n".data(using: .utf8)!)
     }
 
@@ -491,6 +512,14 @@ enum Checks {
             case "live", "speakers", "voices":
                 window.select(.features)
                 (name == "live" ? window.liveBox : name == "speakers" ? window.speakersBox : window.voicesBox).performClick(nil)
+            case "video-audio":
+                window.select(.features)
+                guard let item = window.videoSoundPopup.itemArray.first(where: { $0.representedObject as? String == arg }) else {
+                    complain("no video sound \(arg)")
+                    return 2
+                }
+                window.videoSoundPopup.select(item)
+                window.videoSoundPopup.sendAction(window.videoSoundPopup.action, to: window.videoSoundPopup.target)
             case "hold":
                 window.select(.shortcuts)
                 window.holdBox.performClick(nil)
@@ -645,6 +674,8 @@ enum Checks {
              "meeting_language": ["chosen": window.meetingPopup.selectedItem?.representedObject as? String ?? "",
                                   "popup": window.meetingPopup.itemTitles],
              "hold": window.holdBox.state == .on,
+             "video_audio": ["chosen": window.videoSoundPopup.selectedItem?.representedObject as? String ?? "",
+                             "popup": window.videoSoundPopup.itemTitles, "enabled": window.videoSoundPopup.isEnabled],
              "summary": ["route": window.summaryPopup.selectedItem?.representedObject as? String ?? "",
                          "status": window.summaryStatus.stringValue, "test": window.summaryTestResult.stringValue,
                          "key_field": window.summaryKeyField.stringValue, "key_placeholder": window.summaryKeyField.placeholderString ?? "",

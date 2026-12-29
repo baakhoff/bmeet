@@ -7,6 +7,11 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Record a window with a meeting:** *Start Meeting with Video…* in the menu asks which window to record, in macOS's own picker, each time anew, and saves an MP4 with both sides' sound next to the transcript in `~/Documents/Meetings`. Next to your microphone it has what the window's application plays, in its other windows and tabs too; Settings → Features → *Sound of a meeting with video* (`video-audio`) changes that to everything the Mac plays. BMeet records only that window, never a screen, and ends the meeting when macOS says the window is gone. Unlike the audio of other meetings, which stays in memory, the video and its sound are kept on the disk; BMeet does not upload them. Tell the others before you record them. See [how it works](https://github.com/baakhoff/bmeet/blob/main/docs/macos.md#a-meeting-with-video).
+
 ## [0.13.0] - 2026-12-16
 
 ### Added

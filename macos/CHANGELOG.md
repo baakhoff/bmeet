@@ -7,10 +7,11 @@ code both share are in both ([docs/releasing.md](../docs/releasing.md)). The for
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.14.0] - 2026-12-29
 
 ### Added
-- **Record a window with a meeting:** *Start Meeting with Video…* in the menu asks which window to record, in macOS's own picker, each time anew, and saves an MP4 with both sides' sound next to the transcript in `~/Documents/Meetings`. Next to your microphone it has what the window's application plays, in its other windows and tabs too; Settings → Features → *Sound of a meeting with video* (`video-audio`) changes that to everything the Mac plays. BMeet records only that window, never a screen, and ends the meeting when macOS says the window is gone. Unlike the audio of other meetings, which stays in memory, the video and its sound are kept on the disk; BMeet does not upload them. Tell the others before you record them. See [how it works](https://github.com/baakhoff/bmeet/blob/main/docs/macos.md#a-meeting-with-video).
+- **Record a meeting window:** Choose *Start Meeting with Video…* and pick one window in the macOS picker. BMeet saves an MP4 next to the transcript in `~/Documents/Meetings`. Tell the other participants before recording. BMeet stores the video and its sound on disk and does not upload them. [How it works](https://github.com/baakhoff/bmeet/blob/main/docs/macos.md#a-meeting-with-video).
+- **Choose what to record with the microphone:** By default BMeet records sound from the selected window's application, including its other windows and tabs. To include other apps too, choose *Everything this Mac plays* in Settings → Features → *Sound of a meeting with video* before starting. Either way, the picture shows only the window you picked.
 
 ## [0.13.0] - 2026-12-16
 
@@ -226,7 +227,8 @@ curl -fsSL https://raw.githubusercontent.com/baakhoff/bmeet/main/install.sh | ba
   - bmeet-ctl's commands to BMeet.app.
 - **The app's tests on a Mac:** they run there too (`BMEET_PLATFORM=linux` runs the Linux window with its fake voxtype), and keep their files out of your own Trash.
 
-[Unreleased]: https://github.com/baakhoff/bmeet/compare/macos-v0.13.0...main
+[Unreleased]: https://github.com/baakhoff/bmeet/compare/macos-v0.14.0...main
+[0.14.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.14.0
 [0.13.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.13.0
 [0.12.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.12.0
 [0.11.0]: https://github.com/baakhoff/bmeet/releases/tag/macos-v0.11.0

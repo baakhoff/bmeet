@@ -30,6 +30,8 @@
 "Pause Meeting" = "Приостановить встречу";
 "Show Live Transcript" = "Показать расшифровку по ходу встречи";
 "Start Meeting" = "Начать встречу";
+"Start Meeting with Video…" = "Начать встречу с видео…";
+"Cancel Choosing a Window" = "Отменить выбор окна";
 "Start In-Person Meeting" = "Начать очную встречу";
 "Dictation Language" = "Язык диктовки";
 "Next Language" = "Следующий язык";
@@ -47,6 +49,42 @@
 "BMeet is recording a meeting. Quitting BMeet would not stop the recording." = "BMeet записывает встречу. Если выйти из BMeet, запись не остановится.";
 "Stop Meeting and Quit" = "Остановить встречу и выйти";
 "Cancel" = "Отменить";
+
+/* A meeting with video: the question before it, the menu's lines and the notifications */
+"Start a meeting with video?" = "Начать встречу с видео?";
+"BMeet records the one window you choose next, what its application plays (in its other windows and tabs too) and your microphone." = "BMeet запишет одно окно, которое вы сейчас выберете, звук его приложения (и в других его окнах и вкладках) и ваш микрофон.";
+"BMeet records the one window you choose next, everything this Mac plays (every application) and your microphone." = "BMeet запишет одно окно, которое вы сейчас выберете, весь звук этого Mac (всех приложений) и ваш микрофон.";
+"Tell the others that you record them. Which sound is recorded is set in Settings → Features." = "Предупредите остальных, что вы их записываете. Какой звук записывать, выбирается в разделе «Настройки» → «Функции».";
+"Choose a Window…" = "Выбрать окно…";
+"Starting the meeting with video…" = "Встреча с видео начинается…";
+"Recording a window and its application's sound" = "Записываются окно и звук его приложения";
+"Recording a window and everything this Mac plays" = "Записываются окно и весь звук этого Mac";
+"The video is paused" = "Запись видео приостановлена";
+"Saving the meeting's video…" = "Сохраняю видео встречи…";
+"Show the Last Video in Finder" = "Показать последнее видео в Finder";
+"The last meeting's video has no picture" = "В видео последней встречи нет изображения";
+"The video was not saved: Show Its Parts" = "Видео не сохранено: показать его части";
+"The last video is not complete: Show Its Parts" = "Последнее видео неполное: показать его части";
+"A video is not complete: Show Its Parts" = "Одно из видео неполное: показать его части";
+"The meeting's video is not complete" = "Видео встречи неполное";
+"Meeting not started: choose one window" = "Встреча не начата: выберите одно окно";
+"BMeet records a single window, never a whole screen or application." = "BMeet записывает одно окно и никогда весь экран или приложение.";
+"Meeting not started: macOS did not show the windows" = "Встреча не начата: macOS не показала окна";
+"The meeting with video did not start" = "Встреча с видео не началась";
+"Another meeting is being recorded." = "Уже записывается другая встреча.";
+"Meeting not started: macOS did not let BMeet record the window" = "Встреча не начата: macOS не разрешила BMeet записать окно";
+"Allow BMeet in System Settings → Privacy & Security → Screen & System Audio Recording." = "Разрешите BMeet в Системных настройках → Конфиденциальность и безопасность → Запись экрана и системного звука.";
+"Meeting not started: BMeet gets no picture of the window" = "Встреча не начата: BMeet не получает изображение окна";
+"A window in the Dock has none: open it first." = "У окна, свернутого в Dock, его нет: сначала откройте окно.";
+"The meeting ended: BMeet can no longer record the window" = "Встреча завершена: BMeet больше не может записывать окно";
+"The meeting ended: BMeet could not write its video" = "Встреча завершена: BMeet не удалось записать видео";
+"The transcript and the video up to that point are being saved." = "Расшифровка и видео до этого момента сохраняются.";
+"BMeet cannot record the sound of the window's application" = "BMeet не может записать звук приложения этого окна";
+"Only the window and your microphone are recorded." = "Записываются только окно и ваш микрофон.";
+"Meeting video saved" = "Видео встречи сохранено";
+"The transcript is made as usual." = "Расшифровка создается как обычно.";
+"The meeting's video was not saved" = "Видео встречи не сохранено";
+"Its parts are kept: Show Its Parts in BMeet's menu." = "Его части сохранены: «Показать его части» в меню BMeet.";
 
 /* Notifications */
 "Meeting not started: BMeet cannot use the microphone" = "Встреча не начата: BMeet не может использовать микрофон";
@@ -122,6 +160,10 @@
 "Show the words while you speak" = "Показывать слова, пока вы говорите";
 "Online meetings" = "Онлайн-встречи";
 "Records your microphone and what your Mac plays, and saves a transcript of the call with who said what." = "Записывает ваш микрофон и звук Mac и сохраняет расшифровку звонка с тем, кто что сказал.";
+"Sound of a meeting with video:" = "Звук встречи с видео:";
+"The window's application" = "Приложение окна";
+"Everything this Mac plays" = "Весь звук этого Mac";
+"With your microphone: what the window's application plays, in its other windows and tabs too, or what every application on this Mac plays." = "Вместе с вашим микрофоном: звук приложения этого окна (и в других его окнах и вкладках) или звук всех приложений на этом Mac.";
 "In-person meetings" = "Очные встречи";
 "Records only your microphone, for a meeting in the room, and tells the voices on it apart." = "Записывает только ваш микрофон, для встречи в комнате, и различает голоса на записи.";
 "Tell speakers apart" = "Различать собеседников";

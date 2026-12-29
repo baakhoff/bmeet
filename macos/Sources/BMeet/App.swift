@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var seen = Settings.Snapshot()
     private var hotKeysPaused = false
     let talk = HoldToTalk()
+    private(set) lazy var video = VideoMeeting(app: self)
     /// --talk-check presses and releases the shortcuts' handlers itself (no key is pressed).
     var drivenByCheck = false
     /// A look for updates that runs now, and why the last one asked for failed (the About page).
@@ -101,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         schedulePoll()
         poll()
         loadRecent()
+        if VideoMeeting.isSaving { video.follow() }     // (of a meeting before BMeet was opened again)
         // A newer release? bmeet-ctl asks GitHub at most once a day (not with ~/.config/bmeet/update-check
         // "off"); looked at a while after login, then every 6 hours
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.checkUpdate(auto: true) }
@@ -128,17 +130,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         alert.addButton(withTitle: L("Stop Meeting and Quit"))
         alert.addButton(withTitle: L("Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
-        run(Paths.python, ["-I", Paths.meeting.path, "stop"], log: "meetings.log") { _ in
-            DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
-        }
+        stopMeeting { NSApp.reply(toApplicationShouldTerminate: true) }
         // (a stop that hangs does not keep BMeet from quitting)
         DispatchQueue.main.asyncAfter(deadline: .now() + 120) { NSApp.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }
 
+    /// Stops the meeting that is on, before BMeet quits; `done` on the main thread.
+    func stopMeeting(_ done: @escaping () -> Void) {
+        _ = video.stopStarting()
+        run(Paths.python, ["-I", Paths.meeting.path, "stop"], log: "meetings.log") { _ in DispatchQueue.main.async(execute: done) }
+    }
+
     func applicationWillTerminate(_ note: Notification) {
         dictation.cancel()
         dictation.stopEngine()
+        video.quit()
         server?.stop()
         let pid = Paths.runtime.appendingPathComponent("pid")
         if !checking, Paths.read(pid) == "\(getpid())" { try? FileManager.default.removeItem(at: pid) }
@@ -245,6 +252,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func meeting(_ action: String, inPerson: Bool) {
+        // While a meeting with video starts, its window is recorded already: a stop and the shortcut end
+        // that. (bmeet-meeting may not have begun yet, and then a toggle would start another meeting.)
+        let action = ["stop", "toggle"].contains(action) && video.stopStarting() ? "stop" : action
         if let why = meetingRefusal(action, inPerson: inPerson) {
             NSLogLine("meeting \(action): \(why)")
             return
@@ -264,6 +274,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             self?.poll()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.poll() }
+    }
+
+    /// A check's press of the meeting shortcut (VideoCheck.swift).
+    func press(meeting action: String) { meeting(action, inPerson: false) }
+
+    /// bmeet-meeting for a meeting with video (VideoMeeting.swift); done(its exit status).
+    func runMeeting(_ args: [String], done: @escaping (Int32) -> Void) {
+        if args.first == "start", Microphone.denied {
+            post(L("BMeet cannot hear your microphone"),
+                 L("Only the other side of the call is recorded. Allow BMeet in System Settings → Privacy & Security → Microphone."))
+        }
+        launch(Paths.python, ["-I", Paths.meeting.path] + args, log: "meetings.log") { [weak self] _, status in
+            self?.poll()
+            done(status)
+        }
+    }
+
+    /// A meeting with video started, ended or got its movie: the menu bar shows it at once.
+    func videoChanged() {
+        refresh()
+        poll()
     }
 
     private func switchLanguage(_ language: String?) {
@@ -432,9 +463,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         case .transcribing: name = "waveform"; tint = .systemBlue
         case .idle:
             if meeting == "recording" {
-                name = "record.circle.fill"; tint = .systemRed
+                name = VideoMeeting.running == nil ? "record.circle.fill" : "video.fill"; tint = .systemRed
             } else if meeting == "paused" {
                 name = "pause.circle"
+            } else if VideoMeeting.isSaving {
+                name = "film"
             } else if pending {
                 name = "person.2.wave.2"
             }
@@ -521,6 +554,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             let i = add(menu, L("Telling speakers apart…"), "person.2.wave.2", nil, nil)
             i.isEnabled = false
         }
+        for line in video.lines(meeting: meeting) {
+            let i = add(menu, line.title, line.symbol, nil, line.path == nil ? nil : #selector(menuShowVideo(_:)))
+            i.representedObject = line.path
+            i.isEnabled = line.path != nil
+        }
         if let update = status["update"] as? [String: Any], let version = update["version"] as? String {
             add(menu, L("Update to BMeet %@…", version), "arrow.down.circle", nil, #selector(menuUpdate))
         }
@@ -545,7 +583,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             }
             menu.addItem(.separator())
         } else if meetingsOn || inPersonOn {
-            if meetingsOn { add(menu, L("Start Meeting"), "record.circle", "meeting", #selector(menuMeeting)) }
+            if meetingsOn {
+                add(menu, L("Start Meeting"), "record.circle", "meeting", #selector(menuMeeting))
+                switch video.phase {
+                case .idle: add(menu, L("Start Meeting with Video…"), "video", nil, #selector(menuVideoMeeting))
+                case .choosing: add(menu, L("Cancel Choosing a Window"), "xmark.circle", nil, #selector(menuCancelVideo))
+                case .starting, .recording: break      // (its line above says so, until the status has it)
+                }
+            }
             if inPersonOn { add(menu, L("Start In-Person Meeting"), "person.3", "meeting-in-person", #selector(menuInPerson)) }
             menu.addItem(.separator())
         }
@@ -638,6 +683,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     @objc private func menuCancel() { dictation.cancel() }
     @objc private func menuMeeting() { meeting("toggle", inPerson: false) }
     @objc private func menuInPerson() { meeting("start", inPerson: true) }
+    @objc private func menuVideoMeeting() { if Feature.meetings.isOn { video.start() } }
+    @objc private func menuCancelVideo() { video.cancelChoosing() }
+    @objc private func menuShowVideo(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String, !Checks.active else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
     @objc private func menuPause() { meeting(status["meeting"] as? String == "paused" ? "resume" : "pause", inPerson: false) }
     @objc private func menuLanguage(_ sender: NSMenuItem) { switchLanguage(sender.representedObject as? String) }
     @objc private func menuNextLanguage() { switchLanguage(nil) }
@@ -691,6 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func post(_ title: String, _ body: String) {
         // (the log gets the title only: a body can hold what you dictated)
         guard inBundle else {    // (notifications need the app's bundle)
+            if Checks.active { (Checks.posts, Checks.texts) = (Checks.posts + [title], Checks.texts + [body]) }
             NSLogLine("notification: \(title)")
             return
         }
@@ -774,6 +826,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     /// `exe args` as BMeet's child (so it records as part of BMeet); done(stdout if captured).
     private func run(_ exe: URL, _ args: [String], capture: Bool = false, log: String? = nil,
                      done: @escaping (String?) -> Void) {
+        launch(exe, args, capture: capture, log: log) { text, _ in done(text) }
+    }
+
+    /// The same, with its exit status (127: it did not run; 128 and more: a signal ended it).
+    private func launch(_ exe: URL, _ args: [String], capture: Bool = false, log: String? = nil,
+                        done: @escaping (String?, Int32) -> Void) {
         let p = Process()
         p.executableURL = exe
         p.arguments = args
@@ -788,13 +846,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         } else {
             p.standardError = FileHandle.nullDevice
         }
-        p.terminationHandler = { _ in
+        p.terminationHandler = { p in
             let text = capture ? String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) : nil
-            DispatchQueue.main.async { done(text) }
+            let status = p.terminationReason == .exit ? p.terminationStatus : 128 + p.terminationStatus
+            DispatchQueue.main.async { done(text, status) }
         }
         do { try p.run() } catch {
             NSLogLine("cannot run \(exe.path): \(error.localizedDescription)")
-            done(nil)
+            done(nil, 127)
         }
     }
 }

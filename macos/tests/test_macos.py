@@ -13,6 +13,9 @@ skip without it: swift build -c release --package-path macos)
   finished WAV headers, the pointer file; a device clock that runs fast; its runtime folder.
 - bmeet-meeting start / pause / resume / stop: with that recorder, a stand-in for npu-transcribe
   and no RAM disk: the units, the state, the index, the Markdown copy, the speaker pass, cleanup.
+- a meeting with video (with ffmpeg): bmeet-record with a stand-in for BMeet.app's window, the movie
+  made of the parts, the runner around both, and BMeet.app's own code from the menu item to the
+  movie (BMeet --video-check), with a painted window and sound files.
 - bmeet-meeting with a stand-in recorder too: what goes wrong (a recorder that dies, a live
   transcript that fails, no access to the Meetings folder, a speaker pass ending while the next
   meeting stops), and its units.
@@ -391,6 +394,741 @@ class Recorder(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+def tones_wav(path: Path, seconds: float, *freqs: float, rate: int = 16000) -> None:
+    """Steady sines, all at the same level (0.2), in one mono WAV."""
+    import numpy as np
+    t = np.arange(int(seconds * rate)) / rate
+    data = (sum(0.2 * np.sin(2 * np.pi * f * t) for f in freqs) * 32767).astype("<i2")
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(data.tobytes())
+
+
+def wav_samples(path: Path):
+    """A mono 16-bit WAV as floats, also one whose sizes are still open."""
+    import numpy as np
+    data = path.read_bytes()
+    body = data[data.index(b"data") + 8:]
+    return np.frombuffer(body[:len(body) // 2 * 2], "<i2") / 32768
+
+
+def level(samples, freq: float, rate: int = 16000) -> float:
+    """How loud the sine `freq` is in `samples` (its amplitude: 0.2 for a tones_wav one)."""
+    import numpy as np
+    t = np.arange(len(samples)) / rate
+    window = np.hanning(len(samples))
+    return float(2 * abs(np.sum(samples * window * np.exp(-2j * np.pi * freq * t))) / np.sum(window))
+
+
+class HostClock:
+    """mach_absolute_time, the clock of the audio's and the frames' times."""
+
+    def __init__(self) -> None:
+        import ctypes
+        self.lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        self.lib.mach_absolute_time.restype = ctypes.c_uint64
+        base = (ctypes.c_uint32 * 2)()
+        self.lib.mach_timebase_info(base)
+        self.per_second = 1e9 * base[1] / base[0]
+
+    def now(self) -> int:
+        return self.lib.mach_absolute_time()
+
+
+class WindowPeer(threading.Thread):
+    """BMeet.app's end of a video meeting, for bmeet-record --window: it listens on a socket, keeps
+    what the recorder says (JSON lines) and, while connected, sends a steady tone as the window's
+    application's sound (one packet: samples, rate, host time, then the samples as Float32)."""
+
+    def __init__(self, path: Path, freq: float, grants: bool = True) -> None:
+        super().__init__(daemon=True)
+        self.freq, self.said, self.conn, self.grants = freq, [], None, grants
+        self.clock, self.ended, self.sending = HostClock(), threading.Event(), threading.Lock()
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(str(path))
+        self.sock.listen(1)
+
+    def run(self) -> None:
+        try:
+            self.conn, _ = self.sock.accept()
+        except OSError:
+            return
+        threading.Thread(target=self.play, daemon=True).start()
+        with contextlib.suppress(OSError):
+            for line in self.conn.makefile("rb"):
+                self.said.append(json.loads(line))
+                self.heard(self.said[-1])
+                if self.grants:
+                    self.answer(self.said[-1])
+        self.ended.set()
+
+    def heard(self, message: dict) -> None:
+        """(for a stand-in that does more than listen)"""
+
+    def answer(self, message: dict) -> None:
+        if message["op"] == "hello":
+            self.packet(0)
+        elif message["op"] == "end":
+            self.packet(self.time(message["part"], message["seconds"]))
+
+    def time(self, part: int, at: float) -> int:
+        origin = next(m["origin"] for m in self.said if (m["op"], m.get("part")) == ("part", part))
+        return origin + int(at * self.clock.per_second)
+
+    def packet(self, host: int, samples: bytes = b"") -> None:
+        """Samples (Float32) heard from `host` on; without any it says something: at 0 that BMeet.app
+        means this recording, else that all the sound from before `host` was sent."""
+        with self.sending:
+            self.conn.sendall(struct.pack("<IIQ", len(samples) // 4, 48000, host) + samples)
+
+    def play(self) -> None:
+        import numpy as np
+        rate, n, sent = 48000, 2400, 0
+        first = self.clock.now()
+        while not self.ended.is_set():
+            t = (np.arange(n) + sent) / rate
+            data = (0.2 * np.sin(2 * np.pi * self.freq * t)).astype("<f4").tobytes()
+            host = first + int(sent / rate * self.clock.per_second)
+            try:
+                self.packet(host, data)
+            except OSError:
+                return
+            sent += n
+            time.sleep(max(0.0, sent / rate - (self.clock.now() - first) / self.clock.per_second))
+
+    def ops(self) -> list[tuple]:
+        return [(m["op"], m.get("part")) for m in list(self.said)]
+
+    def close(self) -> None:
+        self.ended.set()
+        for s in (self.conn, self.sock):
+            if s is not None:
+                with contextlib.suppress(OSError):
+                    s.shutdown(socket.SHUT_RDWR)
+                s.close()
+
+
+class PacketPeer(WindowPeer):
+    """One that sends only what the test says: samples whose first was heard at a time of a part,
+    whenever they come. It answers the end of a part when the test says so too (ended_part)."""
+
+    def play(self) -> None:
+        """(nothing by itself)"""
+
+    def answer(self, message: dict) -> None:
+        if message["op"] == "hello":
+            self.packet(0)
+
+    def send(self, part: int, at: float, samples) -> None:
+        self.packet(self.time(part, at), samples.astype("<f4").tobytes())
+
+    def ended_part(self, part: int) -> None:
+        wait_until(lambda: ("end", part) in self.ops())
+        end = next(m["seconds"] for m in self.said if (m["op"], m.get("part")) == ("end", part))
+        with contextlib.suppress(OSError):      # (a recorder that did not wait for it is gone)
+            self.packet(self.time(part, end))
+
+
+@unittest.skipUnless(sys.platform == "darwin" and recorder(), "macOS with bmeet-record built")
+class WindowSound(unittest.TestCase):
+    """bmeet-record meeting --window SOCKET --sound app|system --video DIR: a meeting whose video
+    BMeet.app records. The other side is the window's application (app) or all the Mac plays
+    (system), never both; without the app at the other end nothing is recorded."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="bm-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        tones_wav(self.tmp / "mic.wav", 20, 440)
+        tones_wav(self.tmp / "system.wav", 20, 660, 880)
+        self.state, self.folder, self.video = self.tmp / "state", self.tmp / "rec", self.tmp / "video"
+        self.state.write_text("recording\n")
+        self.folder.mkdir()
+        self.video.mkdir()
+
+    def record(self, *args: str) -> subprocess.Popen:
+        env = dict(os.environ, BMEET_RECORD_MIC_FILE=str(self.tmp / "mic.wav"),
+                   BMEET_RECORD_SYSTEM_FILE=str(self.tmp / "system.wav"))
+        p = subprocess.Popen([str(recorder()), "meeting", str(self.folder), "--state", str(self.state),
+                              "--pointer", str(self.tmp / "recording"), *args], env=env,
+                             stderr=subprocess.PIPE, text=True)
+        self.addCleanup(p.stderr.close)
+        self.addCleanup(end_process, p)
+        return p
+
+    def window(self, sound: str, freq: float, kind: type[WindowPeer] = WindowPeer) -> tuple[WindowPeer, subprocess.Popen]:
+        peer = kind(self.tmp / "w.sock", freq)
+        self.addCleanup(peer.close)
+        peer.start()
+        return peer, self.record("--window", str(self.tmp / "w.sock"), "--sound", sound, "--video", str(self.video))
+
+    def tone(self, part: int, track: str) -> dict[int, float]:
+        samples = wav_samples(self.folder / f"part-{part}-{track}.wav")[4800:]   # (after its first moments)
+        return {f: round(level(samples, f), 3) for f in (440, 660, 880, 1000)}
+
+    def growing(self, part: int, seconds: float = 1.5) -> None:
+        self.assertTrue(wait_until(lambda: wav_info(self.folder / f"part-{part}-mic.wav")[2] > seconds * 32000),
+                        f"part {part} is not recorded")
+
+    def test_app_sound_is_the_windows_application_only(self) -> None:
+        peer, p = self.window("app", 660)
+        self.growing(1)
+        set_state(self.state, "idle")
+        self.assertEqual(p.wait(timeout=10), 0, p.stderr.read())
+        self.assertEqual((self.folder / "part-1.tracks").read_text().splitlines(), ["mic started", "remote started"])
+        mic, remote = self.tone(1, "mic"), self.tone(1, "remote")
+        self.assertGreater(mic[440], 0.15, mic)
+        self.assertGreater(remote[660], 0.15, remote)
+        self.assertLess(remote[880], 0.005, remote)       # (only in what the whole Mac plays)
+        self.assertLess(remote[440], 0.005, remote)
+        self.assertTrue(peer.ended.wait(5))
+        self.assertEqual(peer.ops(), [("hello", None), ("part", 1), ("end", 1), ("done", None)])
+        self.assertEqual((peer.said[0]["video"], peer.said[0]["sound"]), (str(self.video), "app"))
+
+    def test_system_sound_is_all_the_mac_plays_and_nothing_twice(self) -> None:
+        peer, p = self.window("system", 1000)             # (what the app sends has no place here)
+        self.growing(1)
+        set_state(self.state, "idle")
+        self.assertEqual(p.wait(timeout=10), 0, p.stderr.read())
+        remote = self.tone(1, "remote")
+        for freq in (660, 880):
+            self.assertTrue(0.15 < remote[freq] < 0.25, remote)
+        self.assertLess(remote[1000], 0.005, remote)
+        self.assertEqual(peer.said[0]["sound"], "system")
+
+    def test_a_pause_ends_the_part_and_the_window_hears_it(self) -> None:
+        peer, p = self.window("app", 660)
+        self.growing(1, 1.0)
+        set_state(self.state, "paused")
+        self.assertTrue(wait_until(lambda: ("end", 1) in peer.ops()), peer.ops())
+        self.assertTrue(wait_until(lambda: wav_ended(self.folder / "part-1-remote.wav")))
+        size = wav_info(self.folder / "part-1-remote.wav")
+        time.sleep(1.0)                                   # (the app's sound goes on; the recording does not)
+        self.assertEqual(wav_info(self.folder / "part-1-remote.wav"), size)
+        self.assertFalse((self.folder / "part-2-remote.wav").exists())
+        set_state(self.state, "recording")
+        self.growing(2, 1.0)
+        set_state(self.state, "idle")
+        self.assertEqual(p.wait(timeout=10), 0, p.stderr.read())
+        self.assertTrue(peer.ended.wait(5))
+        self.assertEqual(peer.ops(), [("hello", None), ("part", 1), ("end", 1), ("part", 2), ("end", 2), ("done", None)])
+        parts = [m for m in peer.said if m["op"] == "part"]
+        gap = (parts[1]["origin"] - parts[0]["origin"]) / peer.clock.per_second
+        ends = [m["seconds"] for m in peer.said if m["op"] == "end"]
+        self.assertGreater(gap, ends[0] + 0.9)            # (part 2 starts anew, the pause is in no part)
+        for part, seconds in ((1, ends[0]), (2, ends[1])):
+            mic, remote = (wav_info(self.folder / f"part-{part}-{t}.wav")[2] / 32000 for t in ("mic", "remote"))
+            self.assertLess(abs(mic - remote), 0.3)
+            self.assertLess(abs(mic - seconds), 0.3)
+            self.assertGreater(self.tone(part, "remote")[660], 0.15)
+
+    def test_a_window_that_is_gone_ends_the_recording(self) -> None:
+        for sound in ("app", "system"):
+            with self.subTest(sound=sound):
+                for f in self.folder.iterdir():
+                    f.unlink()
+                (self.tmp / "w.sock").unlink(missing_ok=True)
+                peer, p = self.window(sound, 660)
+                self.growing(1, 1.0)
+                peer.close()
+                self.assertEqual(p.wait(timeout=10), 1)   # (bmeet-meeting stops the meeting then, and saves it)
+                self.assertIn("window", p.stderr.read())
+                for track in ("mic", "remote"):
+                    self.assertTrue(wav_ended(self.folder / f"part-1-{track}.wav"))
+                self.assertFalse((self.tmp / "recording").exists())
+
+    def test_without_the_app_nothing_is_recorded(self) -> None:
+        p = self.record("--window", str(self.tmp / "nobody.sock"), "--sound", "app", "--video", str(self.video))
+        self.assertEqual(p.wait(timeout=20), 1)
+        self.assertIn("window", p.stderr.read())
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertFalse((self.tmp / "recording").exists())
+
+    def by_hand(self) -> tuple["PacketPeer", subprocess.Popen]:
+        peer = PacketPeer(self.tmp / "w.sock", 660)
+        self.addCleanup(peer.close)
+        peer.start()
+        p = self.record("--window", str(self.tmp / "w.sock"), "--sound", "app", "--video", str(self.video))
+        self.assertTrue(wait_until(lambda: ("part", 1) in peer.ops()), peer.ops())
+        return peer, p
+
+    def test_no_device_is_opened_before_the_app_agrees(self) -> None:
+        # The recorder may be late: of an attempt that is over, while the next window is chosen. Until
+        # BMeet.app says that it means this recording there is none, whatever else it sends.
+        for sound in ("app", "system"):
+            with self.subTest(sound=sound):
+                (self.tmp / "w.sock").unlink(missing_ok=True)
+                peer = WindowPeer(self.tmp / "w.sock", 660, grants=False)
+                self.addCleanup(peer.close)
+                peer.start()
+                p = self.record("--window", str(self.tmp / "w.sock"), "--sound", sound, "--video", str(self.video))
+                self.assertTrue(wait_until(lambda: ("hello", None) in peer.ops()))
+                time.sleep(1.2)
+                self.assertEqual([f.name for f in self.folder.iterdir()], [])
+                peer.close()
+                self.assertEqual(p.wait(timeout=10), 1)
+                self.assertEqual([f.name for f in self.folder.iterdir()], [])
+                self.assertEqual(peer.ops(), [("hello", None)])
+
+    def test_an_app_that_never_answers_records_nothing(self) -> None:
+        peer = WindowPeer(self.tmp / "w.sock", 660, grants=False)
+        self.addCleanup(peer.close)
+        peer.start()
+        p = self.record("--window", str(self.tmp / "w.sock"), "--sound", "app", "--video", str(self.video))
+        self.assertTrue(wait_until(lambda: p.poll() is not None, timeout=15), "it still waits, or records")
+        self.assertEqual((p.returncode, list(self.folder.iterdir())), (1, []))
+
+    def test_sound_from_before_the_part_is_not_in_it(self) -> None:
+        import numpy as np
+        peer, p = self.by_hand()
+        peer.send(1, -0.6, np.full(24000, 0.5))                                    # (all of it is too early)
+        peer.send(1, -0.015, np.full(720, 0.5))                                    # (and this by a little)
+        peer.send(1, 0.0, np.full(4800, 0.1))
+        self.growing(1, 0.6)
+        set_state(self.state, "idle")
+        peer.ended_part(1)
+        self.assertEqual(p.wait(timeout=10), 0, p.stderr.read())
+        got = np.asarray(wav_samples(self.folder / "part-1-remote.wav"))
+        self.assertLess(np.abs(got).max(), 0.2)
+        self.assertGreater(got[160:1400].min(), 0.08)
+
+    def test_a_packet_that_spans_the_start_is_cut_there(self) -> None:
+        import numpy as np
+        peer, p = self.by_hand()
+        peer.send(1, -0.1, np.r_[np.full(4800, 0.5), np.full(9600, 0.1)])
+        self.growing(1, 0.6)
+        set_state(self.state, "idle")
+        peer.ended_part(1)
+        self.assertEqual(p.wait(timeout=10), 0, p.stderr.read())
+        got = np.asarray(wav_samples(self.folder / "part-1-remote.wav"))
+        self.assertLess(np.abs(got).max(), 0.2)
+        self.assertGreater(got[160:3000].min(), 0.08)
+
+    def test_sound_after_a_long_silence_is_at_its_time(self) -> None:
+        # (an application that says nothing for longer than the 5 s a gap was filled with at most)
+        import numpy as np
+        peer, p = self.by_hand()
+        peer.send(1, 0.0, np.full(4800, 0.1))
+        self.growing(1, 6.6)
+        peer.send(1, 6.3, np.full(4800, 0.1))
+        time.sleep(0.3)
+        set_state(self.state, "idle")
+        peer.ended_part(1)
+        self.assertEqual(p.wait(timeout=10), 0, p.stderr.read())
+        got = np.abs(np.asarray(wav_samples(self.folder / "part-1-remote.wav")))
+        first = 16000 + int(np.argmax(got[16000:] > 0.05))
+        self.assertAlmostEqual(first / 16000, 6.3, delta=0.01)
+        self.assertLess(got[1700:first - 100].max(), 0.01)
+
+    def test_a_pause_cuts_both_tracks_at_one_time(self) -> None:
+        # What was heard until the pause counts, also when it comes late; what was heard in it does not.
+        import numpy as np
+        peer, p = self.by_hand()
+        self.growing(1, 1.0)
+        set_state(self.state, "paused")
+        self.assertTrue(wait_until(lambda: ("end", 1) in peer.ops()))
+        end = next(m["seconds"] for m in peer.said if m["op"] == "end")
+        peer.send(1, end - 0.1, np.r_[np.full(4800, 0.1), np.full(9600, 0.5)])     # (0.1 s of the part, 0.2 s of the pause)
+        peer.ended_part(1)
+        self.assertTrue(wait_until(lambda: all(wav_ended(self.folder / f"part-1-{t}.wav") for t in ("mic", "remote"))))
+        time.sleep(0.5)
+        set_state(self.state, "recording")
+        self.assertTrue(wait_until(lambda: ("part", 2) in peer.ops()))
+        peer.send(1, end + 0.05, np.full(14400, 0.5))                             # (of the pause, and late)
+        peer.send(2, 0.0, np.full(4800, 0.1))
+        self.growing(2, 0.6)
+        set_state(self.state, "idle")
+        peer.ended_part(2)
+        self.assertEqual(p.wait(timeout=10), 0, p.stderr.read())
+        for track in ("mic", "remote"):
+            with self.subTest(track=track):
+                self.assertAlmostEqual(wav_info(self.folder / f"part-1-{track}.wav")[2] / 32000, end, delta=0.002)
+        one, two = (np.asarray(wav_samples(self.folder / f"part-{n}-remote.wav")) for n in (1, 2))
+        self.assertLess(np.abs(one).max(initial=0), 0.2)
+        self.assertGreater(one[int((end - 0.09) * 16000):int((end - 0.01) * 16000)].min(initial=1), 0.08)
+        self.assertLess(np.abs(two).max(), 0.2)
+        self.assertGreater(two[160:1400].min(), 0.08)
+
+    def marked(self, name: str, *freqs: float):
+        """The file NAME with these tones and a little noise, 20 s: no two moments of it are the same, so a
+        sample that is missing, there twice or at another place shows. Its samples."""
+        import numpy as np
+        t = np.arange(20 * 16000) / 16000
+        data = sum(0.2 * np.sin(2 * np.pi * f * t) for f in freqs) * 32767
+        data = (data + np.random.default_rng(len(freqs)).integers(-60, 61, len(t))).astype("<i2")
+        data[0] = 100                                     # (where it begins in a track: at the first sound)
+        with wave.open(str(self.tmp / name), "wb") as w:
+            w.setparams((1, 2, 16000, 0, "NONE", ""))
+            w.writeframes(data.tobytes())
+        return data.astype(int)
+
+    def test_a_file_is_heard_until_its_part_ends(self) -> None:
+        # The stand-in of a device gives its file in pieces. A part that ends between two of them has what
+        # was due until then, each sample once, and nothing from after its end: also when the next piece
+        # is late. (BMEET_TEST_MOVIES=FOLDER keeps the tracks there.)
+        from unittest import mock
+
+        import numpy as np
+        files = {"mic": self.marked("mic.wav", 440), "remote": self.marked("system.wav", 660, 880)}
+        for sound, every in (("app", 5), ("system", 5), ("app", 1500), ("system", 1500)):     # (5 ms: in time)
+            with self.subTest(sound=sound, every=every), mock.patch.dict(os.environ, BMEET_RECORD_FILE_EVERY=str(every)):
+                (self.tmp / "w.sock").unlink(missing_ok=True)
+                self.folder = self.tmp / f"{sound}-{every}"
+                self.folder.mkdir()
+                set_state(self.state, "recording")
+                peer, p = self.window(sound, 660, PacketPeer)
+                had, ends = {}, {}                        # (seconds: of the file in the track right before the end; the end)
+                for part, then in ((1, "paused"), (2, "idle")):
+                    if part == 2:
+                        set_state(self.state, "recording")
+                        self.assertTrue(wait_until(lambda: ("part", 2) in peer.ops()))
+                    self.growing(part, 1.0)
+
+                    def behind() -> float:
+                        had[part] = wav_info(self.folder / f"part-{part}-mic.wav")[2] / 32000
+                        return (peer.clock.now() - peer.time(part, had[part])) / peer.clock.per_second
+
+                    self.assertTrue(wait_until(lambda: behind() > (0.2 if every > 1000 else 0)))
+                    set_state(self.state, then)
+                    self.assertTrue(wait_until(lambda: ("end", part) in peer.ops()))
+                    ends[part] = next(m["seconds"] for m in peer.said if (m["op"], m.get("part")) == ("end", part))
+                    if sound == "app":                    # (the application's sound is no file's: all of it comes now)
+                        t = np.arange(int(ends[part] * 48000)) / 48000
+                        for at in range(0, len(t), 48000):
+                            peer.send(part, at / 48000, 0.2 * np.sin(2 * np.pi * 660 * t[at:at + 48000]))
+                        peer.ended_part(part)
+                    self.assertTrue(wait_until(lambda: wav_ended(self.folder / f"part-{part}-remote.wav")))
+                self.assertEqual(p.wait(timeout=10), 0, p.stderr.read())
+                if os.environ.get("BMEET_TEST_MOVIES"):
+                    kept = Path(os.environ["BMEET_TEST_MOVIES"]) / self.folder.name
+                    shutil.copytree(self.folder, kept)
+                    (kept / "said.json").write_text(json.dumps({"had": had, "said": peer.said}))
+                for part, end in ends.items():
+                    if every > 1000:
+                        self.assertGreater(end - had[part], 0.15)     # (it was late, or this shows nothing)
+                    for track in ("mic", "remote"):
+                        with self.subTest(part=part, track=track):
+                            got = (wav_samples(self.folder / f"part-{part}-{track}.wav") * 32768).astype(int)
+                            self.assertAlmostEqual(len(got), end * 16000, delta=1)
+                            tones = {f for f in (440, 660, 880) if level(got[-4000:] / 32768, f) > 0.18}
+                            if (sound, track) == ("app", "remote"):   # (BMeet.app sends it: no file)
+                                self.assertEqual(tones, {660})
+                                continue
+                            first = int(np.argmax(got != 0))
+                            heard = np.trim_zeros(got[first:], "b")
+                            self.assertLessEqual(np.abs(heard - files[track][:len(heard)]).max(), 1)
+                            # (a sound that begins in the first 20 ms of its track is not moved: Sink.append)
+                            missing = len(got) - first - len(heard) - (320 if first == 0 else 0)
+                            self.assertLessEqual(missing, 160 if every == 5 else 2, "samples before the end")
+                            self.assertEqual(tones, {440} if track == "mic" else {660, 880})
+
+    def test_no_sound_is_guessed(self) -> None:
+        # What cannot be meant is refused: another sound than the two, none, in person
+        for args in (["--sound", "all"], [], ["--sound", "app", "--mic-only"]):
+            with self.subTest(args=args):
+                p = self.record("--window", str(self.tmp / "w.sock"), "--video", str(self.video), *args)
+                self.assertEqual(p.wait(timeout=20), 2)
+                self.assertEqual(list(self.folder.iterdir()), [])
+
+
+FFMPEG = shutil.which("ffmpeg")
+
+
+def ffmpeg(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([str(FFMPEG), "-hide_banner", "-nostdin", *args], capture_output=True, timeout=120)
+
+
+def movie_streams(path: Path) -> tuple[float, list[str]]:
+    """(seconds, a line per stream) of a movie, as ffmpeg reads it."""
+    text = ffmpeg("-i", str(path)).stderr.decode(errors="replace")
+    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", text)
+    seconds = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
+    return seconds, re.findall(r"Stream #\S+ (.+)", text)
+
+
+def movie_pictures(path: Path) -> list[float]:
+    """When each picture of the movie comes, in seconds."""
+    out = ffmpeg("-i", str(path), "-map", "0:v", "-c", "copy", "-f", "framecrc", "-").stdout.decode()
+    num, den = map(int, re.search(r"^#tb 0: (\d+)/(\d+)", out, re.M).groups())
+    return [int(line.split(",")[2]) * num / den for line in out.splitlines() if line and not line.startswith("#")]
+
+
+def movie_colour(path: Path, at: float) -> str:
+    """What a viewer sees `at` seconds: red, blue, or the picture's mean RGB. (A window that stands
+    still has about one picture a second: the one on the screen is the last one before that time.)"""
+    raw = ffmpeg("-i", str(path), "-map", "0:v", "-vf", "scale=1:1:flags=area", "-fps_mode", "cfr", "-r", "30",
+                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-").stdout
+    frame = raw[int(at * 30) * 3:][:3]
+    return colour_of(frame) if len(frame) == 3 else "no picture"
+
+
+def colour_of(rgb: bytes) -> str:
+    r, g, b = rgb
+    return "red" if r > 150 and max(g, b) < 90 else "blue" if b > 150 and max(r, g) < 90 else f"{r},{g},{b}"
+
+
+def stored_colours(path: Path) -> set[str]:
+    """The colours of all pictures that are in the file, also of one that a player is told to leave out."""
+    raw = ffmpeg("-ignore_editlist", "1", "-i", str(path), "-map", "0:v", "-vf", "scale=1:1:flags=area", "-fps_mode",
+                 "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-").stdout
+    return {colour_of(raw[i:i + 3]) for i in range(0, len(raw), 3)}
+
+
+def movie_sound(path: Path):
+    """A movie's decoded sound, 16 kHz mono floats."""
+    import numpy as np
+    raw = ffmpeg("-i", str(path), "-map", "0:a", "-ac", "1", "-ar", "16000", "-f", "s16le", "-").stdout
+    return np.frombuffer(raw, "<i2") / 32768
+
+
+def tones_in(samples, start: float, end: float) -> set[int]:
+    """Which of the tests' tones are heard between two times."""
+    piece = samples[int(start * 16000):int(end * 16000)]
+    return {f for f in (440, 660, 880) if len(piece) and level(piece, f) > 0.08}
+
+
+@unittest.skipUnless(sys.platform == "darwin" and recorder() and FFMPEG, "macOS with bmeet-record built, and ffmpeg")
+class Movie(unittest.TestCase):
+    """bmeet-record movie DIR OUT: a video meeting's parts (part-N.mov, part-N-mic.wav,
+    part-N-remote.wav) become one MP4 with one mixed audio track."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="bm-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.dir, self.out = self.tmp / "video", self.tmp / "Meetings/2026-01-02_0304-meeting.mp4"
+        self.dir.mkdir()
+        self.out.parent.mkdir()
+
+    def part(self, n: int, colour: str, seconds: float, remote: int, sound: float | None = None) -> None:
+        r = ffmpeg("-f", "lavfi", "-i", f"color=c={colour}:s=640x360:r=30:d={seconds}", "-c:v", "h264_videotoolbox",
+                   "-allow_sw", "1", "-b:v", "500k", "-an", str(self.dir / f"part-{n}.mov"))
+        self.assertEqual(r.returncode, 0, r.stderr[-600:])
+        tones_wav(self.dir / f"part-{n}-mic.wav", sound or seconds, 440)
+        tones_wav(self.dir / f"part-{n}-remote.wav", sound or seconds, remote)
+
+    def movie(self) -> subprocess.CompletedProcess:
+        return subprocess.run([str(recorder()), "movie", str(self.dir), str(self.out)], capture_output=True, text=True,
+                              timeout=60)
+
+    def test_the_parts_become_one_movie_with_both_sides(self) -> None:
+        self.part(1, "red", 2, 660)
+        self.part(2, "blue", 2, 880)
+        r = self.movie()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), str(self.out))
+        seconds, streams = movie_streams(self.out)
+        self.assertAlmostEqual(seconds, 4, delta=0.15)
+        self.assertEqual(sorted(s.split(":")[0] for s in streams), ["Audio", "Video"], streams)
+        video = next(s for s in streams if s.startswith("Video:"))
+        self.assertIn("h264", video)
+        self.assertIn("640x360", video)
+        self.assertIn("aac", next(s for s in streams if s.startswith("Audio:")))
+        self.assertEqual([movie_colour(self.out, t) for t in (0.0, 1.9, 2.1, 3.9)], ["red", "red", "blue", "blue"])
+        sound = movie_sound(self.out)
+        self.assertEqual((tones_in(sound, 0.2, 1.9), tones_in(sound, 2.1, 3.8)), ({440, 660}, {440, 880}))
+        self.assertEqual([p.name for p in self.out.parent.iterdir()], [self.out.name])   # (nothing half-made)
+
+    def test_a_movie_that_is_there_is_never_written_over(self) -> None:
+        self.part(1, "red", 1, 660)
+        self.out.write_bytes(b"another meeting's")
+        r = self.movie()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.out.read_bytes(), b"another meeting's")
+        second = Path(r.stdout.strip())
+        self.assertEqual(second, self.out.with_name("2026-01-02_0304-meeting-2.mp4"))
+        self.assertEqual(movie_colour(second, 0.5), "red")
+
+    def test_a_picture_that_does_not_change_lasts_as_long_as_the_sound(self) -> None:
+        self.part(1, "red", 1, 660, sound=3)
+        r = self.movie()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertAlmostEqual(movie_streams(self.out)[0], 3, delta=0.15)
+        self.assertEqual(tones_in(movie_sound(self.out), 2.0, 2.9), {440, 660})
+
+    def test_it_waits_until_the_app_has_finished_the_picture(self) -> None:
+        import fcntl
+        self.part(1, "red", 1, 660)
+        ready, late = self.dir / "part-1.mov", self.dir / "writing-1.mov"
+        ready.rename(late)
+        with open(self.dir / "video.open", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            p = subprocess.Popen([str(recorder()), "movie", str(self.dir), str(self.out)], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+            self.addCleanup(end_process, p)
+            time.sleep(1.5)
+            self.assertIsNone(p.poll())
+            self.assertFalse(self.out.exists())
+            late.rename(ready)
+        out, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(movie_colour(self.out, 0.5), "red")
+
+    def test_no_picture_or_a_broken_one_is_no_movie(self) -> None:
+        tones_wav(self.dir / "part-1-mic.wav", 1, 440)
+        tones_wav(self.dir / "part-1-remote.wav", 1, 660)
+        for what, status in ((None, 3), (b"not a movie", 1)):
+            with self.subTest(what=what):
+                if what:
+                    (self.dir / "part-1.mov").write_bytes(what)
+                r = self.movie()
+                self.assertEqual((r.returncode, r.stdout), (status, ""), r.stderr)
+                self.assertEqual(list(self.out.parent.iterdir()), [])
+                self.assertTrue((self.dir / "part-1-mic.wav").exists())   # (what there is stays)
+
+    def cut(self, name: str, to: str, *flags: str) -> None:
+        """The part's picture NAME as TO, without its end: its last fragment, or for a file that has
+        none the last 40 % of its bytes."""
+        whole = self.tmp / "whole.mov"
+        r = ffmpeg("-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=4", "-c:v", "h264_videotoolbox", "-allow_sw", "1",
+                   "-b:v", "500k", "-g", "30", "-an", *flags, str(whole))
+        self.assertEqual(r.returncode, 0, r.stderr[-600:])
+        data = whole.read_bytes()
+        (self.dir / name).unlink(missing_ok=True)
+        (self.dir / to).write_bytes(data[:data.rindex(b"moof") - 4 if b"moof" in data else len(data) * 6 // 10])
+
+    def ends(self, status: int, why: str = "") -> Path | None:
+        """The movie is made with this exit status, or none is (1); the parts stay as they are."""
+        before = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+        r = self.movie()
+        self.assertEqual(r.returncode, status, r.stderr)
+        self.assertIn(why, r.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in self.dir.iterdir()}, before)
+        made = [str(p) for p in self.out.parent.iterdir()]
+        self.assertEqual(made, r.stdout.split())
+        self.assertEqual(len(made), 0 if status == 1 else 1)
+        return Path(made[0]) if made else None
+
+    def test_a_picture_that_was_cut_short_is_said_to_be(self) -> None:
+        # (BMeet.app crashed: writing-1.mov can be read up to its last fragment)
+        self.part(1, "red", 4, 660)
+        self.cut("part-1.mov", "writing-1.mov", "-movflags", "frag_keyframe+empty_moov")
+        movie = self.ends(4, "part 1")
+        self.assertAlmostEqual(movie_streams(movie)[0], 4, delta=0.15)
+        self.assertGreater(len(movie_pictures(movie)), 30)
+        self.assertEqual(tones_in(movie_sound(movie), 0.2, 3.8), {440, 660})
+
+    def test_an_interrupted_picture_that_cannot_be_read_is_not_none(self) -> None:
+        self.part(1, "red", 1, 660)
+        for what in (b"", b"not a movie"):
+            with self.subTest(what=what):
+                (self.dir / "part-1.mov").unlink(missing_ok=True)
+                (self.dir / "writing-1.mov").write_bytes(what)
+                self.ends(1, "writing-1.mov")
+
+    def test_one_part_without_its_picture_is_said_to_be(self) -> None:
+        self.part(1, "red", 1, 660)
+        self.part(2, "blue", 1, 880)
+        (self.dir / "part-2.mov").unlink()
+        for what in (None, b"not a movie"):
+            with self.subTest(what=what):
+                if what:
+                    (self.dir / "writing-2.mov").write_bytes(what)
+                movie = self.ends(4, "part 2")
+                self.assertAlmostEqual(movie_streams(movie)[0], 2, delta=0.15)
+                self.assertEqual(tones_in(movie_sound(movie), 1.1, 1.9), {440, 880})
+                movie.unlink()
+
+    def test_a_second_part_that_is_damaged_is_no_movie(self) -> None:
+        self.part(1, "red", 1, 660)
+        self.part(2, "blue", 4, 880)
+        self.cut("part-2.mov", "part-2.mov", "-movflags", "+faststart")
+        self.ends(1)
+
+    def test_a_damaged_track_is_not_silence(self) -> None:
+        self.part(1, "red", 1, 660)
+        self.part(2, "blue", 1, 880)
+        track = self.dir / "part-2-remote.wav"
+        whole = track.read_bytes()
+        for what, data, status in (("missing", None, 1), ("empty", b"", 1), ("not a sound", b"\0" * len(whole), 1),
+                                   ("cut short", whole[:len(whole) // 2], 4)):
+            with self.subTest(what=what):
+                track.unlink(missing_ok=True)
+                if data is not None:
+                    track.write_bytes(data)
+                movie = self.ends(status, "part-2-remote.wav")
+                if movie:
+                    self.assertEqual(tones_in(movie_sound(movie), 1.05, 1.45), {440, 880})
+                    movie.unlink()
+
+    TONES = {"mic": 440, "remote": 660}
+
+    def track(self, side: str, seconds: float, said: float | None = None) -> None:
+        """Part 1's track of `side` with `seconds` of its sound, and a header that says `said` seconds;
+        None: no length yet, as a recorder leaves it that was killed (Sink.open)."""
+        path = self.dir / f"part-1-{side}.wav"
+        tones_wav(path, seconds, self.TONES[side])
+        size = 0xFFFFFFFF - 36 if said is None else int(said * 16000) * 2
+        data = path.read_bytes()
+        path.write_bytes(data[:4] + struct.pack("<I", size + 36) + data[8:40] + struct.pack("<I", size) + data[44:])
+
+    def test_a_track_that_ends_before_its_part_is_no_whole_one(self) -> None:
+        # (the recorder was killed; the picture, and maybe the other side, went on)
+        self.part(1, "red", 4, 660)
+        for short in (("mic",), ("remote",), ("mic", "remote")):
+            for seconds in (2, 3.5, 0):
+                with self.subTest(short=short, seconds=seconds):
+                    for side in self.TONES:
+                        self.track(side, seconds if side in short else 4, None if side in short else 4)
+                    r = self.movie()
+                    self.assertEqual(r.returncode, 4, r.stderr)
+                    why = r.stderr.splitlines()[-1]          # (what the menu's report says)
+                    self.assertEqual([side for side in self.TONES if f"part-1-{side}.wav" in why], list(short), why)
+                    self.out.unlink()
+                    movie = self.ends(4)                     # (and the parts stay as they are)
+                    self.assertAlmostEqual(movie_streams(movie)[0], 4, delta=0.15)
+                    self.assertEqual(movie_colour(movie, 3.8), "red")
+                    sound = movie_sound(movie)
+                    if seconds:
+                        self.assertEqual(tones_in(sound, 0.2, seconds - 0.2), {440, 660})
+                    if seconds < 3:
+                        self.assertEqual(tones_in(sound, seconds + 0.2, 3.8),
+                                         {tone for side, tone in self.TONES.items() if side not in short})
+                    movie.unlink()
+
+    def test_a_track_of_a_killed_recorder_can_be_whole(self) -> None:
+        self.part(1, "red", 4, 660)
+        for sides in (("mic",), ("remote",), ("mic", "remote")):
+            for seconds in (4, 3.9):         # (what it had not written yet: a device's last buffer or two)
+                with self.subTest(sides=sides, seconds=seconds):
+                    for side in self.TONES:
+                        self.track(side, seconds if side in sides else 4, None if side in sides else 4)
+                    movie = self.ends(0)
+                    self.assertEqual(tones_in(movie_sound(movie), 0.2, 3.7), {440, 660})
+                    movie.unlink()
+
+    def test_a_finished_track_that_has_less_than_it_says_is_cut_short(self) -> None:
+        self.part(1, "red", 4, 660)
+        for short in (("mic",), ("remote",), ("mic", "remote")):
+            with self.subTest(short=short):
+                for side in self.TONES:
+                    self.track(side, 2 if side in short else 4, 4)
+                for side in short:
+                    self.ends(4, f"part-1-{side}.wav was cut short").unlink()
+
+    def test_a_side_that_is_silent_is_no_damage(self) -> None:
+        self.part(1, "red", 1, 660)
+        track = self.dir / "part-1-remote.wav"
+        whole = track.read_bytes()
+        nothing = whole[:4] + struct.pack("<I", 36) + whole[8:40] + struct.pack("<I", 0)
+        silence = whole[:44] + bytes(len(whole) - 44)
+        # (the recorder was killed: its header has no length yet)
+        killed = whole[:4] + struct.pack("<I", 0xFFFFFFFF) + whole[8:40] + struct.pack("<I", 0xFFFFFFFF - 36) + whole[44:]
+        for what, data, tones in (("nothing", nothing, {440}), ("silence", silence, {440}), ("killed", killed, {440, 660})):
+            with self.subTest(what=what):
+                track.write_bytes(data)
+                movie = self.ends(0)
+                self.assertEqual(tones_in(movie_sound(movie), 0.1, 0.9), tones)
+                movie.unlink()
+
+    def test_a_movie_that_does_not_take_everything_is_no_movie(self) -> None:
+        from unittest import mock
+        self.part(1, "red", 3, 660)
+        for what in ("picture:20", "sound:3"):
+            with self.subTest(what=what), mock.patch.dict(os.environ, {"BMEET_RECORD_MOVIE_REFUSES": what}):
+                self.ends(1)
+
+
 FAKE_TRANSCRIBE = r'''
 import json, os, signal, sys, time
 from pathlib import Path
@@ -576,6 +1314,16 @@ class MeetingRunner(unittest.TestCase):
     def run_cmd(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(self.cmd(*args), env=self.env, capture_output=True, text=True, timeout=120)
 
+    def test_a_start_whose_window_is_gone_ends_at_once(self) -> None:
+        # (no other meeting can start as long as this one does; bmeet-record itself, which ends sooner
+        # than a stand-in: BMeet.app no longer listens there)
+        for n in range(3):
+            began = time.monotonic()
+            r = self.run_cmd("start", "--video", str(self.tmp / "gone.sock"), "--sound", "app")
+            took = time.monotonic() - began
+            self.assertEqual((r.returncode, (self.tmp / "run/bmeet/meeting_state").read_text().strip()), (1, "idle"), r.stderr)
+            self.assertLess(took, 3, r.stderr + (self.tmp / "run/bmeet/units/bmeet-meeting-audio.log").read_text())
+
     def test_a_meeting(self) -> None:
         run = self.tmp / "run/bmeet"
         r = self.run_cmd("start")
@@ -643,6 +1391,1003 @@ class MeetingRunner(unittest.TestCase):
         self.assertEqual(titles[:2], ["Meeting NOT started", "Meeting started: your microphone is not recording"])
 
 
+class VideoApp(WindowPeer):
+    """BMeet.app in a video meeting: it also writes the picture (a clip per part, made before) and
+    holds video.open until it has, for `slow` seconds after the recording."""
+
+    def __init__(self, path: Path, clips: dict[int, Path], freq: float = 660, slow: float = 0) -> None:
+        super().__init__(path, freq)
+        self.clips, self.slow, self.held, self.folder = clips, slow, None, None
+
+    def heard(self, message: dict) -> None:
+        import fcntl
+        if message["op"] == "hello":
+            self.folder = Path(message["video"])
+            self.held = open(self.folder / "video.open", "w")
+            fcntl.flock(self.held, fcntl.LOCK_EX)
+        elif message["op"] == "end" and message["part"] in self.clips:
+            shutil.copy(self.clips[message["part"]], self.folder / f"part-{message['part']}.mov")
+
+    def run(self) -> None:
+        super().run()
+        if self.held:
+            time.sleep(self.slow)
+            self.held.close()
+
+
+@unittest.skipUnless(sys.platform == "darwin" and recorder() and FFMPEG, "macOS with bmeet-record built, and ffmpeg")
+class VideoMeeting(unittest.TestCase):
+    """bmeet-meeting start --video SOCKET --sound app|system: a meeting as any other, whose window
+    BMeet.app records; its movie is made after the stop, next to the transcript."""
+    cmd, run_cmd = MeetingRunner.cmd, MeetingRunner.run_cmd
+
+    def setUp(self) -> None:
+        MeetingRunner.setUp(self)
+        self.run_dir, self.meetings = self.tmp / "run/bmeet", self.tmp / "Meetings"
+        tones_wav(self.tmp / "mic.wav", 30, 440)
+        tones_wav(self.tmp / "system.wav", 30, 660, 880)
+        self.env["BMEET_RECORD_SYSTEM_FILE"] = str(self.tmp / "system.wav")
+        self.clips = {}
+        for n, colour in ((1, "red"), (2, "blue")):
+            self.clips[n] = self.tmp / f"{colour}.mov"
+            r = ffmpeg("-f", "lavfi", "-i", f"color=c={colour}:s=640x360:r=30:d=1", "-c:v", "h264_videotoolbox",
+                       "-allow_sw", "1", "-b:v", "500k", "-an", str(self.clips[n]))
+            self.assertEqual(r.returncode, 0, r.stderr[-600:])
+
+    def app(self, **more) -> VideoApp:
+        app = VideoApp(self.tmp / "w.sock", self.clips, **more)
+        self.addCleanup(app.close)
+        app.start()
+        return app
+
+    def start(self, sound: str = "app") -> subprocess.CompletedProcess:
+        return self.run_cmd("start", "--video", str(self.tmp / "w.sock"), "--sound", sound)
+
+    def state(self) -> str:
+        return (self.run_dir / "meeting_state").read_text().strip()
+
+    def video(self) -> dict:
+        return json.loads((self.run_dir / "meeting-video").read_text())
+
+    def recorded(self, part: int, seconds: float = 1.5) -> None:
+        name = (self.run_dir / "meeting-toggle.started").read_text().strip()
+        wav = self.run_dir / "meeting-audio" / name / f"part-{part}-mic.wav"
+        self.assertTrue(wait_until(lambda: wav_info(wav)[2] > seconds * 32000), f"part {part} is not recorded")
+
+    def saved(self) -> Path:
+        self.assertTrue(wait_until(lambda: self.video()["state"] not in ("recording", "saving"), timeout=40), self.video())
+        self.assertEqual(self.video()["state"], "saved", self.video())
+        return Path(self.video()["file"])
+
+    def test_the_movie_is_saved_next_to_the_transcript(self) -> None:
+        app = self.app()
+        r = self.start()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.state(), self.video()["state"]), ("recording", "recording"))
+        self.assertTrue(wait_until(lambda: app.folder is not None))
+        self.assertEqual(app.said[0]["sound"], "app")
+        self.assertNotIn(self.run_dir, app.folder.parents)      # (the picture is never on the RAM disk)
+        self.assertEqual(app.folder.stat().st_mode & 0o777, 0o700)
+        self.recorded(1)
+        self.assertEqual(self.run_cmd("pause").returncode, 0)
+        self.assertTrue(wait_until(lambda: ("end", 1) in app.ops()))
+        time.sleep(1.5)
+        self.assertEqual(self.run_cmd("resume").returncode, 0)
+        self.assertTrue(wait_until(lambda: ("part", 2) in app.ops()))
+        self.recorded(2)
+        r = self.run_cmd("stop")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        md = Path(r.stdout.strip())
+        movie = self.saved()
+        self.assertEqual(movie, md.with_suffix(".mp4"))
+        ends = [m["seconds"] for m in app.said if m["op"] == "end"]
+        self.assertAlmostEqual(movie_streams(movie)[0], sum(ends), delta=0.5)      # (without the pause)
+        self.assertEqual([movie_colour(movie, t) for t in (0.5, ends[0] + 0.5)], ["red", "blue"])
+        sound = movie_sound(movie)
+        self.assertEqual(tones_in(sound, 0.3, ends[0] - 0.3), {440, 660})
+        self.assertEqual(tones_in(sound, ends[0] + 0.3, sum(ends) - 0.4), {440, 660})
+        self.assertFalse(app.folder.exists())
+        # the transcript goes its usual way, and what tidies up after it leaves the movie
+        folder = self.run_dir / "meeting-audio" / self.video()["name"]
+        self.assertTrue(wait_until(lambda: not folder.exists() and "Person 1" in md.read_text(), timeout=20))
+        self.assertEqual(self.run_cmd("cleanup").returncode, 0)
+        self.assertTrue(movie.exists())
+        self.assertNotIn(False, [ok for _, ok in notes_in(self.tmp / "notes.jsonl")])
+
+    def test_all_the_macs_sound_only_when_asked(self) -> None:
+        self.app(freq=1000)
+        self.assertEqual(self.start("system").returncode, 0)
+        self.recorded(1)
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        self.assertEqual(tones_in(movie_sound(self.saved()), 0.3, 1.3), {440, 660, 880})
+
+    def test_a_meeting_that_is_on_stays_as_it_is(self) -> None:
+        self.assertEqual(self.run_cmd("start").returncode, 0)
+        name = (self.run_dir / "meeting-toggle.started").read_text()
+        app = self.app()
+        r = self.start()
+        self.assertEqual(r.returncode, 3, r.stderr)             # (not 0: BMeet.app must not think it started)
+        self.assertEqual((self.state(), (self.run_dir / "meeting-toggle.started").read_text()), ("recording", name))
+        self.assertEqual(app.said, [])
+        self.assertFalse((self.run_dir / "meeting-video").exists())
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        self.assertEqual(list(self.meetings.glob("*.mp4")), [])
+
+    def test_a_start_or_stop_that_runs_is_no_start(self) -> None:
+        import fcntl
+        self.app()
+        self.run_dir.mkdir(parents=True)
+        with open(self.run_dir / "meeting.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.start().returncode, 3)
+            self.assertEqual(self.run_cmd("start").returncode, 0)     # (as before, without a video)
+
+    def test_without_the_app_nothing_starts(self) -> None:
+        r = self.start()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.state(), "idle")
+        self.assertFalse((self.run_dir / "meeting-toggle.started").exists())
+        self.assertEqual(json.loads(self.run_cmd("list").stdout), [])
+        self.assertEqual(list((self.run_dir / "meeting-audio").iterdir()), [])
+        self.assertEqual(list(self.tmp.glob("*-video")), [])
+        self.assertFalse((self.run_dir / "meeting-video").exists())
+        self.assertEqual(notes_in(self.tmp / "notes.jsonl"), [("Meeting NOT started", False)])
+
+    def test_what_is_not_clear_is_refused(self) -> None:
+        sock = str(self.tmp / "w.sock")
+        for args in (["start", "--video", sock], ["start", "--video", sock, "--sound", "all"], ["start", "--sound", "app"],
+                     ["start", "--video", sock, "--sound", "app", "--in-person"], ["start", "--video"],
+                     ["toggle", "--video", sock, "--sound", "app"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_cmd(*args).returncode, 2)
+                self.assertFalse((self.run_dir / "meeting_state").exists())
+
+    def test_a_window_that_is_gone_ends_the_meeting_and_keeps_what_there_is(self) -> None:
+        app = self.app()
+        self.assertEqual(self.start().returncode, 0)
+        self.recorded(1)
+        folder = app.folder
+        shutil.copy(self.clips[1], folder / "part-1.mov")        # (the app finishes its picture and closes)
+        app.close()
+        self.assertTrue(wait_until(lambda: self.state() == "idle", timeout=20))
+        movie = self.saved()
+        self.assertEqual(movie_colour(movie, 0.5), "red")
+        self.assertEqual(tones_in(movie_sound(movie), 0.3, 1.3), {440, 660})
+        self.assertTrue(wait_until(lambda: json.loads(self.run_cmd("list").stdout)[0]["status"] == "completed", timeout=20))
+        self.assertIn(("Meeting recording stopped unexpectedly", False), notes_in(self.tmp / "notes.jsonl"))
+
+    def test_a_long_save_holds_nothing_up(self) -> None:
+        self.app(slow=6)
+        self.assertEqual(self.start().returncode, 0)
+        self.recorded(1)
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        self.assertEqual(self.video()["state"], "saving")
+        self.assertEqual(self.run_cmd("start").returncode, 0)     # (the next meeting starts meanwhile)
+        self.assertEqual((self.state(), self.video()["state"]), ("recording", "saving"))
+        movie = self.saved()
+        self.assertEqual(self.state(), "recording")
+        self.assertEqual(movie_colour(movie, 0.5), "red")
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+
+    def test_no_picture_leaves_no_sound_on_the_disk(self) -> None:
+        self.clips.clear()
+        app = self.app()
+        self.assertEqual(self.start().returncode, 0)
+        self.recorded(1)
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        self.assertTrue(wait_until(lambda: self.video()["state"] == "empty", timeout=30), self.video())
+        self.assertFalse(app.folder.exists())
+        self.assertEqual(list(self.meetings.glob("*.mp4")), [])
+
+    def test_a_movie_that_cannot_be_made_keeps_its_parts_and_says_so(self) -> None:
+        self.clips[1].write_bytes(b"not a movie")
+        app = self.app()
+        self.assertEqual(self.start().returncode, 0)
+        self.recorded(1)
+        self.assertEqual(self.run_cmd("stop").returncode, 0)
+        self.assertTrue(wait_until(lambda: self.video()["state"] == "failed", timeout=30), self.video())
+        self.assertEqual(self.video()["folder"], str(app.folder))
+        self.assertTrue(self.video()["why"])
+        self.assertEqual({p.name for p in app.folder.iterdir()} & {"part-1.mov", "part-1-mic.wav", "part-1-remote.wav"},
+                         {"part-1.mov", "part-1-mic.wav", "part-1-remote.wav"})
+        self.assertEqual(self.run_cmd("cleanup").returncode, 0)
+        self.assertTrue((app.folder / "part-1.mov").exists())
+
+    def test_a_save_that_was_cut_short_is_finished_later(self) -> None:
+        # (the Mac was restarted while the movie was made: its folder is on the disk, nothing runs)
+        folder = self.tmp / "2026-01-02_0304-video"
+        folder.mkdir()
+        shutil.copy(self.clips[1], folder / "part-1.mov")
+        tones_wav(folder / "part-1-mic.wav", 1, 440)
+        tones_wav(folder / "part-1-remote.wav", 1, 660)
+        (folder / "movie").write_text("2026-01-02_0304-meeting\n")
+        self.assertEqual(self.run_cmd("cleanup").returncode, 0)
+        movie = self.saved()
+        self.assertEqual(movie, self.meetings / "2026-01-02_0304-meeting.mp4")
+        self.assertEqual(movie_colour(movie, 0.5), "red")
+
+    def test_a_movie_that_lacks_something_is_shown_with_its_parts(self) -> None:
+        folder = self.tmp / "2026-01-02_0304-video"
+        folder.mkdir()
+        shutil.copy(self.clips[1], folder / "part-1.mov")
+        for n in (1, 2):
+            tones_wav(folder / f"part-{n}-mic.wav", 1, 440)
+            tones_wav(folder / f"part-{n}-remote.wav", 1, 660)
+        (folder / "writing-2.mov").write_bytes(b"not a movie")
+        (folder / "movie").write_text(f"{self.meetings}/2026-01-02_0304-meeting\n")
+        parts = {p.name for p in folder.iterdir()}
+        for _ in range(2):                    # (it is made once: a cleanup later makes no second one)
+            self.assertEqual(self.run_cmd("cleanup").returncode, 0)
+            self.assertTrue(wait_until(lambda: self.video()["state"] not in ("recording", "saving"), timeout=40), self.video())
+            said = self.video()
+            self.assertEqual((said["state"], said.get("folder")), ("partial", str(folder)), said)
+            self.assertIn("part 2", said["why"])
+            self.assertEqual([str(p) for p in self.meetings.glob("*.mp4")], [said["file"]])
+            self.assertLessEqual(parts, {p.name for p in folder.iterdir()})
+        self.assertEqual(movie_colour(Path(said["file"]), 0.5), "red")
+
+    def test_the_movie_goes_where_the_transcript_goes(self) -> None:
+        # (no access to the Meetings folder: both are saved next to the index)
+        self.meetings.write_text("a file is in the way\n")
+        self.app()
+        self.assertEqual(self.start().returncode, 0)
+        self.recorded(1)
+        r = self.run_cmd("stop")
+        self.assertEqual(self.saved(), Path(r.stdout.strip()).with_suffix(".mp4"))
+        self.assertEqual(self.saved().parent, self.tmp)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "macOS")
+class MovieSound(unittest.TestCase):
+    """A video meeting's sound on its way from the recording to the movie's parts. bmeet-meeting runs
+    in this process; its units are only written down, and no disk is mounted or detached. Whatever
+    fails, each track is whole somewhere, and a movie is only started with all of them."""
+    NAME = "2026-10-20_1147"
+    WORDS = "# Live\n\n## Meeting Info\n\n- **Speakers:** You\n\n## Transcript\n\n### You\n\nhello there\n"
+
+    def setUp(self) -> None:
+        from unittest import mock
+        MeetingRunner.setUp(self)
+        (self.tmp / "config/bmeet/speakers").write_text("off\n")
+        env = mock.patch.dict(os.environ, self.env)
+        env.start()
+        self.addCleanup(env.stop)
+        self.bm = bm = load(MACOS / "bmeet-meeting", "bmeet_meeting_movie_sound_test")
+        self.units, self.notes, self.detached = [], [], []
+        run = subprocess.run
+
+        def no_disks(args, *more, **kwargs):
+            if args[0] in ("diskutil", "hdiutil", "newfs_hfs"):
+                self.detached.append(args[0])
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return run(args, *more, **kwargs)
+        for what, to in (("unit_start", lambda name, *a, **k: self.units.append(name) or True),
+                         ("unit_active", lambda name: False), ("unit_stop", lambda name, **k: None),
+                         ("whisper_up", lambda: None), ("ram_device", lambda: "/dev/disk999"),
+                         ("notify", lambda title, body="", ok=True: self.notes.append((title, ok)))):
+            patch = mock.patch.object(bm, what, to)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(subprocess, "run", no_disks)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def meeting(self, name: str = NAME) -> None:
+        """A video meeting that records: two tracks, the live transcript, a picture."""
+        bm = self.bm
+        folder, video = bm.AUDIO_ROOT / name, bm.video_folder(name)
+        folder.mkdir(parents=True)
+        video.mkdir()
+        self.sound = {}
+        for track, freq in (("mic", 440), ("remote", 660)):
+            wav = folder / f"part-1-{track}.wav"
+            tones_wav(wav, 1, freq)
+            self.sound[wav.name] = wav.read_bytes()
+        (folder / "live.md").write_text(MovieSound.WORDS)
+        (folder / "live.done").touch()
+        (video / "part-1.mov").write_bytes(b"the picture")
+        with bm.db() as con:
+            con.execute("INSERT INTO meetings (id, title, started_at, status, storage_path, model, recording) VALUES "
+                        "(?, ?, ?, 'recording', ?, '', ?)", (name, name, int(time.time()), str(folder), name))
+        bm.STAMP_FILE.write_text(name + "\n")
+        bm.set_state("recording")
+        bm.set_video(name, "recording", sound="app")
+
+    @contextlib.contextmanager
+    def broken(self, *how: str):
+        """The disk with the movie's parts refuses: the copy of a track, its rename, any small file
+        there, or (disk) moving the recording there; `content`: it writes something else."""
+        from errno import ENOSPC
+        from unittest import mock
+        video, spare = self.bm.video_folder(self.NAME), self.bm.SPARE_DIR
+        copyfile, replace, write_text, rename = shutil.copyfile, Path.replace, Path.write_text, Path.rename
+
+        def bad_copyfile(src, dst, **kwargs):
+            if Path(dst).parent == video and "remote" in Path(dst).name:
+                if "copy" in how:
+                    Path(dst).write_bytes(b"RIFF")
+                    raise OSError(ENOSPC, "No space left on device")
+                if "content" in how:
+                    Path(dst).write_bytes(bytes(Path(src).stat().st_size))
+                    return dst
+            return copyfile(src, dst, **kwargs)
+
+        def bad_replace(path, target):
+            if "rename" in how and Path(target).parent == video:
+                raise OSError(ENOSPC, "No space left on device")
+            return replace(path, target)
+
+        def bad_write_text(path, *args, **kwargs):
+            if "marker" in how and path.parent == video:
+                raise OSError(ENOSPC, "No space left on device")
+            return write_text(path, *args, **kwargs)
+
+        def bad_rename(path, target):
+            if "disk" in how and Path(target).parent == spare:
+                raise OSError(ENOSPC, "No space left on device")
+            return rename(path, target)
+        with mock.patch.object(shutil, "copyfile", bad_copyfile), mock.patch.object(Path, "replace", bad_replace), \
+                mock.patch.object(Path, "write_text", bad_write_text), mock.patch.object(Path, "rename", bad_rename):
+            yield
+
+    def whole(self, folder: Path) -> set[str]:
+        return {n for n, data in self.sound.items() if (folder / n).is_file() and (folder / n).read_bytes() == data}
+
+    def holds(self) -> bool:
+        """The rule; whether the movie was started."""
+        bm, all_of_it = self.bm, set(self.sound)
+        video = self.whole(bm.video_folder(self.NAME))
+        kept = [self.whole(f) for f in (bm.AUDIO_ROOT / self.NAME, *bm.SPARE_DIR.glob(f"{self.NAME}-recording*"))]
+        self.assertEqual(set().union(video, *kept), all_of_it, "a track is gone")
+        started = f"bmeet-movie-{self.NAME}" in self.units
+        if started:
+            self.assertEqual(video, all_of_it, "a movie without all of its sound")
+        else:
+            report = json.loads(bm.VIDEO_FILE.read_text())
+            self.assertEqual((report["name"], report["state"]), (self.NAME, "failed"))
+            self.assertTrue(report["why"])
+            self.assertTrue(Path(report["folder"]).is_dir())
+        return started
+
+    def transcript_is_saved(self) -> None:
+        with self.bm.db() as con:
+            status, md = con.execute("SELECT status, md_path FROM meetings").fetchone()
+        self.assertEqual(status, "completed")
+        self.assertIn("hello there", Path(md).read_text())
+        self.assertNotIn(("Meeting transcript NOT saved", False), self.notes)
+
+    FAULTS = (("copy",), ("rename",), ("marker",), ("content",), ("copy", "marker"), ("copy", "disk"),
+              ("rename", "marker", "disk"))
+
+    def again(self) -> None:
+        self.doCleanups()
+        self.setUp()
+
+    def test_a_copy_that_fails_loses_no_sound(self) -> None:
+        for how in self.FAULTS:
+            with self.subTest(how=how):
+                self.meeting()
+                with self.broken(*how):
+                    self.assertEqual(self.bm.stop(), 0)
+                    self.holds()
+                    self.transcript_is_saved()
+                    self.assertIn(("Meeting transcript saved", True), self.notes)
+                    for _ in range(2):                      # (and nothing that tidies up later loses it)
+                        self.assertEqual(self.bm.cleanup(), 0)
+                        self.holds()
+                self.assertEqual(self.bm.cleanup(), 0)      # (there is room again: now the movie is made)
+                self.assertTrue(self.holds())
+                self.transcript_is_saved()
+            self.again()
+
+    def test_nor_does_the_speaker_pass(self) -> None:
+        for how in self.FAULTS:
+            with self.subTest(how=how):
+                (self.tmp / "config/bmeet/speakers").write_text("on\n")
+                self.meeting()
+                with self.broken(*how):
+                    self.assertEqual(self.bm.stop(), 0)
+                    self.holds()
+                    with self.bm.db() as con:
+                        file = Path(con.execute("SELECT md_path FROM meetings").fetchone()[0])
+                    self.assertEqual(self.bm.speakers_ended(self.NAME, file, 1), 0)   # (the live words stay)
+                    self.holds()
+                    self.transcript_is_saved()
+                    self.assertEqual(self.bm.wait_and_cleanup(self.NAME), 0)
+                    self.holds()
+                self.assertEqual(self.bm.cleanup(), 0)
+                self.assertTrue(self.holds())
+            self.again()
+
+    def test_sound_that_is_there_already_is_compared(self) -> None:
+        # (left by a stop that was cut short: as long as the track, and not the track)
+        self.meeting()
+        for name, data in self.sound.items():
+            (self.bm.video_folder(self.NAME) / name).write_bytes(bytes(len(data)))
+        self.assertEqual(self.bm.stop(), 0)
+        self.assertTrue(self.holds())
+
+    def test_when_all_goes_well_the_recording_is_deleted_as_always(self) -> None:
+        self.meeting()
+        self.assertEqual(self.bm.stop(), 0)
+        self.assertTrue(self.holds())
+        self.assertFalse((self.bm.AUDIO_ROOT / self.NAME).exists())
+        self.assertEqual(list(self.bm.SPARE_DIR.glob("*-recording*")), [])
+        self.assertEqual(self.detached, ["diskutil", "hdiutil"])
+        self.transcript_is_saved()
+
+    def test_a_movie_whose_sound_went_with_the_mac_is_not_made(self) -> None:
+        # (the Mac was switched off while the meeting recorded: the RAM disk is gone, the picture is
+        # not; the parts without a word of their sound are no movie of the meeting)
+        video = self.bm.video_folder(self.NAME)
+        video.mkdir()
+        self.bm.AUDIO_ROOT.mkdir(parents=True)
+        (video / "writing-1.mov").write_bytes(b"the picture")
+        for _ in range(2):
+            self.assertEqual(self.bm.cleanup(), 0)
+            self.assertEqual(self.units, [])
+            self.assertEqual(json.loads(self.bm.VIDEO_FILE.read_text())["state"], "failed")
+            self.assertTrue((video / "writing-1.mov").exists())
+
+
+@unittest.skipUnless(sys.platform == "darwin", "macOS")
+class MovieReports(unittest.TestCase):
+    """meeting-video: how each movie that is being made is doing, whatever order they end in."""
+    setUp = MovieSound.setUp
+    A, B, C = "2026-10-20_1147", "2026-10-20_1202", "2026-10-20_1230"
+
+    def reports(self) -> dict[str, dict]:
+        top = json.loads(self.bm.VIDEO_FILE.read_text())
+        earlier = top.pop("earlier", [])
+        return {r["name"]: r for r in [top, *(earlier if isinstance(earlier, list) else [earlier])]}
+
+    def states(self) -> dict[str, str]:
+        return {name: r["state"] for name, r in self.reports().items()}
+
+    def test_three_movies_at_once_in_any_order(self) -> None:
+        from itertools import permutations
+        ends = {self.A: ("saved", {"file": "/a.mp4"}), self.B: ("failed", {"folder": "/b", "why": "full"}),
+                self.C: ("saved", {"file": "/c.mp4"})}
+        for order in permutations(ends):
+            with self.subTest(order=order):
+                self.bm.VIDEO_FILE.unlink(missing_ok=True)
+                expected = {}
+                for name in ends:                     # (each is still saved when the next one starts)
+                    self.bm.set_video(name, "recording", sound="app")
+                    self.assertEqual(self.states(), {**expected, name: "recording"})
+                    self.bm.set_video(name, "saving")
+                    expected[name] = "saving"
+                    self.assertEqual(self.states(), expected)
+                for name in order:
+                    state, more = ends[name]
+                    self.bm.set_video(name, state, **more)
+                    expected[name] = state
+                    self.assertEqual(self.states(), expected)
+                    self.assertLessEqual(more.items(), self.reports()[name].items())
+                self.assertEqual(json.loads(self.bm.VIDEO_FILE.read_text())["name"], self.C)   # (the newest first)
+
+    def test_an_old_movie_that_ends_late_is_no_news_of_the_meeting_that_is_on(self) -> None:
+        self.bm.set_video(self.A, "saving")
+        self.bm.set_video(self.B, "recording", sound="system")
+        self.bm.set_video(self.A, "saved", file="/a.mp4")
+        now = json.loads(self.bm.VIDEO_FILE.read_text())
+        self.assertEqual((now["name"], now["state"], now["sound"]), (self.B, "recording", "system"))
+        self.assertEqual(self.states(), {self.A: "saved", self.B: "recording"})
+
+    def test_what_is_over_is_forgotten_in_time_and_what_is_not_stays(self) -> None:
+        self.bm.set_video(self.A, "saving")
+        for n in range(30):
+            self.bm.set_video(f"2026-11-01_{n:04}", "saved", file=f"/{n}.mp4")
+            self.assertEqual(self.states().get(self.A), "saving", n)
+        self.assertLessEqual(len(self.reports()), 8)
+        self.assertIn("2026-11-01_0029", self.states())
+
+    def test_a_movie_that_cannot_be_started_says_so_and_is_tried_again(self) -> None:
+        from unittest import mock
+
+        def raises(*_args, **_kwargs):
+            raise OSError(28, "No space left on device")
+        for refuses in (raises, lambda *_a, **_k: False):
+            with self.subTest(refuses=refuses.__name__):
+                MovieSound.meeting(self, self.A)
+                with mock.patch.object(self.bm, "unit_start", refuses):
+                    self.assertEqual(self.bm.stop(), 0)
+                    self.assertEqual(self.states(), {self.A: "failed"})
+                    self.assertTrue(self.reports()[self.A]["why"])
+                    self.assertIn(("Meeting transcript saved", True), self.notes)
+                video = self.bm.video_folder(self.A)
+                self.assertEqual(Path(self.reports()[self.A]["folder"]), video)
+                self.assertLessEqual({"part-1.mov", *self.sound}, {p.name for p in video.iterdir()})
+                self.assertEqual(self.bm.cleanup(), 0)
+                self.assertEqual((self.units, self.states()), ([f"bmeet-movie-{self.A}"], {self.A: "saving"}))
+            MovieSound.again(self)
+
+    def test_the_end_of_what_makes_it_is_the_end_of_saving(self) -> None:
+        # (its unit runs this however it ended; one that was killed has said nothing itself)
+        from unittest import mock
+        for said, state in ((None, "failed"), (("saved", {"file": "/a.mp4"}), "saved"), (("empty", {}), "empty")):
+            with self.subTest(said=said):
+                MovieSound.meeting(self, self.A)
+                after = []
+
+                def started(name, _cmd, after_it=None, asked=after, **more):
+                    asked[:] = (after_it or more.get("after") or []) if "movie" in name else asked
+                    return True
+                with mock.patch.object(self.bm, "unit_start", started):
+                    self.assertEqual(self.bm.stop(), 0)
+                self.assertEqual(self.states(), {self.A: "saving"})
+                self.assertTrue(after, "nobody says so when it is killed")
+                if said:
+                    self.bm.set_video(self.A, said[0], **said[1])
+                self.assertEqual(self.bm.main(after[after.index("-I") + 2:]), 0)
+                self.assertEqual(self.states(), {self.A: state})
+            MovieSound.again(self)
+
+
+@unittest.skipUnless(sys.platform == "darwin" and recorder(), "macOS with bmeet-record built")
+class OldMovies(unittest.TestCase):
+    """The movie of an earlier meeting is still to be made when something else happens."""
+    cmd, run_cmd = MeetingRunner.cmd, MeetingRunner.run_cmd
+    OLD = "2026-01-02_0304"
+
+    def setUp(self) -> None:
+        MeetingRunner.setUp(self)
+        self.run_dir, self.folder = self.tmp / "run/bmeet", self.tmp / f"{self.OLD}-video"
+        self.folder.mkdir()
+        (self.folder / "part-1.mov").write_bytes(b"the picture")
+        for track in ("mic", "remote"):
+            tones_wav(self.folder / f"part-1-{track}.wav", 1, 440)
+        (self.folder / "movie").write_text(f"{self.tmp / self.OLD}-meeting\n")
+        self.parts = {p.name: p.read_bytes() for p in self.folder.iterdir()}
+        (self.run_dir / "units").mkdir(parents=True)
+
+    def report(self) -> dict:
+        try:
+            return json.loads((self.run_dir / "meeting-video").read_text())
+        except OSError:
+            return {}
+
+    def parts_stay(self) -> None:
+        self.assertEqual({n: (self.folder / n).read_bytes() for n in self.parts}, self.parts)
+
+    def test_one_that_cannot_be_started_keeps_no_meeting_from_starting(self) -> None:
+        # (its unit's log cannot be opened: an error; or its pid file cannot be written: it ends at once)
+        for what in ("log", "pid"):
+            block = self.run_dir / f"units/bmeet-movie-{self.OLD}.{what}"
+            block.mkdir()
+            with self.subTest(what=what):
+                r = self.run_cmd("start")
+                self.assertEqual(r.returncode, 0, r.stderr[-600:])
+                self.assertEqual((self.run_dir / "meeting_state").read_text().strip(), "recording")
+                self.assertTrue(wait_until(lambda: self.report().get("state") == "failed", timeout=20), self.report())
+                self.assertEqual(self.report()["name"], self.OLD)
+                self.assertEqual(self.run_cmd("stop").returncode, 0)
+                self.parts_stay()
+            block.rmdir()
+            (self.run_dir / "meeting-video").unlink(missing_ok=True)
+
+    def test_one_whose_program_is_gone_is_not_called_saving(self) -> None:
+        # (its unit runs, and cannot run make-movie: the Python that is to do it is not there)
+        from unittest import mock
+        with mock.patch.dict(os.environ, self.env):
+            bm = load(MACOS / "bmeet-meeting", "bmeet_meeting_gone_program_test")
+            real = bm.unit_start
+
+            def started(name, cmd, **more):
+                return real(name, [str(self.tmp / "no-python"), *cmd[1:]] if name.startswith("bmeet-movie-") else cmd, **more)
+            with mock.patch.object(bm, "unit_start", started):
+                self.assertEqual(bm.start(False), 0)
+            self.assertEqual(bm.meeting_state(), "recording")
+            log = self.run_dir / f"units/bmeet-movie-{self.OLD}.log"
+            self.assertTrue(wait_until(lambda: "no-python" in log.read_text()), "its unit did not run")
+            self.assertTrue(wait_until(lambda: not bm.unit_active(f"bmeet-movie-{self.OLD}")))
+            said = self.report()
+            self.assertEqual((said["name"], said["state"], said.get("folder")), (self.OLD, "failed", str(self.folder)))
+            self.assertTrue(said["why"])
+            self.parts_stay()
+            self.assertFalse((self.folder / "failed").exists())       # (that would be for good)
+            self.assertEqual(bm.stop(), 0)
+            self.assertEqual(bm.cleanup(), 0)                         # (tried again: bmeet-record looks at the parts)
+            self.assertTrue(wait_until((self.folder / "failed").exists, timeout=20))
+            self.parts_stay()
+
+    def test_a_report_that_cannot_be_written_stops_nothing(self) -> None:
+        (self.run_dir / "meeting-video").mkdir()
+        r = self.run_cmd("start")
+        self.assertEqual(r.returncode, 0, r.stderr[-600:])
+        self.assertEqual((self.run_dir / "meeting_state").read_text().strip(), "recording")
+        r = self.run_cmd("stop")
+        self.assertEqual(r.returncode, 0, r.stderr[-600:])
+
+    def test_a_meeting_does_not_wait_for_old_movies(self) -> None:
+        # (what makes them starts after the recorder, however many there are)
+        from unittest import mock
+        with mock.patch.dict(os.environ, self.env):
+            bm = load(MACOS / "bmeet-meeting", "bmeet_meeting_old_movies_test")
+            units = []
+
+            def started(name, *_args, **_kwargs):
+                units.append(name)
+                if name == "bmeet-meeting-audio":
+                    (bm.AUDIO_ROOT / bm.read_first_line(bm.STAMP_FILE) / "part-1.tracks").write_text(
+                        "mic started\nremote started\n")
+                return True
+            with mock.patch.object(bm, "unit_start", started), mock.patch.object(bm, "unit_active", lambda name: name in units), \
+                    mock.patch.object(bm, "whisper_up", lambda: None):
+                self.assertEqual(bm.start(False), 0)
+        self.assertEqual(units[0], "bmeet-meeting-audio", units)
+
+    def test_one_whose_maker_dies_is_not_saved_for_ever(self) -> None:
+        # (what it says cannot be read: make-movie itself ends with an error)
+        (self.tmp / "record").write_text("#!/bin/sh\nprintf '\\377\\376' >&2\nexit 1\n")
+        (self.tmp / "record").chmod(0o755)
+        self.env["BMEET_RECORD"] = str(self.tmp / "record")
+        self.assertEqual(self.run_cmd("cleanup").returncode, 0)
+        self.assertTrue(wait_until(lambda: self.report().get("state") == "failed", timeout=15), self.report())
+        self.assertTrue(self.report()["why"])
+        self.parts_stay()
+
+
+def bmeet_app() -> Path | None:
+    app = MACOS / ".build/release/BMeet"
+    return app if app.exists() else None
+
+
+@unittest.skipUnless(sys.platform == "darwin" and recorder() and bmeet_app() and FFMPEG,
+                     "macOS with BMeet and bmeet-record built, and ffmpeg")
+class VideoWindow(unittest.TestCase):
+    """Start Meeting with Video… from the click to the movie: BMeet.app's own code (BMeet
+    --video-check), bmeet-meeting and bmeet-record, with a painted window in place of macOS's picker
+    and stream (red, blue after `switch` seconds; its application plays 660 Hz) and sound files in
+    place of the devices (the microphone 440 Hz; the Mac 660 and 880 Hz).
+
+    BMEET_TEST_MOVIES=FOLDER keeps the movies of the two sounds there, as app.mp4 and system.mp4, and
+    those of an encoder that is slow to start as app-slow.mp4 and system-slow.mp4."""
+
+    def setUp(self) -> None:
+        MeetingRunner.setUp(self)
+        self.run_dir, self.meetings = self.tmp / "run/bmeet", self.tmp / "Meetings"
+        tones_wav(self.tmp / "mic.wav", 40, 440)
+        tones_wav(self.tmp / "system.wav", 40, 660, 880)
+        self.env.update(BMEET_RECORD_SYSTEM_FILE=str(self.tmp / "system.wav"), BMEET_PYTHON=PY,
+                        BMEET_SRC=str(MACOS.parent), BMEET_LOGS=str(self.tmp / "logs"),
+                        CFFIXED_USER_HOME=str(self.tmp / "home"))
+
+    def check(self, *acts: str, stems: Path | None = None) -> dict[str, dict]:
+        """What BMeet said after each act (the last one of a name). `stems`: a folder for the tracks and the
+        pictures of the parts as they were recorded, which are gone once the movie is made."""
+        over = threading.Event()
+
+        def keep() -> None:
+            stems.mkdir()
+            while not over.wait(0.05):
+                for track in (*self.run_dir.glob("meeting-audio/*/part-*.wav"), *self.tmp.glob("*-video/part-*.mov")):
+                    try:
+                        shutil.copy(track, stems / track.name)
+                    except OSError:       # (gone just now)
+                        pass
+
+        keeper = threading.Thread(target=keep) if stems else None
+        if keeper:
+            keeper.start()
+        try:
+            r = subprocess.run([str(bmeet_app()), "--video-check", *acts], env=self.env, cwd=self.tmp, capture_output=True,
+                               text=True, timeout=120)
+        finally:
+            over.set()
+            if keeper:
+                keeper.join()
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
+        lines = [json.loads(line) for line in r.stdout.splitlines()]
+        self.assertEqual([line["act"] for line in lines], list(acts))
+        return {line["act"]: line for line in lines}
+
+    def movie(self, said: dict, keep: str = "") -> Path:
+        self.assertEqual((said["video"] or {}).get("state"), "saved", said)
+        movie = Path(said["video"]["file"])
+        self.assertEqual(movie.parent, self.meetings)
+        if keep and os.environ.get("BMEET_TEST_MOVIES"):
+            shutil.copy(movie, Path(os.environ["BMEET_TEST_MOVIES"]) / keep)
+        return movie
+
+    def assertNothingStarted(self, said: dict) -> None:
+        self.assertEqual((said["phase"], said["meeting"], said["capturing"], said["video"]), ("idle", "idle", False, None), said)
+        self.assertFalse((self.run_dir / "meeting-toggle.started").exists())
+        self.assertEqual(list(self.meetings.glob("*")) + list(self.tmp.glob("*-video")), [])
+        self.assertEqual([p for p in self.run_dir.glob("*") if p.is_socket()], [])
+
+    def test_the_window_and_its_applications_sound(self) -> None:
+        for name, acts in (("app.mp4", []), ("app-slow.mp4", ["slow:0.5"])):     # (slow: the encoder's start)
+            with self.subTest(name):
+                self.window_and_its_sound(name, *acts)
+
+    def window_and_its_sound(self, name: str, *acts: str) -> None:
+        said = self.check(*acts, "switch:2", "start", "pick:window", "until:4", "stop", "saved")
+        self.assertEqual(len(said["start"]["asked"]), 1)
+        self.assertIn("other windows and tabs", said["start"]["asked"][0])
+        self.assertEqual((said["start"]["phase"], said["start"]["captures"]), ("choosing", 0))   # (nothing before the choice)
+        on = said["until:4"]
+        self.assertEqual((on["phase"], on["meeting"], on["capturing"]), ("recording", "recording", True))
+        self.assertEqual((on["video"]["sound"], on["icon"]), ("app", "video.fill"))
+        self.assertEqual((said["saved"]["phase"], said["saved"]["capturing"]), ("idle", False))
+        self.assertIn("Meeting video saved", said["saved"]["posts"])
+        self.assertIn("Show the Last Video in Finder", said["saved"]["menu"])
+        movie = self.movie(said["saved"], name)
+        seconds, streams = movie_streams(movie)
+        self.assertEqual(sorted(s.split(":")[0] for s in streams), ["Audio", "Video"])
+        self.assertAlmostEqual(seconds, 4.4, delta=0.6)
+        self.assertEqual([movie_colour(movie, t) for t in (0.1, 1.8, 2.2, 3.8)], ["red", "red", "blue", "blue"])
+        self.assertEqual(tones_in(movie_sound(movie), 0.3, 3.8), {440, 660})       # (never the Mac's 880)
+        # a window that moves looks smooth: (almost) every picture macOS gives while it records is in the movie
+        given, written = said["saved"]["pictures"]
+        self.assertGreater(given, 4 * 24, said["saved"]["pictures"])
+        self.assertGreaterEqual(written, given * 0.95, said["saved"]["pictures"])
+        self.assertAlmostEqual(len(movie_pictures(movie)), written, delta=1)
+        self.assertEqual([p for p in self.run_dir.glob("*") if p.is_socket() and p.name != "agent.sock"], [])
+
+    def test_everything_the_mac_plays_when_the_setting_says_so(self) -> None:
+        (self.tmp / "config/bmeet/video-audio").write_text("system\n")
+        for name, acts in (("system.mp4", []), ("system-slow.mp4", ["slow:0.5"])):
+            with self.subTest(name):
+                said = self.check(*acts, "switch:2", "start", "pick:window", "until:4", "stop", "saved")
+                self.assertIn("every application", said["start"]["asked"][0])
+                self.assertEqual((said["until:4"]["video"]["sound"], said["until:4"]["window_sound"]), ("system", False))
+                movie = self.movie(said["saved"], name)
+                self.assertEqual([movie_colour(movie, t) for t in (0.1, 1.8, 2.2, 3.8)], ["red", "red", "blue", "blue"])
+                self.assertEqual(tones_in(movie_sound(movie), 0.3, 3.8), {440, 660, 880})
+
+    def test_no_window_no_meeting(self) -> None:
+        for acts in (["start:no"], ["start", "pick:cancel"], ["start", "pick:display"], ["start", "pick:failed"],
+                     ["start", "pick:denied"], ["start", "forget"], ["start", "forget", "pick:window"], ["pick:window"]):
+            with self.subTest(acts=acts):
+                said = self.check(*acts)[acts[-1]]
+                self.assertNothingStarted(said)
+                self.assertEqual(bool(said["posts"]), acts[-1] in ("pick:display", "pick:failed", "pick:denied"), said)
+
+    def test_one_question_at_a_time(self) -> None:
+        # (the menu bar still answers while the question is open: the item is clicked again)
+        said = self.check("start:twice", "pick:cancel")
+        self.assertEqual((len(said["start:twice"]["asked"]), said["start:twice"]["phase"]), (1, "choosing"))
+        self.assertNothingStarted(said["pick:cancel"])
+
+    def test_pauses_leave_no_trace_of_a_window_that_stands_still(self) -> None:
+        # (macOS sends a picture only when the window changes: here once, before the recording, and in the pause)
+        said = self.check("still", "start", "pick:window", "until:1.5", "pause", "paint:blue", "wait:1", "resume", "wait:1.5",
+                          "stop", "saved")
+        self.assertEqual((said["pause"]["meeting"], said["pause"]["icon"]), ("paused", "pause.circle"))
+        movie = self.movie(said["saved"])
+        seconds, _ = movie_streams(movie)
+        self.assertLess(seconds, 4.6)
+        first = said["saved"]["parts"][0]
+        self.assertAlmostEqual(seconds, sum(said["saved"]["parts"]), delta=0.3)
+        self.assertEqual([movie_colour(movie, t) for t in (0.1, first - 0.3, first + 0.2, seconds - 0.2)],
+                         ["red", "red", "blue", "blue"])
+
+    def test_a_closed_window_ends_the_meeting(self) -> None:
+        said = self.check("start", "pick:window", "until:2", "close", "saved")
+        end = said["saved"]
+        self.assertEqual((end["phase"], end["meeting"], end["capturing"]), ("idle", "idle", False))
+        why = "The meeting ended: BMeet can no longer record the window"
+        self.assertIn(why, end["posts"])
+        self.assertIn(why, end["menu"])
+        movie = self.movie(end)
+        self.assertEqual(movie_colour(movie, 1), "red")
+        self.assertEqual(tones_in(movie_sound(movie), 0.3, 1.7), {440, 660})
+
+    def test_what_was_said_is_what_is_recorded(self) -> None:
+        # the setting changes after the question, then another window is chosen in macOS's own menu
+        said = self.check("start", "sound:system", "pick:window", "until:1", "pick:window", "pick:cancel", "until:2",
+                          "stop", "saved")
+        self.assertEqual((said["until:2"]["captures"], said["until:2"]["phase"]), (1, "recording"))
+        self.assertEqual(tones_in(movie_sound(self.movie(said["saved"])), 0.3, 1.7), {440, 660})
+
+    def test_another_meeting_is_left_alone(self) -> None:
+        said = self.check("start", "meeting", "pick:window", "wait:1", "start", "stop")
+        on = said["wait:1"]
+        self.assertEqual((on["phase"], on["meeting"], on["capturing"], on["captures"]), ("idle", "recording", False, 0))
+        self.assertIsNone(said["stop"]["video"])
+        self.assertEqual(list(self.meetings.glob("*.mp4")), [])
+
+    def test_quitting_ends_it_and_keeps_what_there_is(self) -> None:
+        self.check("start", "pick:window", "until:2", "quit")
+        state = lambda: json.loads((self.run_dir / "meeting-video").read_text())
+        self.assertTrue(wait_until(lambda: state()["state"] not in ("recording", "saving"), timeout=40), state())
+        movie = self.movie({"video": state()})
+        self.assertEqual(movie_colour(movie, 1.5), "red")
+
+    def busy_mac(self, seconds: float) -> None:
+        """The next `bmeet-meeting start` of BMeet.app begins so much later."""
+        python = self.tmp / "busy-python"
+        python.write_text(f'#!/bin/sh\ncase " $* " in *" start "*) mkdir "$0.once" 2>/dev/null && sleep {seconds} ;; esac\n'
+                          f'exec "{PY}" "$@"\n')
+        python.chmod(0o755)
+        self.env["BMEET_PYTHON"] = str(python)
+
+    def ended_movie(self) -> Path:
+        """The movie of the meeting that ended, once bmeet-meeting has made it."""
+        state = lambda: json.loads((self.run_dir / "meeting-video").read_text())
+        self.assertTrue(wait_until(lambda: state()["state"] not in ("recording", "saving"), timeout=40), state())
+        return self.movie({"video": state()})
+
+    def test_a_late_start_does_not_get_the_next_window(self) -> None:
+        # a window is chosen, and closed before the meeting has started; then another one is chosen. The
+        # first start, which was held up, comes while BMeet waits for the second window's picture.
+        for first, second, tones in (("app", "app", {440, 660}), ("system", "app", {440, 660}), ("app", "system", {440, 660, 880})):
+            with self.subTest(first=first, second=second):
+                self.setUp()
+                self.busy_mac(1.5)
+                said = self.check(f"sound:{first}", "start", "picked:window", "wait:0.5", "close", "wait:0.2", f"sound:{second}",
+                                  "blank:3", "start", "picked:window", "wait:7", "stop")
+                self.assertEqual(said["wait:0.2"]["phase"], "idle")
+                on = said["wait:7"]
+                logs = [f"{p.name}:\n{p.read_text()}" for p in (*self.tmp.glob("logs/*.log"), *self.run_dir.glob("units/*.log"))]
+                self.assertEqual((on["phase"], on["meeting"], on["capturing"]), ("recording", "recording", True),
+                                 "\n".join([str(on["posts"]), str(on["menu"]), *logs]))
+                self.assertEqual((on["video"]["sound"], on["window_sound"]), (second, second == "app"))
+                self.assertEqual(tones_in(movie_sound(self.ended_movie()), 0.3, 1.7), tones)
+                titles = [m["title"] for m in json.loads(subprocess.run(
+                    [PY, "-I", str(MACOS / "bmeet-meeting"), "list"], env=self.env, capture_output=True, text=True).stdout)]
+                self.assertEqual(len(titles), 1, titles)            # (the first start left no meeting)
+                self.assertNotIn("The meeting ended: BMeet can no longer record the window", on["posts"])
+
+    def test_a_late_answer_of_the_picker_chooses_nothing(self) -> None:
+        said = self.check("start", "forget", "start", "late:window", "wait:1", "forget")
+        self.assertEqual((said["wait:1"]["phase"], said["wait:1"]["captures"]), ("choosing", 0))
+        self.assertNothingStarted(said["forget"])
+
+    def test_a_stop_ends_a_start(self) -> None:
+        # (the window is recorded already, but bmeet-meeting has not begun to start the meeting)
+        for press in ("press:stop", "press:toggle", "terminate"):
+            with self.subTest(press=press):
+                self.setUp()          # (a meeting that goes on is not the next one's)
+                self.busy_mac(1.5)
+                said = self.check("start", "picked:window", "wait:0.5", press, "wait:5")
+                self.assertEqual((said["wait:0.5"]["phase"], said["wait:0.5"]["capturing"]), ("starting", True))
+                self.assertNothingStarted(said["wait:5"])
+
+    def test_the_shortcut_and_quitting_end_the_meeting(self) -> None:
+        for press in ("press:stop", "press:toggle", "terminate"):
+            with self.subTest(press=press):
+                said = self.check("start", "pick:window", "until:2", press, "wait:3")
+                self.assertEqual((said["wait:3"]["phase"], said["wait:3"]["meeting"], said["wait:3"]["capturing"]),
+                                 ("idle", "idle", False))
+                self.assertEqual(tones_in(movie_sound(self.ended_movie()), 0.3, 1.7), {440, 660})
+
+    def test_the_sound_of_each_part_is_whole(self) -> None:
+        # The window's application plays 660 Hz; paused, 880 and then 550, which it goes on with. Each
+        # part has it from its first moment to its last, however long the encoder takes to start and
+        # however late macOS gives the sound, and nothing of the pause.
+        for acts in ([], ["slow:0.5"], ["behind:0.3"]):
+            with self.subTest(acts=acts):
+                stems = self.tmp / f"stems{len(list(self.tmp.glob('stems*')))}"
+                said = self.check(*acts, "start", "pick:window", "until:2", "pause", "tone:880", "wait:1", "tone:550", "wait:0.6",
+                                  "resume", "wait:2", "stop", "saved", stems=stems)
+                sound = movie_sound(self.movie(said["saved"]))
+                first, second = said["saved"]["parts"]
+                tracks = [wav_samples(stems / f"part-{n}-remote.wav") for n in (1, 2)]
+                for what, heard, start, seconds, tone in (("movie", sound, 0.0, first, 660), ("movie", sound, first, second, 550),
+                                                          ("track", tracks[0], 0.0, first, 660), ("track", tracks[1], 0.0, second, 550)):
+                    with self.subTest(acts=acts, what=what, tone=tone):
+                        at = lambda a, b: heard[int((start + a) * 16000):int((start + b) * 16000)]
+                        loud = [round(level(at(t, t + 0.05), tone), 2) for t in (0.01, 0.05, 0.1, 0.2)]
+                        self.assertGreater(min(loud), 0.15, loud)
+                        last = [round(level(at(seconds - t, seconds - t + 0.05), tone), 2) for t in (0.4, 0.2, 0.1, 0.06)]
+                        self.assertGreater(min(last), 0.15, last)
+                        self.assertLess(max(level(at(t / 20, t / 20 + 0.1), 880) for t in range(int(seconds * 20) - 2)), 0.02)
+
+    def test_a_part_ends_with_the_pause_also_when_bmeet_is_busy(self) -> None:
+        # (the window turns blue after the part has ended, before BMeet.app comes to hear of that)
+        said = self.check("switch:3", "start", "pick:window", "until:2", "busy:1.6", "pause", "wait:2.5", "stop", "saved")
+        first = said["saved"]["parts"][0]
+        self.assertLess(first, 2.95)
+        movie = self.movie(said["saved"])
+        self.assertAlmostEqual(movie_streams(movie)[0], first, delta=0.1)
+        self.assertEqual({movie_colour(movie, t / 10) for t in range(int(first * 10) - 1)}, {"red"})
+        self.assertLess(max(movie_pictures(movie)), first)
+
+    def test_a_part_ends_with_the_pause_also_when_bmeet_hears_of_it_late(self) -> None:
+        # (what the window shows in the pause comes before the word that the part has ended: twice a new
+        # picture, or 30 a second. Without that delay, the control, nothing of it is in the movie either)
+        for what, first_acts, late in (("control", ["still", "sound:system"], []), ("two pictures", ["still", "sound:system"], ["deaf"]),
+                                       ("many", ["sound:app"], ["deaf"])):
+            with self.subTest(what):
+                said = self.check(*first_acts, "start", "pick:window", "until:1.5", *late, "pause", "paint:blue", "wait:0.4",
+                                  "paint:red", "wait:0.4", *(["hears"] if late else []), "wait:0.4", "resume", "wait:1.5",
+                                  "stop", "saved", stems=self.tmp / f"parts of {what}")
+                first, second = said["saved"]["parts"]
+                part = self.tmp / f"parts of {what}/part-1.mov"        # (kept when a movie is not complete)
+                self.assertAlmostEqual(movie_streams(part)[0], first, delta=0.02)
+                self.assertLess(max(movie_pictures(part)), first)
+                self.assertEqual(stored_colours(part), {"red"})
+                movie = self.movie(said["saved"])
+                self.assertEqual(stored_colours(movie), {"red"})
+                self.assertAlmostEqual(movie_streams(movie)[0], first + second, delta=0.05)
+                shown = movie_pictures(movie)
+                self.assertLess(max(shown), first + second)
+                self.assertEqual(shown, sorted(set(shown)))
+                self.assertLess(min(abs(t - first) for t in shown), 0.02)       # (the second part starts with its own)
+                sound = movie_sound(movie)
+                for start, end in ((0.2, first - 0.1), (first + 0.1, first + second - 0.2)):
+                    self.assertLessEqual({440, 660}, tones_in(sound, start, end))
+                movie.unlink()
+
+    def test_no_picture_is_later_than_its_part(self) -> None:
+        # (macOS says when a picture is shown, which can be a moment from now)
+        said = self.check("ahead:0.4", "start", "pick:window", "until:1.5", "pause", "resume", "wait:1.5", "stop", "saved")
+        first, second = said["saved"]["parts"]
+        movie = self.movie(said["saved"])
+        self.assertAlmostEqual(movie_streams(movie)[0], first + second, delta=0.05)
+        shown = movie_pictures(movie)
+        self.assertLess(max(shown), first + second)
+        self.assertLess(min(abs(t - first) for t in shown), 0.02)       # (the second part starts with its own)
+
+    def test_a_failure_stays_in_the_menu(self) -> None:
+        # (notifications may be off, or gone when you look)
+        for acts, why in ((["pick:display"], "Meeting not started: choose one window"),
+                          (["pick:failed"], "Meeting not started: macOS did not show the windows"),
+                          (["pick:denied"], "Meeting not started: macOS did not let BMeet record the window"),
+                          (["picked:window", "close"], "Meeting not started: BMeet gets no picture of the window")):
+            with self.subTest(acts=acts):
+                said = self.check("start", *acts, "wait:3", "start", "forget")
+                self.assertIn(why, said["wait:3"]["posts"])
+                self.assertIn(why, said["wait:3"]["menu"])
+                self.assertNotIn(why, said["forget"]["menu"])        # (the next start is another one)
+        with self.subTest("the recorder does not start"):
+            self.env["BMEET_RECORD"] = "/usr/bin/false"
+            self.assertIn("The meeting with video did not start", self.check("start", "pick:window")["pick:window"]["menu"])
+
+    def test_nothing_is_called_saved_before_it_is(self) -> None:
+        said = self.check("start", "pick:window", "until:1", "close", "saved")["saved"]
+        ended = said["posts"].index("The meeting ended: BMeet can no longer record the window")
+        self.assertNotRegex(said["texts"][ended], r"\b(is|are) saved\b")
+        self.assertIn("Meeting video saved", said["posts"][ended + 1:])
+
+    def test_sound_that_cannot_be_read_is_not_silence(self) -> None:
+        why = "BMeet cannot record the sound of the window's application"
+        for act, broken in (("broken", True), ("mute", False)):
+            with self.subTest(act=act):
+                said = self.check(act, "start", "pick:window", "until:2", "stop", "saved")
+                self.assertEqual((said["until:2"]["phase"], why in said["until:2"]["posts"], why in said["until:2"]["menu"]),
+                                 ("recording", broken, broken))
+                self.assertEqual(why in said["saved"]["menu"], broken)
+                self.assertLessEqual(said["saved"]["posts"].count(why), 1)
+                self.assertEqual(tones_in(movie_sound(self.movie(said["saved"])), 0.3, 1.7), {440})   # (never the Mac's)
+
+    def test_a_check_never_gets_near_a_real_ram_disk(self) -> None:
+        # bmeet-meeting makes one unless BMEET_NO_RAMDISK is exactly 1, so BMeet refuses anything else
+        # before it runs a thing. (In place of Python a script that only leaves a note: no runner here.)
+        python, note = self.tmp / "python", self.tmp / "python.ran"
+        python.write_text('#!/bin/sh\n: > "$0.ran"\n')
+        python.chmod(0o755)
+        for value, status in (("0", 2), ("", 2), ("true", 2), ("11", 2), (" 1", 2), ("1", 0)):
+            with self.subTest(value=value):
+                note.unlink(missing_ok=True)
+                r = subprocess.run([str(bmeet_app()), "--video-check", "meeting"], cwd=self.tmp, capture_output=True, text=True,
+                                   timeout=60, env=dict(self.env, BMEET_PYTHON=str(python), BMEET_NO_RAMDISK=value))
+                self.assertEqual((r.returncode, note.exists()), (status, status == 0), r.stderr)
+                self.assertEqual("BMEET_NO_RAMDISK" in r.stderr, status == 2, r.stderr)
+
+    def test_a_check_does_not_ask_macos_about_the_microphone(self) -> None:
+        said = self.check("microphone")["microphone"]["microphone"]
+        self.assertEqual(said, {"looks": 0, "denied": False, "allowed": True})
+
+    def test_the_stream_macos_gets(self) -> None:
+        # (what BMeet asks of ScreenCaptureKit, without asking it: one window, never larger than the movie may be)
+        said = self.check("stream:1512,945,2,app", "stream:300,1500,2,system", "stream:640,360,1,app")
+        app, tall, small = said.values()
+        self.assertEqual(app["picker"], ["window"])
+        self.assertEqual(app["answers"], [True, False])   # (an answer about some stream chooses no window)
+        self.assertEqual((app["stream"]["sound"], tall["stream"]["sound"]), (True, False))
+        self.assertEqual((small["stream"]["width"], small["stream"]["height"]), (640, 360))
+        for line, shape in ((app, 1512 / 945), (tall, 300 / 1500)):
+            w, h = line["stream"]["width"], line["stream"]["height"]
+            self.assertAlmostEqual(w / h, shape, delta=0.01)
+            self.assertLessEqual(max(w, h), 2560)
+            self.assertEqual((w % 2, h % 2), (0, 0))
+            self.assertFalse(line["stream"]["child_windows"])
+            self.assertTrue(line["stream"]["own_sound_left_out"])
+
+
 FAKE_RECORD = r'''
 # bmeet-record meeting DIR [--mic-only] [--state FILE] [--pointer FILE] without devices: a part per
 # stretch of "recording". FAKE_RECORD_DIE_AFTER=SECONDS: it dies then (and leaves its pointer).
@@ -669,10 +2414,18 @@ for sig in (signal.SIGINT, signal.SIGTERM):
     signal.signal(sig, lambda *_: stop.append(sig))
 t0, part, recording = time.monotonic(), 0, False
 die = float(os.environ.get("FAKE_RECORD_DIE_AFTER") or 0)
+# FAKE_SLOW_START=SECONDS: it takes so long to start its devices; FAKE_LOOKS_EVERY=SECONDS: how often it
+# looks at the state; FAKE_NO_END: it does not say that a part of a meeting with video ended;
+# FAKE_PART_HOLD=FILE: the devices of a part after the first start only once FILE exists
+time.sleep(float(os.environ.get("FAKE_SLOW_START") or 0))
+hold = os.environ.get("FAKE_PART_HOLD")
 while not stop and first(state) in ("recording", "paused"):
     if first(state) == "recording" and not recording:
         part += 1
         (folder / f"part-{part}-mic.wav").write_bytes(bytes(44 + 32000))
+        while hold and part > 1 and not stop and not Path(hold).exists():
+            time.sleep(0.05)
+        recording = True
         # FAKE_MIC_FAIL=WHY: the microphone does not start (it records silence); FAKE_MIC_FAIL_FROM=N:
         # from part N on (after a resume); FAKE_REMOTE_FAIL=WHY: the other side does not start
         gone = os.environ.get("FAKE_MIC_FAIL") or (part >= int(os.environ.get("FAKE_MIC_FAIL_FROM") or 1e9) and "gone")
@@ -685,10 +2438,12 @@ while not stop and first(state) in ("recording", "paused"):
             (folder / f".part-{part}.tracks").replace(folder / f"part-{part}.tracks")
     if recording and first(state) == "paused":   # (paused-NAME-N next to the runtime folder: part N ended)
         (Path(os.environ["XDG_RUNTIME_DIR"]).parent / f"paused-{folder.name}-{part}").touch()
+        if "--window" in args and not os.environ.get("FAKE_NO_END"):
+            (folder / f"part-{part}.end").write_text("1.000000\n")
     recording = first(state) == "recording"
     if die and time.monotonic() - t0 > die:
         os._exit(1)
-    time.sleep(0.1)
+    time.sleep(float(os.environ.get("FAKE_LOOKS_EVERY") or 0.1))
 if first(pointer) == str(folder):
     pointer.unlink()
 '''
@@ -728,7 +2483,8 @@ class MeetingStandIns(unittest.TestCase):
         for k in ("BMEET_RUN_DIR", "FAKE_LIVE_FAIL", "FAKE_LIVE_NONE", "FAKE_RECORD_DIE_AFTER", "FAKE_PASS_KILLED",
                   "FAKE_PASS_FAIL", "FAKE_LIVE_BROKEN", "FAKE_PASS_EARLY", "FAKE_MIC_FAIL", "FAKE_LIVE_HOLD",
                   "FAKE_LIVE_PLACEHOLDER", "FAKE_PASS_NOTHING", "FAKE_MIC_FAIL_FROM", "FAKE_REMOTE_FAIL",
-                  "FAKE_NO_TRACKS", "BMEET_TRACKS_WAIT"):
+                  "FAKE_NO_TRACKS", "BMEET_TRACKS_WAIT", "FAKE_SLOW_START", "FAKE_LOOKS_EVERY", "FAKE_NO_END",
+                  "FAKE_PART_HOLD"):
             self.env.pop(k, None)
         self.env = sealed(self.env, self.tmp / "notes.jsonl")
         # (the notifications below are checked in English, whatever this Mac's language is)
@@ -1340,6 +3096,89 @@ class MeetingStandIns(unittest.TestCase):
         (bm.UNITS / "bmeet-test.pid").write_text(f"{os.getpid()}\n")
         self.assertFalse(bm.unit_active("bmeet-test"))
 
+    def runner(self, name: str):
+        """bmeet-meeting in this process, with this test's folders."""
+        from unittest import mock
+        env = mock.patch.dict(os.environ, self.env)
+        env.start()
+        self.addCleanup(env.stop)
+        return load(MACOS / "bmeet-meeting", name)
+
+    def test_a_recorder_that_cannot_be_run_is_no_meeting(self) -> None:
+        # (its unit runs, and finds no program there, or one it may not run)
+        good, locked = self.env["BMEET_RECORD"], self.tmp / "not-a-program"
+        locked.write_text("")
+        units = self.run_dir / "units"
+        for recorder_ in (self.tmp / "no-recorder", locked):
+            for args in (("start",), ("toggle",), ("start", "--in-person"), VideoStart.START):
+                with self.subTest(recorder=recorder_.name, args=args):
+                    self.env["BMEET_RECORD"] = str(recorder_)
+                    r = self.run_cmd(*args)
+                    said = (r.returncode, self.state(), (units / "bmeet-live.log").exists())
+                    self.wait_for(lambda: recorder_.name in (units / "bmeet-meeting-audio.log").read_text(), 10)  # (it ran)
+                    notes = self.notes()
+                    left = [self.rows(), *(sorted(p.name for p in d.glob(what)) for d, what in (
+                        (self.run_dir / "meeting-audio", "*"), (self.tmp, "*-video"), (units, "*.pid")))]
+                    self.run_cmd("stop")        # (for the next one, should this one be taken for a meeting)
+                    for file in (self.tmp / "notes.jsonl", self.tmp / "index.db", *units.iterdir()):
+                        file.unlink(missing_ok=True)
+                    self.assertEqual(said, (1, "idle", False), r.stderr)       # (nor is anything transcribed)
+                    self.assertEqual(notes, [("Meeting NOT started", False)])
+                    self.assertEqual(left, [[], [], [], []])
+        self.env["BMEET_RECORD"] = good
+        self.started()
+        self.assertEqual((self.state(), self.run_cmd("stop").returncode), ("recording", 0))
+
+    def test_a_unit_has_started_once_its_command_runs(self) -> None:
+        bm = self.runner("bmeet_meeting_unit_start_test")
+        bm.UNITS.mkdir(parents=True)
+        pid_file, told = bm.UNITS / "bmeet-test.pid", self.tmp / "told"
+        after = ["/bin/sh", "-c", f'echo "$BMEET_UNIT_STATUS" >> "{told}"']
+        before = sorted(os.listdir("/dev/fd"))
+        for n in range(3):
+            pid_file.write_text(f"{os.getpid()}\n")      # (left behind, its number another process's now)
+            self.assertFalse(bm.unit_start("bmeet-test", [str(self.tmp / "nothing-here")], after=after))
+            self.assertFalse(pid_file.exists())
+            self.assertFalse(told.exists(), "what started it says so, not `after`")
+            for command, status in ((["/usr/bin/true"], "0"), (["/bin/sh", "-c", "exit 7"], "7")):   # (over at once)
+                self.assertTrue(bm.unit_start("bmeet-test", command, after=after, nice=n))
+                self.wait_for(lambda: not pid_file.exists(), 10)
+                self.assertEqual(told.read_text().split(), [status])
+                told.unlink()
+        self.assertEqual(sorted(os.listdir("/dev/fd")), before)
+        # what says so is no business of the command's: it has its three files, and those of ls itself
+        self.assertTrue(bm.unit_start("bmeet-fds", ["/bin/sh", "-c", f'ls /dev/fd > "{told}"']))
+        self.wait_for(lambda: not (bm.UNITS / "bmeet-fds.pid").exists(), 10)
+        plain = subprocess.run(["/bin/sh", "-c", "ls /dev/fd"], capture_output=True, text=True).stdout
+        self.assertEqual(told.read_text().split(), plain.split())
+
+    def test_a_unit_stopped_as_soon_as_it_has_started_leaves_nothing(self) -> None:
+        bm = self.runner("bmeet_meeting_unit_stop_test")
+        for _ in range(5):
+            self.assertTrue(bm.unit_start("bmeet-test", ["/bin/sleep", "60"]))
+            group = bm.unit_pid("bmeet-test")
+            bm.unit_stop("bmeet-test", timeout=5)
+            self.assertFalse((bm.UNITS / "bmeet-test.pid").exists())
+            self.assertEqual(subprocess.run(["pgrep", "-g", str(group)], capture_output=True, text=True).stdout, "")
+
+    def test_a_unit_that_hangs_before_its_command_never_runs_it_later(self) -> None:
+        from unittest import mock
+        bm = self.runner("bmeet_meeting_unit_hangs_test")
+        go, late, who = (self.tmp / n for n in ("go", "late", "who"))
+        hangs = self.tmp / "hangs"
+        hangs.write_text(f'#!/bin/sh\necho $$ >> "{who}"\nwhile [ ! -e "{go}" ]; do sleep 0.05; done\ntouch "{late}"\n')
+        hangs.chmod(0o755)
+        with mock.patch.object(bm, "PYTHON", str(hangs)), mock.patch.object(bm, "UNIT_WAIT", 1, create=True):
+            self.assertFalse(bm.unit_start("bmeet-test", ["/usr/bin/true"]), "nothing says that it runs")
+            self.assertEqual(bm.start(False), 1)            # (a meeting nobody records)
+        self.assertEqual(self.state(), "idle")
+        self.assertFalse((bm.UNITS / "bmeet-live.log").exists())
+        self.assertEqual(self.notes(), [("Meeting NOT started", False)])
+        pids = [int(p) for p in who.read_text().split()]
+        self.assertEqual([alive(p) for p in pids], [False, False])
+        go.touch()
+        self.assertFalse(wait_until(late.exists, timeout=1))
+
     def busy(self) -> int:
         return self.run_cmd("busy").returncode
 
@@ -1777,6 +3616,283 @@ class MeetingStandIns(unittest.TestCase):
         self.nothing_started()
         self.assertEqual(self.release(os.getpid(), runner), 0)
         self.assertEqual(self.reserved_lines(), [])
+
+
+class VideoStart(unittest.TestCase):
+    """What bmeet-meeting answers for a meeting with video, with a stand-in recorder: 0 for a start only
+    when a recorder records, for a stop only when the meeting is over, for a pause when its part is."""
+    remove_fixture, cmd, run_cmd = MeetingStandIns.remove_fixture, MeetingStandIns.cmd, MeetingStandIns.run_cmd
+    state, folder, rows = MeetingStandIns.state, MeetingStandIns.folder, MeetingStandIns.rows
+    wait_for, settled, runner = MeetingStandIns.wait_for, MeetingStandIns.settled, MeetingStandIns.runner
+    START = ("start", "--video", "/nobody/w.sock", "--sound", "app")
+
+    def setUp(self) -> None:
+        MeetingStandIns.setUp(self)
+        self.recorder = self.run_dir / "units/bmeet-meeting-audio.pid"
+
+    def starting(self) -> subprocess.Popen:
+        """A start that waits for its recorder's first part, and holds meeting.lock."""
+        p = subprocess.Popen(self.cmd(*self.START), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(end_process, p)
+        self.wait_for(self.recorder.exists)
+        self.assertIsNone(p.poll())
+        self.assertEqual(self.state(), "recording")
+        return p
+
+    def test_a_start_needs_a_recorder_that_records(self) -> None:
+        for what, env in (("stalled", {"FAKE_NO_TRACKS": "1", "BMEET_TRACKS_WAIT": "1"}),
+                          ("dead", {"FAKE_RECORD_DIE_AFTER": "0.00001"})):
+            with self.subTest(recorder=what):
+                (self.tmp / "notes.jsonl").unlink(missing_ok=True)
+                with contextlib.suppress(FileNotFoundError):
+                    (self.tmp / "index.db").unlink()
+                old = set(self.tmp.glob("*-recording*"))
+                before, self.env = self.env, dict(self.env, **env)
+                r = self.run_cmd(*self.START)
+                self.env = before
+                self.assertEqual((r.returncode, self.state()), (1, "idle"), r.stderr)
+                self.assertFalse((self.run_dir / "meeting-toggle.started").exists())
+                self.assertFalse((self.run_dir / "meeting-video").exists())
+                self.assertFalse((self.run_dir / "units/bmeet-live.log").exists())       # (no transcript of nothing)
+                self.settled()
+                self.assertEqual(notes_in(self.tmp / "notes.jsonl"), [("Meeting NOT started", False)])
+                self.assertEqual(list((self.run_dir / "meeting-audio").iterdir()) + list(self.tmp.glob("*-video")), [])
+                # what it heard before that is thrown away no more than that of any other meeting
+                kept = [str(p) for p in set(self.tmp.glob("*-recording*")) - old]
+                self.assertEqual(len(kept), 1)
+                con = sqlite3.connect(self.tmp / "index.db")
+                self.assertEqual(con.execute("SELECT status, storage_path FROM meetings").fetchall(), [("failed", p) for p in kept])
+                con.close()
+                self.assertEqual(all(p in (self.tmp / "notes.jsonl").read_text() for p in kept), True)
+        self.assertEqual(self.run_cmd(*self.START).returncode, 0)
+        self.assertEqual((self.state(), json.loads((self.run_dir / "meeting-video").read_text())["state"]), ("recording", "recording"))
+
+    def test_a_stop_while_it_starts_stops_it(self) -> None:
+        # (toggle: the shortcut and the menu. What is on the screen then is a meeting that starts)
+        for command in ("stop", "toggle"):
+            with self.subTest(command=command):
+                (self.tmp / "notes.jsonl").unlink(missing_ok=True)
+                self.env["FAKE_SLOW_START"] = "2"
+                p = self.starting()
+                r = self.run_cmd(command)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIsNotNone(p.poll())
+                self.assertEqual(self.state(), "idle")
+                self.assertFalse(self.recorder.exists())
+                self.assertFalse((self.run_dir / "meeting-toggle.started").exists())
+                self.assertNotIn("Meeting start or stop already running", [n for n, _ in notes_in(self.tmp / "notes.jsonl")])
+                self.settled()
+
+    def test_a_toggle_never_starts_what_it_was_to_stop(self) -> None:
+        self.env.update(FAKE_NO_TRACKS="1", BMEET_TRACKS_WAIT="2")
+        p = self.starting()
+        self.assertEqual(self.run_cmd("toggle").returncode, 0)
+        self.assertEqual((p.wait(timeout=20), self.state()), (1, "idle"))
+        self.assertFalse(self.recorder.exists())
+
+    def test_two_presses_still_start_one_meeting_without_a_video(self) -> None:
+        self.env["FAKE_SLOW_START"] = "2"
+        p = subprocess.Popen(self.cmd("toggle"), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(end_process, p)
+        self.wait_for(self.recorder.exists)
+        self.assertEqual(self.run_cmd("toggle").returncode, 0)
+        self.assertEqual((p.wait(timeout=20), self.state()), (0, "recording"))
+        self.assertIn(("Meeting start or stop already running", True), notes_in(self.tmp / "notes.jsonl"))
+
+    def pressed(self, bm, *args: str, holder: str | None, then: str | None = None, let_go: bool = False,
+                state: str = "idle") -> tuple[int, list[str]]:
+        """What bmeet-meeting ARGS answers, and what it did (start, stop, pause, resume), while this test
+        holds meeting.lock and meeting.holder says `holder` (None: there is no such file). Once ARGS
+        waits it says `then`; after that the lock is let go, if it is. The time that passes is made up."""
+        import fcntl
+        from unittest import mock
+        did: list[str] = []
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        set_state(self.run_dir / "meeting_state", state)
+        file = self.run_dir / "meeting.holder"
+        file.unlink(missing_ok=True)
+        if holder is not None:
+            file.write_text(f"{holder}\n")
+        steps = ([lambda: file.write_text(f"{then}\n")] if then is not None else []) \
+            + ([lambda: (file.unlink(missing_ok=True), lock.close())] if let_go else [])
+
+        class Clock:
+            now = 0.0
+
+            def __getattr__(self, name: str):
+                return getattr(time, name)
+
+            def monotonic(self) -> float:
+                return self.now
+
+            def sleep(self, seconds: float) -> None:
+                self.now += seconds
+                if steps:
+                    steps.pop(0)()
+
+        def does(what: str):
+            return lambda *_, **more: did.append("resume" if more.get("resume") else what) or 0
+
+        with open(self.run_dir / "meeting.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with mock.patch.multiple(bm, time=Clock(), start=does("start"), stop=does("stop"), pause=does("pause")):
+                return bm.main(list(args)), did
+
+    def test_a_press_while_nobody_says_who_holds_the_lock(self) -> None:
+        # (a start with video has the lock a moment before meeting.holder says so, and its window is on
+        # the screen's menu already; or it could not write it; or a killed one left its line there)
+        bm, me = self.runner("meeting_holder"), os.getpid()
+        dead = subprocess.Popen(["/usr/bin/true"])
+        dead.wait()
+        starts = f"{me} {bm.VIDEO_START}"
+        for holder in (None, "", f"{dead.pid} start"):
+            for state in ("idle", "recording"):
+                with self.subTest(holder=holder, state=state):
+                    def press(*args: str, **more) -> tuple[int, list[str]]:
+                        return self.pressed(bm, *args, holder=holder, state=state, **more)
+                    self.assertEqual(press("stop", let_go=True), (0, ["stop"]))
+                    self.assertEqual(press("stop", then=starts, let_go=True), (0, ["stop"]))
+                    self.assertEqual(press("stop"), (1, []))                   # (never let go: said, not a success)
+                    self.assertEqual(press("toggle", then=starts, let_go=True), (0, ["stop"]))
+                    self.assertEqual(press("toggle", let_go=True), (1, []))    # (it may have been either)
+                    self.assertEqual(press("toggle"), (1, []))
+                    self.assertEqual(press("toggle", then=f"{me} toggle", let_go=True), (0, []))    # (two presses)
+                    self.assertEqual(press("pause", let_go=True), (0, ["pause"]))
+                    self.assertEqual(press("resume", let_go=True), (0, ["resume"]))
+                    self.assertEqual((press("pause"), press("resume")), ((1, []), (1, [])))
+
+    def test_a_stop_is_one_whatever_else_runs(self) -> None:
+        bm, me = self.runner("meeting_busy"), os.getpid()
+        for what in ("start", "toggle", "pause", "resume", "cleanup", "reserve", bm.VIDEO_START):
+            with self.subTest(holder=what):
+                self.assertEqual(self.pressed(bm, "stop", holder=f"{me} {what}", let_go=True), (0, ["stop"]))
+                self.assertEqual(self.pressed(bm, "stop", holder=f"{me} {what}"), (1, []))
+        # As before: a stop that another one does already, and a second press of anything else
+        for command, what in (("stop", "stop"), ("toggle", "toggle"), ("toggle", "start"), ("toggle", "stop"),
+                              ("pause", "pause"), ("start", "start"), ("start", bm.VIDEO_START)):
+            with self.subTest(command=command, holder=what):
+                (self.tmp / "notes.jsonl").unlink(missing_ok=True)
+                self.assertEqual(self.pressed(bm, command, holder=f"{me} {what}", let_go=True), (0, []))
+                self.assertEqual(notes_in(self.tmp / "notes.jsonl"), [("Meeting start or stop already running", True)])
+        self.assertEqual(self.pressed(bm, "start", holder=None, let_go=True), (0, []))
+        self.assertEqual(self.pressed(bm, *self.START, holder=None, let_go=True), (3, []))
+
+    def test_a_stop_before_the_holder_is_known_stops_the_recorder(self) -> None:
+        import fcntl
+        self.assertEqual(self.run_cmd(*self.START).returncode, 0)
+        with open(self.run_dir / "meeting.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertFalse((self.run_dir / "meeting.holder").exists())
+            p = subprocess.Popen(self.cmd("stop"), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(end_process, p)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.assertEqual((p.wait(timeout=3), self.state()), (0, "idle"))
+            self.assertTrue(self.recorder.exists())
+        self.assertEqual((p.wait(timeout=60), self.state()), (0, "idle"))
+        self.assertFalse(self.recorder.exists())
+        self.settled()
+
+    def paused(self, name: str, state: str, *files: str, video: bool = True):
+        """bmeet-meeting in this process, with a meeting whose recorder wrote `files`, and does no more
+        by itself. And its folder."""
+        from unittest import mock
+        bm = self.runner(name)
+        folder = self.run_dir / "meeting-audio/2026-01-02_0304"
+        for d in (folder, *([bm.video_folder(folder.name)] if video else [])):
+            d.mkdir(parents=True)
+        for file in files:
+            (folder / file).write_text("mic started\nremote started\n")
+        (self.run_dir / "meeting-toggle.started").write_text(f"{folder.name}\n")
+        set_state(self.run_dir / "meeting_state", state)
+        stand_ins = mock.patch.multiple(bm, TRACKS_WAIT=0.2, unit_active=lambda _: True, unit_start=lambda *_, **__: True)
+        stand_ins.start()
+        self.addCleanup(stand_ins.stop)
+        return bm, folder
+
+    def test_a_resume_is_one_when_its_own_part_has_started(self) -> None:
+        bm, folder = self.paused("meeting_resume", "paused", "part-1-mic.wav", "part-1.tracks", "part-1.end")
+        self.assertEqual([bm.pause(resume=True) for _ in range(3)], [1, 1, 1])
+        (folder / "part-2-mic.wav").touch()                      # (it has begun, and its devices start)
+        self.assertEqual(bm.pause(resume=True), 1)
+        (folder / "part-2.tracks").write_text("mic started\n")   # (late)
+        self.assertEqual([bm.pause(resume=True) for _ in range(2)], [0, 0])
+        self.assertEqual(bm.pause(resume=False), 1)
+        (folder / "part-2.end").touch()
+        self.assertEqual((bm.pause(resume=False), self.state()), (0, "paused"))
+        self.assertEqual([bm.pause(resume=True) for _ in range(2)], [1, 1])     # (part 2 was another resume's)
+        (folder / "part-3.tracks").write_text("mic started\n")
+        self.assertEqual((bm.pause(resume=True), self.state()), (0, "recording"))
+
+    def test_a_resume_waits_for_the_pause_before_it(self) -> None:
+        bm, folder = self.paused("meeting_unpaused", "recording", "part-1-mic.wav", "part-1.tracks")
+        self.assertEqual(bm.pause(resume=True), 0)               # (it goes on)
+        self.assertEqual(bm.pause(resume=False), 1)
+        self.assertEqual([bm.pause(resume=True) for _ in range(3)], [1, 1, 1])
+        self.assertEqual(self.state(), "paused")                 # (the recorder is to end the part yet)
+        (folder / "part-1.end").touch()
+        self.assertEqual((bm.pause(resume=True), self.state()), (1, "recording"))
+        (folder / "part-2.tracks").write_text("mic started\n")
+        self.assertEqual(bm.pause(resume=True), 0)
+
+    def test_a_pause_waits_for_a_part_that_begins_with_it(self) -> None:
+        from unittest import mock
+        bm, folder = self.paused("meeting_begins", "recording", "part-1-mic.wav", "part-1.tracks", "part-1.end")
+        real = bm.set_state
+
+        def says(state: str) -> None:        # (the recorder saw the resume just before the pause)
+            real(state)
+            (folder / "part-2-mic.wav").touch()
+        with mock.patch.object(bm, "set_state", says):
+            self.assertEqual(bm.pause(resume=False), 1)
+            (folder / "part-2.end").touch()
+            self.assertEqual(bm.pause(resume=False), 0)
+
+    def test_a_meeting_without_a_video_pauses_and_resumes_as_before(self) -> None:
+        bm, _ = self.paused("meeting_plain", "recording", "part-1-mic.wav", "part-1.tracks", video=False)
+        self.assertEqual([(bm.pause(resume=r), self.state()) for r in (True, False, False, True, True)],
+                         [(0, "recording"), (0, "paused"), (0, "paused"), (0, "recording"), (0, "recording")])
+
+    def test_a_recorder_that_starts_late_ends_as_it_was_told(self) -> None:
+        hold = self.tmp / "devices"
+        self.env.update(FAKE_PART_HOLD=str(hold), BMEET_TRACKS_WAIT="2")
+        self.assertEqual(self.run_cmd(*self.START).returncode, 0)
+        folder = self.folder()
+        self.assertEqual(self.run_cmd("pause").returncode, 0)
+        for _ in range(2):
+            r = self.run_cmd("resume")
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("not resumed", r.stderr)
+        self.assertEqual(self.run_cmd("pause").returncode, 1)    # (its devices start: they may hear something yet)
+        self.assertFalse((folder / "part-2.tracks").exists())
+        hold.touch()
+        self.assertEqual(self.run_cmd("pause").returncode, 0)
+        self.assertTrue((folder / "part-2.end").exists())
+        self.assertEqual(self.run_cmd("resume").returncode, 0)
+        self.assertTrue((folder / "part-3.tracks").exists())
+        self.assertEqual(self.run_cmd("resume").returncode, 0)
+        self.assertEqual((self.run_cmd("stop").returncode, self.state()), (0, "idle"))
+
+    def test_a_pause_is_one_when_the_part_has_ended(self) -> None:
+        # (a recorder that seldom looks: a pause and a resume at once would be nothing to it)
+        self.env["FAKE_LOOKS_EVERY"] = "1.5"
+        self.assertEqual(self.run_cmd(*self.START).returncode, 0)
+        folder = self.folder()
+        for part in (1, 2):
+            r = self.run_cmd("pause")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue((folder / f"part-{part}.end").exists(), sorted(p.name for p in folder.iterdir()))
+            r = self.run_cmd("resume")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue((folder / f"part-{part + 1}.tracks").exists(), sorted(p.name for p in folder.iterdir()))
+
+    def test_a_pause_that_did_not_happen_is_not_called_one(self) -> None:
+        self.env.update(FAKE_NO_END="1", BMEET_TRACKS_WAIT="1")
+        self.assertEqual(self.run_cmd(*self.START).returncode, 0)
+        r = self.run_cmd("pause")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("not paused", r.stderr)
+        self.assertEqual(self.run_cmd("stop").returncode, 0)            # (it can still be stopped)
+        self.assertEqual(self.state(), "idle")
 
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS only")

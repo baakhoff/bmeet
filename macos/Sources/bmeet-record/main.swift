@@ -16,6 +16,13 @@
 //       says which did, one line per track: "mic started" or "mic failed: WHY", then (not with
 //       --mic-only) "remote started" or "remote failed: WHY". bmeet-meeting reads part 1's when the
 //       meeting starts. A track that failed records silence, unless its device comes back (below).
+//       A video meeting has --window SOCKET --sound app|system --video DIR: BMeet.app, which records
+//       the chosen window into DIR, listens on SOCKET (Window.swift). --sound app: the remote track is
+//       the sound of that window's application, which BMeet.app sends, and the Mac's sound is not
+//       tapped; --sound system: the system audio, as in any meeting. When BMeet.app's end closes, the
+//       recording ends with exit status 1.
+//   bmeet-record movie DIR OUT.mp4
+//       The movie of a video meeting that is over, from its parts in DIR (Movie.swift).
 //   bmeet-record check
 //       {"microphone": "authorized"|"denied"|"not determined"|"restricted"} (asks if not determined).
 //
@@ -51,36 +58,45 @@ func hostSeconds(_ host: UInt64) -> Double {
 
 func nowHost() -> UInt64 { mach_absolute_time() }
 
+func hostTicks(_ seconds: Double) -> UInt64 { UInt64(seconds * 1e9 * Double(timebase.denom) / Double(timebase.numer)) }
+
 // MARK: - output: a growing WAV file or stdout
 
 final class Sink: @unchecked Sendable {
+    private enum Piece { case sound(Data), silence(Int64) }     // (silence: so many samples, not kept in memory)
+
     private let fd: Int32
     private let wav: Bool
     private let path: String
     private var written: UInt64 = 0
-    private var queue: [Data] = []
+    private var queue: [Piece] = []
     private let lock = NSCondition()
     private var closed = false
     private var failedErrno: Int32 = 0   // (a WAV file that could not be written: a full RAM disk, say)
     private var thread: Thread?
     let origin: UInt64          // host time of sample 0 of this sink
+    private let exact: Bool     // a track of a meeting with video: see append and end
     private var nextSample: Int64 = 0
+    private var limit: Int64?   // (exact: how long the track is, once its part ended)
 
-    init(fd: Int32, wav: Bool, origin: UInt64, path: String = "stdout") {
+    init(fd: Int32, wav: Bool, origin: UInt64, path: String = "stdout", exact: Bool = false) {
         self.fd = fd
         self.wav = wav
         self.path = path
         self.origin = origin
-        if wav { writeNow(Sink.header(dataBytes: 0xFFFF_FFFF - 36)) }
+        self.exact = exact
+        if wav { writeNow(Sink.header(dataBytes: Sink.open)) }
         let t = Thread { [unowned self] in self.drain() }
         t.start()
         thread = t
     }
 
-    static func open(_ path: String, origin: UInt64) -> Sink? {
+    static func open(_ path: String, origin: UInt64, exact: Bool = false) -> Sink? {
         let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
-        return fd < 0 ? nil : Sink(fd: fd, wav: true, origin: origin, path: path)
+        return fd < 0 ? nil : Sink(fd: fd, wav: true, origin: origin, path: path, exact: exact)
     }
+
+    static let open: UInt32 = 0xFFFF_FFFF - 36      // the length in the header of a WAV file that is being written
 
     static func header(dataBytes: UInt32) -> Data {
         var d = Data()
@@ -118,25 +134,45 @@ final class Sink: @unchecked Sendable {
     /// Samples whose first one was heard at host time `host`: placed at their time (silence
     /// before them if the stream started late or dropped out; overlap with what is already
     /// written is cut off, so a device clock that runs fast does not drift ahead of the other
-    /// track: the microphone and the system audio follow two devices' clocks).
+    /// track: the microphone and the system audio follow two devices' clocks). An exact track goes
+    /// with a picture: it has nothing from before its origin or after its end, and a sound that
+    /// comes after any silence is at its time.
     func append(_ samples: [Int16], host: UInt64?) {
-        var samples = samples
+        var samples = samples, silence: Int64 = 0
+        lock.lock()
+        defer { lock.unlock() }
         if let host {
-            let at = Int64(((hostSeconds(host) - hostSeconds(origin)) * rate).rounded())
+            var at = Int64(((hostSeconds(host) - hostSeconds(origin)) * rate).rounded())
+            if exact && at < 0 {
+                samples.removeFirst(Int(min(Int64(samples.count), -at)))
+                at = 0
+            }
             if at > nextSample + Int64(rate / 50) {          // a gap of more than 20 ms: fill it
-                let gap = min(at - nextSample, Int64(rate * 5))
-                samples = [Int16](repeating: 0, count: Int(gap)) + samples
+                silence = exact ? at - nextSample : min(at - nextSample, Int64(rate * 5))
             } else if at < nextSample - Int64(rate / 50) {   // more than 20 ms ahead of its time: cut
                 let skip = Int(min(Int64(samples.count), nextSample - at))
                 samples.removeFirst(skip)
             }
         }
+        if let limit { samples.removeLast(Int(min(Int64(samples.count), max(0, nextSample + silence + Int64(samples.count) - limit)))) }
         if samples.isEmpty { return }
-        nextSample += Int64(samples.count)
-        let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
-        lock.lock()
-        if !closed { queue.append(data) }
+        put(silence, samples)
+    }
+
+    /// (with the lock)
+    private func put(_ silence: Int64, _ samples: [Int16]) {
+        nextSample += silence + Int64(samples.count)
+        if closed { return }
+        if silence > 0 { queue.append(.silence(silence)) }
+        if !samples.isEmpty { queue.append(.sound(samples.withUnsafeBufferPointer { Data(buffer: $0) })) }
         lock.signal()
+    }
+
+    /// The part ended so many seconds after its start: an exact track is that long, whatever came
+    /// or still comes.
+    func end(after seconds: Double) {
+        lock.lock()
+        limit = Int64((seconds * rate).rounded())
         lock.unlock()
     }
 
@@ -153,17 +189,32 @@ final class Sink: @unchecked Sendable {
             let batch = queue
             queue.removeAll()
             lock.unlock()
-            for d in batch {
-                writeNow(d)
-                written += UInt64(d.count)
+            for piece in batch {
+                switch piece {
+                case .sound(let d):
+                    writeNow(d)
+                    written += UInt64(d.count)
+                case .silence(var left):
+                    while left > 0 && !failed {
+                        let d = Data(count: Int(min(left, 1 << 15)) * 2)
+                        writeNow(d)
+                        written += UInt64(d.count)
+                        left -= Int64(d.count / 2)
+                    }
+                }
             }
         }
     }
 
     /// Write out what is queued, fix the WAV sizes, close.
     func finish() {
-        lock.lock(); closed = true; lock.signal(); lock.unlock()
+        lock.lock()
+        if let limit, limit > nextSample { put(limit - nextSample, []) }
+        closed = true
+        lock.signal()
+        lock.unlock()
         while thread?.isFinished == false { usleep(5_000) }
+        if let limit, written > UInt64(limit) * 2, ftruncate(fd, 44 + off_t(limit) * 2) == 0 { written = UInt64(limit) * 2 }
         if wav {
             let size = UInt32(min(written, UInt64(UInt32.max - 36)))
             lseek(fd, 0, SEEK_SET)
@@ -204,6 +255,17 @@ final class Converter {
         if let error { log("conversion failed: \(error)"); return [] }
         let n = Int(output.frameLength)
         return Array(UnsafeBufferPointer(start: output.int16ChannelData![0], count: n))
+    }
+
+    /// The last samples (some ms), which it holds back until more come: when none do.
+    func rest() -> [Int16] {
+        guard let converter, let output = AVAudioPCMBuffer(pcmFormat: to, frameCapacity: 4096) else { return [] }
+        converter.convert(to: output, error: nil) { _, status in
+            status.pointee = .endOfStream
+            return nil
+        }
+        converter.reset()
+        return Array(UnsafeBufferPointer(start: output.int16ChannelData![0], count: Int(output.frameLength)))
     }
 }
 
@@ -565,13 +627,18 @@ final class SystemAudio {
 /// for a permission then, so the recorder's own logic runs anywhere (CI, a Mac without them).
 /// BMEET_RECORD_SYSTEM_CLOCK (tests): the system audio's file as from a device whose clock runs
 /// that many times fast, so more samples come than their host times allow.
+/// BMEET_RECORD_FILE_EVERY (tests): the milliseconds between two pieces of a file (50), so that they
+/// come as late as on a Mac that is busy.
 final class FileSource {
     private let url: URL
     private let onAudio: ([Int16], UInt64?) -> Void
     private var timer: DispatchSourceTimer?
+    private let queue = DispatchQueue(label: "bmeet-record.file")
     private var samples: [Int16] = []
     private var pos = 0
+    private var began: UInt64 = 0       // (the host time of the file's first sample)
     private let speed = Double(ProcessInfo.processInfo.environment["BMEET_RECORD_SPEED"] ?? "") ?? 1
+    private let every = max(1, Int(ProcessInfo.processInfo.environment["BMEET_RECORD_FILE_EVERY"] ?? "") ?? 50)
     private let clock: Double
 
     init(path: String, clock: Double = 1, onAudio: @escaping ([Int16], UInt64?) -> Void) {
@@ -589,27 +656,35 @@ final class FileSource {
         var mono = [Float](repeating: 0, count: frames)
         for c in 0..<channels { for i in 0..<frames { mono[i] += buf.floatChannelData![c][i] / Float(channels) } }
         samples = Converter().convert(mono, sampleRate: format.sampleRate)
-        let t0 = nowHost()
-        let started = hostSeconds(t0)
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "bmeet-record.file"))
-        timer.schedule(deadline: .now(), repeating: .milliseconds(50))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            let due = min(self.samples.count, Int((hostSeconds(nowHost()) - started) * rate * self.speed * self.clock))
-            if due > self.pos {
-                let seconds = Double(self.pos) / rate / self.speed / self.clock
-                let host = t0 + UInt64(seconds * 1e9 * Double(timebase.denom) / Double(timebase.numer))
-                self.onAudio(Array(self.samples[self.pos..<due]), self.speed == 1 ? host : nil)
-                self.pos = due
-            }
-        }
+        began = nowHost()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(every))
+        timer.setEventHandler { [weak self] in self?.give(until: nowHost()) }
         timer.resume()
         self.timer = timer
+    }
+
+    /// What is heard until `host` and was not given yet (on the queue: each sample once, in order).
+    private func give(until host: UInt64) {
+        let due = min(samples.count, Int((hostSeconds(host) - hostSeconds(began)) * rate * speed * clock))
+        guard due > pos else { return }
+        let at = began + hostTicks(Double(pos) / rate / speed / clock)
+        onAudio(Array(samples[pos..<due]), speed == 1 ? at : nil)
+        pos = due
     }
 
     func stop() {
         timer?.cancel()
         timer = nil
+    }
+
+    /// The part ended at `end`: what was heard until then is given now, however late the timer is, and
+    /// nothing is once this returns.
+    func stop(at end: UInt64) {
+        queue.sync {
+            give(until: end)
+            stop()
+        }
     }
 }
 
@@ -666,21 +741,43 @@ final class Meeting {
     var files: [FileSource] = []
     var micSink: Sink?
     var remoteSink: Sink?
+    var origin: UInt64 = 0        // (the running part's)
+    let window: Window?           // a video meeting: BMeet.app has the window
+    var link: WindowLink?
 
-    init(dir: String, micOnly: Bool, stateFile: String, pointer: String) {
+    struct Window {
+        let socket: String
+        let sound: WindowSound
+        let video: String
+    }
+
+    init(dir: String, micOnly: Bool, stateFile: String, pointer: String, window: Window?) {
         self.dir = dir
         self.micOnly = micOnly
         self.stateFile = stateFile
         self.pointer = pointer
+        self.window = window
     }
 
     func startPart() {
         part += 1
-        let origin = nowHost()
+        origin = nowHost()
         let epoch = Date().timeIntervalSince1970
         try? String(format: "%.6f\n", epoch).write(toFile: "\(dir)/part-\(part).start", atomically: true, encoding: .utf8)
-        guard let ms = Sink.open("\(dir)/part-\(part)-mic.wav", origin: origin) else { log("cannot write in \(dir)"); exit(1) }
+        guard let ms = Sink.open("\(dir)/part-\(part)-mic.wav", origin: origin, exact: link != nil) else {
+            log("cannot write in \(dir)")
+            exit(1)
+        }
         micSink = ms
+        if let link {      // (before any device starts, which takes a while: the window's sound and picture are there)
+            guard let rs = Sink.open("\(dir)/part-\(part)-remote.wav", origin: origin, exact: true) else {
+                log("cannot write in \(dir)")
+                exit(1)
+            }
+            remoteSink = rs
+            if window?.sound == .app { link.play(into: rs, from: origin) }
+            link.say(["op": "part", "part": part, "origin": origin])
+        }
         let env = ProcessInfo.processInfo.environment
         var tracks: [String] = []     // (part-N.tracks)
         if let path = env["BMEET_RECORD_MIC_FILE"] {
@@ -699,9 +796,13 @@ final class Meeting {
             mic = m
         }
         if !micOnly {
-            guard let rs = Sink.open("\(dir)/part-\(part)-remote.wav", origin: origin) else { log("cannot write in \(dir)"); exit(1) }
+            guard let rs = remoteSink ?? Sink.open("\(dir)/part-\(part)-remote.wav", origin: origin) else { log("cannot write in \(dir)"); exit(1) }
             remoteSink = rs
-            if let path = env["BMEET_RECORD_SYSTEM_FILE"] {
+            if link != nil, window?.sound == .app {
+                // (the window's application, and nothing else the Mac plays: no tap is made, also
+                // when the application is silent or its sound stops)
+                tracks.append("remote started")
+            } else if let path = env["BMEET_RECORD_SYSTEM_FILE"] {
                 let clock = Double(env["BMEET_RECORD_SYSTEM_CLOCK"] ?? "") ?? 1
                 let f = FileSource(path: path, clock: clock) { samples, host in rs.append(samples, host: host) }
                 do { try f.start(); tracks.append("remote started") } catch {
@@ -726,16 +827,26 @@ final class Meeting {
 
     func stopPart() {
         guard micSink != nil else { return }
+        let end = nowHost(), seconds = hostSeconds(end) - hostSeconds(origin)
+        if let link {
+            micSink?.end(after: seconds)
+            remoteSink?.end(after: seconds)
+            link.say(["op": "end", "part": part, "seconds": seconds])
+        }
         mic?.stop()
         if #available(macOS 14.2, *) { (system as? SystemAudio)?.stop() }
-        files.forEach { $0.stop() }
+        files.forEach { link == nil ? $0.stop() : $0.stop(at: end) }
         files = []
         mic = nil
         system = nil
+        if window?.sound == .app { link?.end(at: end) }     // (what was heard until then may still come)
         micSink?.finish()
         remoteSink?.finish()
         micSink = nil
         remoteSink = nil
+        if link != nil {   // (the meeting runner waits for it: a pause is one when the part has ended)
+            try? String(format: "%.6f\n", seconds).write(toFile: "\(dir)/part-\(part).end", atomically: true, encoding: .utf8)
+        }
         log("part \(part) ended")
     }
 
@@ -744,6 +855,17 @@ final class Meeting {
         if (try? String(contentsOfFile: pointer, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) == dir {
             unlink(pointer)
         }
+        link?.say(["op": "done"])
+    }
+
+    /// The connection to BMeet.app ended. While the meeting is on, its window is gone: nothing
+    /// replaces it (not the Mac's whole sound, not a meeting without its other side). Exit status 1
+    /// has the meeting runner stop the meeting, which saves what was recorded.
+    func windowGone() {
+        let on = ["recording", "paused"].contains(firstLine(stateFile))
+        if on { log("the window of this video meeting is gone: stopping") }
+        finish()
+        exit(on ? 1 : 0)
     }
 
     func run() -> Never {
@@ -758,10 +880,37 @@ final class Meeting {
         // The meeting runner writes "recording" right before it starts us; wait for it a moment.
         for _ in 0..<40 where firstLine(stateFile) != "recording" { usleep(250_000) }
         guard firstLine(stateFile) == "recording" else { log("the meeting did not start; not recording"); exit(1) }
-        try? fm.createDirectory(atPath: (pointer as NSString).deletingLastPathComponent, withIntermediateDirectories: true,
-                                attributes: [.posixPermissions: 0o700])
-        try? "\(dir)\n".write(toFile: pointer, atomically: true, encoding: .utf8)
         onStop { [self] in finish(); exit(0) }
+        guard let window else { return record() }
+        guard let l = WindowLink(path: window.socket) else {
+            log("BMeet.app does not offer the window of this video meeting: not recording")
+            exit(1)
+        }
+        link = l
+        l.say(["op": "hello", "video": window.video, "sound": window.sound.rawValue])
+        // Nothing is opened before BMeet.app says that it means this recording: it may be late, and
+        // the window that it was for no longer the one the user chose.
+        var agreed = false
+        l.follow(agreed: { [self] in agreed = true; begin() }, gone: { [self] in windowGone() })
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            if agreed { return }
+            log("BMeet.app does not answer for the window of this video meeting: not recording")
+            exit(1)
+        }
+        RunLoop.main.run()
+        exit(0)
+    }
+
+    private func record() -> Never {
+        begin()
+        RunLoop.main.run()
+        exit(0)
+    }
+
+    private func begin() {
+        try? FileManager.default.createDirectory(atPath: (pointer as NSString).deletingLastPathComponent, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        try? "\(dir)\n".write(toFile: pointer, atomically: true, encoding: .utf8)
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [self] _ in
             // A track that cannot be written (the RAM disk is full): end the recording, so the
             // meeting runner hears it (recorder-ended stops the meeting and says so) and --live ends
@@ -776,8 +925,6 @@ final class Meeting {
             default: finish(); exit(0)
             }
         }
-        RunLoop.main.run()
-        exit(0)
     }
 }
 
@@ -797,6 +944,8 @@ func usage() -> Never {
     FileHandle.standardError.write("""
     usage: bmeet-record raw
            bmeet-record meeting DIR [--mic-only] [--state FILE] [--pointer FILE]
+                                [--window SOCKET --sound app|system --video DIR]
+           bmeet-record movie DIR OUT.mp4
            bmeet-record check
 
     """.data(using: .utf8)!)
@@ -814,10 +963,14 @@ case "meeting":
     var micOnly = false
     var state = ProcessInfo.processInfo.environment["BMEET_STATE_FILE"] ?? runtimeDir() + "/meeting_state"
     var pointer = ProcessInfo.processInfo.environment["BMEET_RECORDING_FILE"] ?? runtimeDir() + "/recording"
+    var socket: String?, sound: String?, video: String?
     var i = 0
     while i < args.count {
         switch args[i] {
         case "--mic-only": micOnly = true
+        case "--window": i += 1; guard i < args.count else { usage() }; socket = args[i]
+        case "--sound": i += 1; guard i < args.count else { usage() }; sound = args[i]
+        case "--video": i += 1; guard i < args.count else { usage() }; video = args[i]
         case "--state": i += 1; guard i < args.count else { usage() }; state = args[i]
         case "--pointer": i += 1; guard i < args.count else { usage() }; pointer = args[i]
         default: if dir != nil || args[i].hasPrefix("-") { usage() }; dir = args[i]
@@ -825,7 +978,16 @@ case "meeting":
         i += 1
     }
     guard let dir else { usage() }
-    Meeting(dir: (dir as NSString).standardizingPath, micOnly: micOnly, stateFile: state, pointer: pointer).run()
+    var window: Meeting.Window?
+    if socket != nil || sound != nil || video != nil {   // (all three, or it is not clear what to record)
+        guard !micOnly, let socket, let video, let sound = WindowSound(rawValue: sound ?? "") else { usage() }
+        window = Meeting.Window(socket: socket, sound: sound, video: video)
+    }
+    Meeting(dir: (dir as NSString).standardizingPath, micOnly: micOnly, stateFile: state, pointer: pointer,
+            window: window).run()
+case "movie":
+    guard args.count == 2, !args.contains(where: { $0.hasPrefix("-") }) else { usage() }
+    Movie(dir: args[0], out: args[1]).run()
 case "check":
     let status = AVCaptureDevice.authorizationStatus(for: .audio)
     func name(_ s: AVAuthorizationStatus) -> String {

@@ -163,6 +163,10 @@ enum Settings {
     /// Text while you speak: "on" (the default on a Mac: a panel shows it) or "off".
     static var liveText: Bool { word("live-dictation", default: "on") != "off" }
     static var speakers: Bool { word("speakers", default: "on") == "on" }
+    /// The sound of a meeting with video, next to the microphone: "app" (the default: what the
+    /// window's application plays) or "system" (everything this Mac plays). Only the exact word
+    /// "system" records more than the application.
+    static var videoSound: VideoSound { VideoSound(rawValue: word("video-audio", default: "")) ?? .app }
     static var startAtLogin: Bool { word("start-at-login", default: "on") == "on" }
     /// Look for a newer release once a day (bmeet-ctl update --check --auto): "on" (the default) or "off".
     static var updateCheck: Bool { word("update-check", default: "on") != "off" }
@@ -246,6 +250,7 @@ enum Settings {
         var language = ""
         var liveText = true, speakers = true, rememberVoices = false, startAtLogin = true, updateCheck = true
         var pushToTalk = true
+        var videoSound = VideoSound.app
         var unloadAfter = 5
         var summary = "off", summaryModel = "", summaryAuto = true
         /// Files only the Settings window shows (the tools read them themselves): it shows them again when they change.
@@ -266,6 +271,7 @@ enum Settings {
             s.startAtLogin = Settings.startAtLogin
             s.updateCheck = Settings.updateCheck
             s.pushToTalk = Settings.pushToTalk
+            s.videoSound = Settings.videoSound
             s.unloadAfter = Settings.unloadAfter
             s.summary = Settings.summary
             s.summaryModel = Settings.summaryModel

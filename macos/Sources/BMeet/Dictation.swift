@@ -314,15 +314,18 @@ final class Dictation {
 enum Microphone {
     static let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!
 
-    /// Can macOS ask? Only for BMeet.app (its Info.plist says what for), not a bare executable.
-    private static var askable: Bool {
-        Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil
-    }
+    /// BMeet.app, whose Info.plist says what for, and not a bare executable. (A check sets it.)
+    static var inApp = Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil
+    /// macOS's word on it. (A check counts these looks.)
+    static var look: () -> AVAuthorizationStatus = { AVCaptureDevice.authorizationStatus(for: .audio) }
+
+    /// Can macOS ask? Only for BMeet.app, and never in a check: that records nothing real.
+    private static var askable: Bool { inApp && !Checks.active }
 
     /// You said no, or a profile forbids it. (Never asked is not denied: macOS asks then.)
     static var denied: Bool {
         guard askable else { return false }
-        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        let status = look()
         return status == .denied || status == .restricted
     }
 
@@ -332,7 +335,7 @@ enum Microphone {
     /// done(allowed) on the main thread, asking you first if you were never asked.
     static func ask(_ done: @escaping (Bool) -> Void) {
         if let askForCheck { return askForCheck(done) }
-        guard askable, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else {
+        guard askable, look() == .notDetermined else {
             done(!denied)
             return
         }
